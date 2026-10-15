@@ -1,6 +1,7 @@
 # tls13_handshake.no - TLS 1.3 handshake-meldingskodek (RFC 8446 §4) i rein Norscode.
 # Byggjer og parsar ClientHello/ServerHello/EncryptedExtensions/Certificate/
 # CertificateVerify/Finished. Suite-fokus: TLS_CHACHA20_POLY1305_SHA256 + X25519 + Ed25519.
+bruk std.x509_ip som ip
 
 # --- Handshake-typar (RFC 8446 §4) ---
 funksjon HT_CLIENT_HELLO() -> heiltall { returner 1 }
@@ -66,7 +67,7 @@ funksjon encode_handshake(hs_type: heiltall, body: liste_heiltall) -> liste_heil
 }
 # Parse eitt handshake-hovud frå posisjon p. Returnerer {ok,type,start,end,next}.
 funksjon parse_handshake(d: liste_heiltall, p: heiltall) -> ordbok {
-    hvis p + 4 > lengde(d) { returner {"ok": usann} }
+    hvis p < 0 eller p + 4 > lengde(d) { returner {"ok": usann} }
     la t = d[p]
     la len = _les24(d, p + 1)
     la start = p + 4
@@ -97,6 +98,59 @@ funksjon finn_ext(d: liste_heiltall, p: heiltall, slutt: heiltall, mål: heiltal
 }
 
 # ============ ClientHello ============
+funksjon _dns_sni_ok(host: tekst) -> boolsk {
+    hvis lengde(host) == 0 eller lengde(host) > 253 eller ip.er_ip_host(host) { returner usann }
+    la label = 0 la previous = 0 la i = 0
+    mens i < lengde(host) {
+        la c = builtin.char_code(builtin.slice(host,i,i+1))
+        hvis c == 46 {
+            hvis label == 0 eller previous == 45 { returner usann }
+            label = 0
+        } ellers {
+            la alnum = (c >= 48 og c <= 57) eller (c >= 65 og c <= 90) eller (c >= 97 og c <= 122)
+            hvis ikkje alnum og c != 45 { returner usann }
+            hvis label == 0 og c == 45 { returner usann }
+            label = label+1
+            hvis label > 63 { returner usann }
+        }
+        previous = c i = i+1
+    }
+    returner label > 0 og previous != 45
+}
+funksjon _extensions_ok(d, p: heiltall, slutt: heiltall) -> boolsk {
+    la seen = {}
+    mens p < slutt {
+        hvis p + 4 > slutt { returner usann }
+        la kind = _les16(d,p)
+        la n = _les16(d,p+2)
+        hvis finnes_nøkkel(seen,tekst(kind)) eller p + 4 + n > slutt { returner usann }
+        seen[tekst(kind)] = sann
+        p = p + 4 + n
+    }
+    returner p == slutt
+}
+funksjon _vec16_has(d, value: heiltall) -> boolsk {
+    hvis lengde(d) < 4 eller _les16(d,0) != lengde(d)-2 eller lengde(d) % 2 != 0 { returner usann }
+    la p = 2
+    mens p < lengde(d) { hvis _les16(d,p) == value { returner sann } p = p+2 }
+    returner usann
+}
+funksjon client_profile_ok(d, parsed) -> boolsk {
+    la suite = usann
+    for v i parsed["suites"] { hvis v == SUITE_CHACHA20() { suite = sann } }
+    hvis ikkje suite eller lengde(parsed["key_share_pub"]) != 32 { returner usann }
+    la a = parsed["ext_start"] la b = parsed["ext_end"]
+    la sig = finn_ext(d,a,b,EXT_SIG_ALGS())
+    la groups = finn_ext(d,a,b,EXT_SUPPORTED_GROUPS())
+    la versions = finn_ext(d,a,b,EXT_SUPPORTED_VERSIONS())
+    hvis ikkje sig["funne"] eller ikkje groups["funne"] eller ikkje versions["funne"] { returner usann }
+    hvis ikkje _vec16_has(sig["data"],SIG_ED25519()) eller ikkje _vec16_has(groups["data"],GROUP_X25519()) { returner usann }
+    la v = versions["data"]
+    hvis lengde(v) < 3 eller v[0] != lengde(v)-1 eller v[0] % 2 != 0 { returner usann }
+    la p = 1
+    mens p < lengde(v) { hvis _les16(v,p) == 772 { returner sann } p = p+2 }
+    returner usann
+}
 # opts: {"random": 32b, "session_id": <=32b, "key_share_pub": 32b, "server_name": tekst}
 funksjon build_client_hello(opts: ordbok) -> liste_heiltall {
     la body: liste_heiltall = []
@@ -111,7 +165,13 @@ funksjon build_client_hello(opts: ordbok) -> liste_heiltall {
     la ext: liste_heiltall = []
     # server_name
     la sn = opts["server_name"]
-    hvis lengde(sn) > 0 {
+    la send_name = lengde(sn) > 0
+    hvis send_name og ip.er_ip_host(sn) {
+        hvis lengde(ip.ip_bytes(sn)) == 0 { kast "TLS: ugyldig IP-vertsnamn" }
+        send_name = usann
+    }
+    hvis send_name {
+        hvis ikkje _dns_sni_ok(sn) { kast "TLS: ugyldig DNS-vertsnamn for SNI" }
         la host: liste_heiltall = []
         la i = 0
         mens i < lengde(sn) { legg_til(host, builtin.char_code(builtin.slice(sn, i, i+1)) & 255) i = i + 1 }
@@ -132,6 +192,8 @@ funksjon build_client_hello(opts: ordbok) -> liste_heiltall {
     # supported_versions = tls1.3 (0x0304), CH-form: 1-byte listelengde
     _legg(ext, _ext(EXT_SUPPORTED_VERSIONS(), _vec8(_u16(772))))
     # key_share: client_shares<>: entry group(2)+key_exchange vec16
+    # Be om OCSP-metadata. Verifisering av revokasjon er ein separat policy.
+    _legg(ext, _ext(5,[1,0,0,0,0]))
     la ks_entry = _u16(GROUP_X25519())
     _legg(ks_entry, _vec16(opts["key_share_pub"]))
     _legg(ext, _ext(EXT_KEY_SHARE(), _vec16(ks_entry)))
@@ -141,51 +203,78 @@ funksjon build_client_hello(opts: ordbok) -> liste_heiltall {
 
 # Parse ein ClientHello-kropp (etter handshake-hovud) frå start..slutt.
 funksjon parse_client_hello(d: liste_heiltall, start: heiltall, slutt: heiltall) -> ordbok {
-    hvis slutt > lengde(d) { slutt = lengde(d) }
+    hvis start < 0 eller start >= slutt eller slutt > lengde(d) { returner {"ok": usann} }
     la p = start
     la ver = _safe16(d, p, slutt) hvis ver < 0 { returner {"ok": usann} } p = p + 2
     hvis p + 32 > slutt { returner {"ok": usann} }
     la random = _skjer(d, p, p + 32) p = p + 32
     la sid_len = _safe8(d, p, slutt) hvis sid_len < 0 { returner {"ok": usann} } p = p + 1
-    hvis p + sid_len > slutt { returner {"ok": usann} }
+    hvis ver != 771 eller sid_len > 32 eller p + sid_len > slutt { returner {"ok": usann} }
     la session_id = _skjer(d, p, p + sid_len) p = p + sid_len
     la cs_len = _safe16(d, p, slutt) hvis cs_len < 0 { returner {"ok": usann} } p = p + 2
     la e = p + cs_len
-    hvis e > slutt eller (cs_len % 2) != 0 { returner {"ok": usann} }
+    hvis cs_len == 0 eller e > slutt eller (cs_len % 2) != 0 { returner {"ok": usann} }
     la suites: liste_heiltall = []
     mens p < e { la sv = _safe16(d, p, slutt) hvis sv < 0 { returner {"ok": usann} } legg_til(suites, sv) p = p + 2 }
-    la comp_len = _safe8(d, p, slutt) hvis comp_len < 0 { returner {"ok": usann} } p = p + 1 + comp_len
+    la comp_len = _safe8(d, p, slutt)
+    hvis comp_len != 1 eller _safe8(d,p+1,slutt) != 0 { returner {"ok": usann} }
+    p = p + 2
     la ext_len = _safe16(d, p, slutt) hvis ext_len < 0 { returner {"ok": usann} } p = p + 2
     la ext_slutt = p + ext_len
-    hvis ext_slutt > slutt { returner {"ok": usann} }
+    hvis ext_slutt != slutt eller ikkje _extensions_ok(d,p,ext_slutt) { returner {"ok": usann} }
     # Trekk ut x25519 key_share og server_name
     la ks_pub: liste_heiltall = []
     la ks = finn_ext(d, p, ext_slutt, EXT_KEY_SHARE())
     hvis ks["funne"] {
         la kd = ks["data"]
+        hvis lengde(kd) < 2 eller _les16(kd,0) != lengde(kd)-2 { returner {"ok": usann} }
         la kp = 2                                 # hopp over client_shares listelengde
-        mens kp + 4 <= lengde(kd) {
+        la groups = {}
+        mens kp < lengde(kd) {
+            hvis kp + 4 > lengde(kd) { returner {"ok": usann} }
             la g = _les16(kd, kp)
             la kl = _les16(kd, kp + 2)
-            hvis g == GROUP_X25519() og kp + 4 + kl <= lengde(kd) { ks_pub = _skjer(kd, kp + 4, kp + 4 + kl) }
+            hvis kl == 0 eller kp+4+kl > lengde(kd) eller finnes_nøkkel(groups,tekst(g)) { returner {"ok": usann} }
+            groups[tekst(g)] = sann
+            hvis g == GROUP_X25519() {
+                hvis kl != 32 { returner {"ok": usann} }
+                ks_pub = _skjer(kd,kp+4,kp+4+kl)
+            }
             kp = kp + 4 + kl
         }
     }
     la sni = ""
+    la status = finn_ext(d,p,ext_slutt,5)
+    hvis status["funne"] og ikkje _ocsp_request_ok(status["data"]) { returner {"ok":usann} }
     la sn = finn_ext(d, p, ext_slutt, EXT_SERVER_NAME())
     hvis sn["funne"] {
         la sd = sn["data"]
-        # list_len(2) + type(1) + name_len(2) + name
-        hvis lengde(sd) >= 5 {
-            la nl = (sd[3] << 8) | sd[4]
-            hvis 5 + nl <= lengde(sd) {
-                la i = 5
-                mens i < 5 + nl { sni = sni + builtin.chr(sd[i]) i = i + 1 }
-            }
+        # Denne profilen støttar eitt host_name, ikkje andre NameType-ar.
+        hvis lengde(sd) < 6 eller _les16(sd,0) != lengde(sd)-2 eller sd[2] != 0 { returner {"ok":usann} }
+        la nl = _les16(sd,3)
+        hvis nl == 0 eller 5+nl != lengde(sd) { returner {"ok":usann} }
+        la i = 5
+        mens i < lengde(sd) {
+            hvis sd[i] > 127 eller sd[i] < 0 { returner {"ok":usann} }
+            sni = sni + builtin.chr(sd[i]) i = i+1
         }
+        hvis ikkje _dns_sni_ok(sni) { returner {"ok":usann} }
     }
     returner {"ok": sann, "version": ver, "random": random, "session_id": session_id, "suites": suites,
-              "key_share_pub": ks_pub, "server_name": sni, "ext_start": p, "ext_end": ext_slutt}
+              "key_share_pub": ks_pub, "server_name": sni, "ocsp_requested":status["funne"], "ext_start": p, "ext_end": ext_slutt}
+}
+funksjon _ocsp_request_ok(d) -> boolsk {
+    hvis lengde(d) < 5 eller d[0] != 1 { returner usann }
+    la end = 3+_les16(d,1)
+    hvis end+2 > lengde(d) { returner usann }
+    la p = 3
+    mens p < end {
+        hvis p+2 > end { returner usann }
+        la n = _les16(d,p) p = p+2
+        hvis n == 0 eller p+n > end { returner usann }
+        p = p+n
+    }
+    returner end+2+_les16(d,end) == lengde(d)
 }
 
 # ============ ServerHello ============
@@ -206,19 +295,26 @@ funksjon build_server_hello(opts: ordbok) -> liste_heiltall {
 }
 
 funksjon parse_server_hello(d: liste_heiltall, start: heiltall, slutt: heiltall) -> ordbok {
-    hvis slutt > lengde(d) { slutt = lengde(d) }
+    hvis start < 0 eller start >= slutt eller slutt > lengde(d) { returner {"ok": usann} }
     la p = start
     la ver = _safe16(d, p, slutt) hvis ver < 0 { returner {"ok": usann} } p = p + 2
     hvis p + 32 > slutt { returner {"ok": usann} }
     la random = _skjer(d, p, p + 32) p = p + 32
     la sid_len = _safe8(d, p, slutt) hvis sid_len < 0 { returner {"ok": usann} } p = p + 1
-    hvis p + sid_len > slutt { returner {"ok": usann} }
+    hvis ver != 771 eller sid_len > 32 eller p + sid_len > slutt { returner {"ok": usann} }
     la session_id = _skjer(d, p, p + sid_len) p = p + sid_len
     la suite = _safe16(d, p, slutt) hvis suite < 0 { returner {"ok": usann} } p = p + 2
     la comp = _safe8(d, p, slutt) hvis comp < 0 { returner {"ok": usann} } p = p + 1
+    hvis comp != 0 { returner {"ok": usann} }
     la ext_len = _safe16(d, p, slutt) hvis ext_len < 0 { returner {"ok": usann} } p = p + 2
     la ext_slutt = p + ext_len
-    hvis ext_slutt > slutt { returner {"ok": usann} }
+    hvis ext_slutt != slutt eller ikkje _extensions_ok(d,p,ext_slutt) { returner {"ok": usann} }
+    la ep = p
+    mens ep < ext_slutt {
+        la kind = _les16(d,ep)
+        hvis kind != EXT_SUPPORTED_VERSIONS() og kind != EXT_KEY_SHARE() { returner {"ok":usann} }
+        ep = ep+4+_les16(d,ep+2)
+    }
     la ks_pub: liste_heiltall = []
     la valgt_ver = 0
     la ks = finn_ext(d, p, ext_slutt, EXT_KEY_SHARE())
@@ -227,11 +323,18 @@ funksjon parse_server_hello(d: liste_heiltall, start: heiltall, slutt: heiltall)
         hvis lengde(kd) >= 4 {
             la g = _les16(kd, 0)
             la kl = _les16(kd, 2)
-            hvis g == GROUP_X25519() og 4 + kl <= lengde(kd) { ks_pub = _skjer(kd, 4, 4 + kl) }
-        }
+            hvis kl == 0 eller 4+kl != lengde(kd) { returner {"ok": usann} }
+            hvis g == GROUP_X25519() {
+                hvis kl != 32 { returner {"ok": usann} }
+                ks_pub = _skjer(kd,4,4+kl)
+            }
+        } ellers { returner {"ok": usann} }
     }
     la sv = finn_ext(d, p, ext_slutt, EXT_SUPPORTED_VERSIONS())
-    hvis sv["funne"] og lengde(sv["data"]) >= 2 { valgt_ver = _les16(sv["data"], 0) }
+    hvis sv["funne"] {
+        hvis lengde(sv["data"]) != 2 { returner {"ok": usann} }
+        valgt_ver = _les16(sv["data"], 0)
+    }
     returner {"ok": sann, "version": ver, "random": random, "session_id": session_id, "suite": suite,
               "key_share_pub": ks_pub, "valgt_versjon": valgt_ver, "ext_start": p, "ext_end": ext_slutt}
 }
@@ -251,6 +354,34 @@ funksjon build_certificate(cert_der: liste_heiltall) -> liste_heiltall {
     _legg(body, _u24(lengde(entry)))              # certificate_list
     _legg(body, entry)
     returner encode_handshake(HT_CERTIFICATE(), body)
+}
+// Leaf fyrst, deretter mellomsertifikat. Ingen implisitt tillit eller omordning.
+funksjon build_certificate_chain(certs: liste) -> liste_heiltall {
+    returner build_certificate_chain_stapled(certs,[])
+}
+funksjon build_certificate_chain_stapled(certs: liste, ocsp: liste_heiltall) -> liste_heiltall {
+    hvis lengde(ocsp) > 65527 eller (lengde(ocsp) > 0 og lengde(certs) == 0) { kast "TLS: ugyldig OCSP-storleik" }
+    for b i ocsp { hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { kast "TLS: ugyldig OCSP-byte" } }
+    la first = sann
+
+    la entries: liste_heiltall = []
+    for cert i certs {
+        hvis builtin.type(cert) != "liste" og builtin.type(cert) != "bytes" { kast "TLS: sertifikat maa vere byte-liste" }
+        hvis lengde(cert) == 0 eller lengde(cert) > 16777215 { kast "TLS: ugyldig sertifikatstorleik" }
+        la ext: liste_heiltall = []
+        hvis first og lengde(ocsp) > 0 {
+            la status = [1] _legg(status,_u24(lengde(ocsp))) _legg(status,ocsp)
+            _legg(ext,[0,5]) _legg(ext,_u16(lengde(status))) _legg(ext,status)
+        }
+        first = usann
+        hvis lengde(entries)+lengde(cert)+lengde(ext)+9 > 16777215 { kast "TLS: sertifikatkjede for stor" }
+
+        for b i cert { hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { kast "TLS: ugyldig sertifikatbyte" } }
+        _legg(entries,_u24(lengde(cert))) _legg(entries,cert) _legg(entries,_u16(lengde(ext))) _legg(entries,ext)
+    }
+    la body: liste_heiltall = [0]
+    _legg(body,_u24(lengde(entries))) _legg(body,entries)
+    returner encode_handshake(HT_CERTIFICATE(),body)
 }
 funksjon HT_CERTIFICATE_REQUEST() -> heiltall { returner 13 }
 # CertificateRequest (RFC 8446 §4.3.2): tom kontekst + extensions med
@@ -281,36 +412,150 @@ funksjon build_certificate_stapled(cert_der: liste_heiltall, ocsp_der: liste_hei
     _legg(body, entry)
     returner encode_handshake(HT_CERTIFICATE(), body)
 }
-funksjon parse_certificate(d: liste_heiltall, start: heiltall, slutt: heiltall) -> ordbok {
-    hvis slutt > lengde(d) { slutt = lengde(d) }
+# Kjende TLS 1.3-typar i dei fire meldingane denne mottakaren handsamar.
+# Ukjende typar blir ignorerte der protokollen tillèt det; EE-sesjonsprofilen
+# kontrollerer i tillegg at svaret faktisk vart tilbydd av klienten.
+funksjon extension_context_ok(kind: heiltall, message: heiltall) -> boolsk {
+    hvis kind == 0 eller kind == 1 eller kind == 10 eller kind == 14 eller kind == 15 eller kind == 16 eller kind == 19 eller kind == 20 { returner message == 8 }
+    hvis kind == 5 eller kind == 18 { returner message == 13 eller message == 11 }
+    hvis kind == 13 eller kind == 47 eller kind == 48 eller kind == 50 { returner message == 13 }
+    hvis kind == 42 { returner message == 8 eller message == 4 }
+    hvis kind == 21 eller kind == 41 eller kind == 43 eller kind == 44 eller kind == 45 eller kind == 49 eller kind == 51 { returner usann }
+    returner sann
+}
+funksjon _algorithm_vector_ok(d, start: heiltall, end: heiltall) -> boolsk {
+    hvis end-start < 4 { returner usann }
+    la n = _les16(d,start)
+    returner n+2 == end-start og n % 2 == 0
+}
+funksjon _request_vector_ok(d, start: heiltall, end: heiltall, filters: boolsk) -> boolsk {
+    hvis end-start < 2 eller _les16(d,start) != end-start-2 { returner usann }
+    la p = start+2
+    hvis ikkje filters og p == end { returner usann }
+    mens p < end {
+        la n = 0
+        hvis filters { n = d[p] p = p+1 }
+        ellers { hvis p+2 > end { returner usann } n = _les16(d,p) p = p+2 }
+        hvis n == 0 eller p+n > end { returner usann }
+        p = p+n
+        hvis filters {
+            hvis p+2 > end { returner usann }
+            n = _les16(d,p) p = p+2
+            hvis p+n > end { returner usann } p = p+n
+        }
+    }
+    returner p == end
+}
+# Strukturell kontroll for EE og CertificateRequest i den første handshaken.
+# Ukjende extensions bevarar framoverkompatibilitet, men alle lengder og
+# duplikatar blir kontrollerte. CR må tilby vår klient-signaturalgoritme.
+funksjon parse_handshake_extensions(d: liste_heiltall, start: heiltall, slutt: heiltall, request: boolsk) -> boolsk {
+    hvis start < 0 eller slutt > lengde(d) eller start >= slutt { returner usann }
     la p = start
-    la ctx_len = _safe8(d, p, slutt) hvis ctx_len < 0 { returner {"ok": usann, "cert_der": []} } p = p + 1 + ctx_len
+    hvis request {
+        hvis d[p] != 0 { returner usann }
+        p = p + 1
+    }
+    hvis p + 2 > slutt { returner usann }
+    la n = (d[p] << 8) | d[p+1]
+    p = p + 2
+    hvis p + n != slutt { returner usann }
+    la seen = {}
+    la signature = usann
+    mens p < slutt {
+        hvis p + 4 > slutt { returner usann }
+        la kind = (d[p] << 8) | d[p+1]
+        la size = (d[p+2] << 8) | d[p+3]
+        p = p + 4
+        la end = p + size
+        hvis end > slutt eller finnes_nøkkel(seen,tekst(kind)) { returner usann }
+        seen[tekst(kind)] = sann
+        la message = hvis request da 13 ellers 8
+        hvis ikkje extension_context_ok(kind,message) { returner usann }
+        hvis ikkje request og kind == 0 og size != 0 { returner usann }
+        hvis ikkje request og kind == 10 og ikkje _algorithm_vector_ok(d,p,end) { returner usann }
+        hvis request og kind == 50 og ikkje _algorithm_vector_ok(d,p,end) { returner usann }
+        hvis request og (kind == 5 eller kind == 18) og size != 0 { returner usann }
+        hvis request og kind == 47 og ikkje _request_vector_ok(d,p,end,usann) { returner usann }
+        hvis request og kind == 48 og ikkje _request_vector_ok(d,p,end,sann) { returner usann }
+        hvis request og kind == 13 {
+            hvis size < 4 { returner usann }
+            la count = (d[p] << 8) | d[p+1]
+            hvis count + 2 != size eller count % 2 != 0 { returner usann }
+            la q = p + 2
+            mens q < end {
+                hvis d[q] == 8 og d[q+1] == 7 { signature = sann }
+                q = q + 2
+            }
+        }
+        p = end
+    }
+    returner ikkje request eller signature
+}
+funksjon encrypted_extensions_profile_ok(d, start: heiltall, end: heiltall, sni_offered: boolsk) -> boolsk {
+    hvis ikkje parse_handshake_extensions(d,start,end,usann) { returner usann }
+    la p = start+2
+    mens p < end {
+        la kind = _les16(d,p)
+        hvis kind == 0 {
+            hvis ikkje sni_offered { returner usann }
+        } ellers hvis kind != 10 { returner usann }
+        p = p+4+_les16(d,p+2)
+    }
+    returner sann
+}
+
+funksjon parse_certificate(d: liste_heiltall, start: heiltall, slutt: heiltall) -> ordbok {
+    hvis start < 0 eller slutt > lengde(d) eller start >= slutt { returner {"ok": usann, "cert_der": []} }
+    la p = start
+    la ctx_len = _safe8(d, p, slutt) hvis ctx_len != 0 { returner {"ok": usann, "cert_der": []} } p = p + 1
     hvis p + 3 > slutt { returner {"ok": usann, "cert_der": []} }
     la list_len = _les24(d, p) p = p + 3
-    hvis p + 3 > slutt { returner {"ok": usann, "cert_der": []} }
-    la cert_len = _les24(d, p) p = p + 3
-    hvis p + cert_len > slutt { returner {"ok": usann, "cert_der": []} }
-    la cert = _skjer(d, p, p + cert_len)
-    p = p + cert_len
+    hvis p + list_len != slutt { returner {"ok": usann, "cert_der": []} }
+    la cert: liste_heiltall = []
     la ocsp: liste_heiltall = []
-    hvis p + 2 <= slutt {
+    la kjede: liste = []
+    la extension_types: liste_heiltall = []
+    mens p < slutt {
+        hvis p + 3 > slutt { returner {"ok": usann, "cert_der": []} }
+        la cert_len = _les24(d, p) p = p + 3
+        hvis cert_len == 0 eller p + cert_len + 2 > slutt { returner {"ok": usann, "cert_der": []} }
+        la entry = _skjer(d, p, p + cert_len)
+        legg_til(kjede, entry)
+        hvis lengde(kjede) == 1 { cert = entry }
+        p = p + cert_len
         la extlen = (d[p] << 8) | d[p + 1]
         p = p + 2
         la extend = p + extlen
-        hvis extend > slutt { extend = slutt }
-        mens p + 4 <= extend {
+        hvis extend > slutt { returner {"ok": usann, "cert_der": []} }
+        la sett = {}
+        mens p < extend {
+            hvis p + 4 > extend { returner {"ok": usann, "cert_der": []} }
             la etype = (d[p] << 8) | d[p + 1]
             la elen = (d[p + 2] << 8) | d[p + 3]
             la edata = p + 4
-            hvis etype == 5 og edata + 4 <= extend og d[edata] == 1 {
+            hvis edata + elen > extend eller finnes_nøkkel(sett, tekst(etype)) { returner {"ok": usann, "cert_der": []} }
+            sett[tekst(etype)] = sann
+            legg_til(extension_types,etype)
+            hvis ikkje extension_context_ok(etype,11) { returner {"ok":usann,"cert_der":[]} }
+            hvis etype == 5 {
+                hvis elen < 4 eller d[edata] != 1 { returner {"ok": usann, "cert_der": []} }
                 la olen = (d[edata + 1] << 16) | (d[edata + 2] << 8) | d[edata + 3]
                 la os = edata + 4
-                hvis os + olen <= extend { ocsp = _skjer(d, os, os + olen) }
+                hvis olen == 0 eller olen + 4 != elen { returner {"ok": usann, "cert_der": []} }
+                hvis lengde(kjede) == 1 { ocsp = _skjer(d, os, os + olen) }
             }
             p = edata + elen
         }
     }
-    returner {"ok": sann, "cert_der": cert, "ocsp": ocsp}
+    returner {"ok": sann, "cert_der": cert, "chain": kjede, "ocsp": ocsp,"extension_types":extension_types}
+}
+funksjon certificate_offers_ok(cert, ocsp_offered: boolsk) -> boolsk {
+    hvis ikkje cert["ok"] { returner usann }
+    for kind i cert["extension_types"] {
+        hvis kind != 5 eller ikkje ocsp_offered { returner usann }
+    }
+    returner sann
 }
 
 # CertificateVerify: algorithm(2) + signature vec16. RFC 8446 §4.4.3.
@@ -320,10 +565,10 @@ funksjon build_certificate_verify(alg: heiltall, sig: liste_heiltall) -> liste_h
     returner encode_handshake(HT_CERTIFICATE_VERIFY(), body)
 }
 funksjon parse_certificate_verify(d: liste_heiltall, start: heiltall, slutt: heiltall) -> ordbok {
-    hvis slutt > lengde(d) { slutt = lengde(d) }
+    hvis start < 0 eller slutt > lengde(d) eller start >= slutt { returner {"ok": usann, "alg": 0, "signatur": []} }
     la alg = _safe16(d, start, slutt) hvis alg < 0 { returner {"ok": usann, "alg": 0, "signatur": []} }
     la sl = _safe16(d, start + 2, slutt) hvis sl < 0 { returner {"ok": usann, "alg": 0, "signatur": []} }
-    hvis start + 4 + sl > slutt { returner {"ok": usann, "alg": 0, "signatur": []} }
+    hvis sl == 0 eller start + 4 + sl != slutt { returner {"ok": usann, "alg": 0, "signatur": []} }
     returner {"ok": sann, "alg": alg, "signatur": _skjer(d, start + 4, start + 4 + sl)}
 }
 

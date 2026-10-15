@@ -14,6 +14,9 @@ bruk std.x25519 som dh
 bruk std.ed25519 som eddsa
 bruk std.sha256 som sha
 bruk std.x509 som x509
+bruk std.x509_ip som ip
+bruk std.x509_chain som xchain
+bruk std.tid som tid
 
 funksjon _kopi(a: liste_heiltall) -> liste_heiltall {
     la ut: liste_heiltall = []
@@ -49,11 +52,21 @@ funksjon _rec_plain(type: heiltall, body: liste_heiltall) -> liste_heiltall {
 }
 
 funksjon _rnd32() -> liste_heiltall {
-    # Deterministisk null-random held M2a-testen reproduserbar; M3 byter til
-    # ekte random frå runtime (getrandom-atomet på fersk seed).
+    returner _random_frå_hex(builtin.random_hex(32))
+}
+
+funksjon _random_frå_hex(hex) -> liste_heiltall {
+    hvis builtin.type(hex) != "tekst" { kast "TLS: sikker entropi utilgjengeleg" }
+    hvis lengde(hex) != 64 { kast "TLS: ugyldig entropilengde" }
     la r: liste_heiltall = []
     la i = 0
-    mens i < 32 { legg_til(r, 0) i = i + 1 }
+    mens i < 32 {
+        la a = builtin.index_of("0123456789abcdef", builtin.lower(builtin.slice(hex, i * 2, i * 2 + 1)))
+        la b = builtin.index_of("0123456789abcdef", builtin.lower(builtin.slice(hex, i * 2 + 1, i * 2 + 2)))
+        hvis a < 0 eller b < 0 { kast "TLS: ugyldig entropibyte" }
+        legg_til(r, a * 16 + b)
+        i = i + 1
+    }
     returner r
 }
 
@@ -62,8 +75,7 @@ funksjon _opt_liste(opts: ordbok, key: tekst) -> liste_heiltall {
     hvis finnes_nøkkel(opts, key) { returner opts[key] }
     returner []
 }
-# Tillit: tomt anker → hopp (loopback); rå pubkey → hopp; elles nøyaktig pinning
-# (sjølvsignert) eller CA-signert kjede.
+# Tomt anker og uleseleg sertifikat er aldri tillit. Rå nøklar krev eksakt pin.
 funksjon _cn_frå_subject(subject: tekst) -> tekst {
     la delar = builtin.split(subject, ",")
     la i = 0
@@ -74,41 +86,132 @@ funksjon _cn_frå_subject(subject: tekst) -> tekst {
     returner ""
 }
 funksjon _verifiser_tillit(info: ordbok, cert_der, ca_der) -> boolsk {
-    hvis lengde(ca_der) == 0 { returner sann }
-    hvis info["status"] != "ok" { returner sann }
+    hvis lengde(ca_der) == 0 { returner usann }
+    hvis info["status"] != "ok" {
+        returner lengde(cert_der) == 32 og _lik(cert_der, ca_der)
+    }
+    la no_ms = builtin.tid_ms()
+    hvis no_ms <= 0 { returner usann }
+    la no_iso = tid.unix_til_iso(no_ms / 1000) + "Z"
+    hvis ikkje _gyldig_periode(info, no_iso) { returner usann }
+    hvis ikkje _gyldig_periode(x509.les_der(ca_der), no_iso) { returner usann }
     hvis _lik(cert_der, ca_der) { returner sann }
     returner x509.verifiser_signert_av(cert_der, ca_der)
 }
+# Peer-lista er utrygg input; berre ca_der frå klientopsjonane er tillitsanker.
+funksjon _verifiser_tenarkjede(info: ordbok, peer: liste, ca_der, host: tekst) -> boolsk {
+    returner _verifiser_peerkjede(info,peer,ca_der,host,sann)
+}
+funksjon _verifiser_klientkjede(info: ordbok, peer: liste, ca_der) -> boolsk {
+    returner _verifiser_peerkjede(info,peer,ca_der,"",usann)
+}
+funksjon _verifiser_peerkjede(info: ordbok, peer: liste, ca_der, host: tekst, server: boolsk) -> boolsk {
+    hvis lengde(peer) == 0 eller lengde(ca_der) == 0 { returner usann }
+    hvis info["status"] != "ok" {
+        returner lengde(peer) == 1 og lengde(peer[0]) == 32 og _lik(peer[0],ca_der)
+    }
+    la no_ms = builtin.tid_ms()
+    hvis no_ms <= 0 { returner usann }
+    la kjede: liste = []
+    for cert i peer { legg_til(kjede,cert) }
+    hvis ikkje _lik(kjede[lengde(kjede)-1],ca_der) { legg_til(kjede,ca_der) }
+    la anchor = x509.les_der(ca_der)
+    hvis anchor["status"] != "ok" { returner usann }
+    la trust: liste_tekst = [anchor["fingerprint_sha256"]]
+    la now = tid.unix_til_iso(no_ms / 1000)+"Z"
+    hvis server { returner xchain.valider_tls_tenar(kjede,trust,host,now)["gyldig"] }
+    returner xchain.valider_tls_klient(kjede,trust,now)["gyldig"]
+}
+funksjon _gyldig_periode(info: ordbok, no_iso: tekst) -> boolsk {
+    hvis info["status"] != "ok" { returner usann }
+    la før = info["not_before"]
+    la etter = info["not_after"]
+    hvis builtin.type(før) != "tekst" eller builtin.type(etter) != "tekst" { returner usann }
+    hvis lengde(før) != 20 eller lengde(etter) != 20 eller lengde(no_iso) != 20 { returner usann }
+    returner før <= no_iso og no_iso <= etter
+}
+
+funksjon _gyldig_delt(delt: liste_heiltall) -> boolsk {
+    hvis lengde(delt) != 32 { returner usann }
+    la samla = 0
+    for b i delt { samla = samla | b }
+    returner samla != 0
+}
+
+funksjon _krev32(nøkkel) {
+    hvis builtin.type(nøkkel) != "liste" og builtin.type(nøkkel) != "bytes" { kast "TLS: nokkel maa vere 32 byte" }
+    hvis lengde(nøkkel) != 32 { kast "TLS: nokkel maa vere 32 byte" }
+    for b i nøkkel {
+        hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { kast "TLS: ugyldig nokkelbyte" }
+    }
+}
+
+funksjon _klient_identitet(opts: ordbok) -> ordbok {
+    la leaf = _opt_liste(opts,"client_cert_der")
+    la certs: liste = []
+    hvis finnes_nøkkel(opts,"client_cert_chain") {
+        hvis builtin.type(opts["client_cert_chain"]) != "liste" { kast "TLS: client_cert_chain maa vere liste" }
+        hvis lengde(opts["client_cert_chain"]) == 0 { kast "TLS: client_cert_chain er tom" }
+        // Valider før kopiering; byggaren kontrollerer byte- og lengdegrensene.
+        hs.build_certificate_chain(opts["client_cert_chain"])
+        for cert i opts["client_cert_chain"] { legg_til(certs,_kopi(cert)) }
+        hvis lengde(leaf) > 0 og ikkje _lik(leaf,certs[0]) { kast "TLS: client_cert_der er ikkje fyrste sertifikat" }
+    } ellers hvis lengde(leaf) > 0 { legg_til(certs,_kopi(leaf)) }
+    la message = hs.build_certificate_chain(certs)
+    la seed = _opt_liste(opts,"client_priv_seed")
+    hvis lengde(certs) > 0 { _krev32(seed) }
+    returner {"message":message,"present":lengde(certs)>0,"seed":_kopi(seed)}
+}
 funksjon ny_klient(opts: ordbok) -> ordbok {
+    la identity = _klient_identitet(opts)
     la c_priv = opts["priv"]
+    _krev32(c_priv)
+    c_priv = _kopi(c_priv)
     returner {
         "rolle": "klient", "fase": "start", "suite": "chacha20",
         "priv": c_priv, "pub": dh.scalarmult_base(c_priv),
         "hostname": opts["hostname"],
-        "ca_der": _opt_liste(opts, "ca_der"),
-        "klient_cert": _opt_liste(opts, "client_cert_der"), "klient_seed": _opt_liste(opts, "client_priv_seed"),
+        "ca_der": _kopi(_opt_liste(opts, "ca_der")),
+        "klient_cert": _kopi(_opt_liste(opts, "client_cert_der")), "klient_seed": identity["seed"], "klient_identity":identity,
         "cert_requested": usann,
         "require_ocsp": finnes_nøkkel(opts, "require_ocsp") og opts["require_ocsp"],
-        "ocsp_der": [], "ocsp_stapled": usann, "ocsp_status": "",
+        "cert_chain": [], "ocsp_der": [], "ocsp_stapled": usann, "ocsp_status": "",
         "transcript": [], "inbuf": [],
         "seq_r": 0, "seq_w": 0,
         "peer_verified": usann, "peer_cert_present": usann, "peer_subject": "", "cipher": "", "tls_version": ""
     }
 }
+funksjon _tenar_identitet(opts: ordbok) -> ordbok {
+    la leaf = _opt_liste(opts,"cert_der") la certs: liste = []
+    hvis finnes_nøkkel(opts,"cert_chain") {
+        hvis builtin.type(opts["cert_chain"]) != "liste" eller lengde(opts["cert_chain"]) == 0 { kast "TLS: cert_chain maa vere ikkje-tom liste" }
+        hs.build_certificate_chain(opts["cert_chain"])
+        for cert i opts["cert_chain"] { legg_til(certs,_kopi(cert)) }
+        hvis lengde(leaf) > 0 og ikkje _lik(leaf,certs[0]) { kast "TLS: cert_der er ikkje fyrste sertifikat" }
+        leaf = certs[0]
+    } ellers hvis lengde(leaf) > 0 { legg_til(certs,_kopi(leaf)) }
+    la raw: liste_heiltall = [] la seed = _opt_liste(opts,"priv_seed")
+    hvis lengde(certs) == 0 {
+        seed = _opt_liste(opts,"id_seed") _krev32(seed)
+        raw = eddsa.public_key(seed) legg_til(certs,raw)
+    } ellers { _krev32(seed) }
+    la message = hs.build_certificate_chain_stapled(certs,_opt_liste(opts,"ocsp_der"))
+    returner {"message":message,"plain_message":hs.build_certificate_chain(certs),"leaf":_kopi(leaf),"raw_pub":raw,"seed":_kopi(seed)}
+}
 funksjon ny_tenar(opts: ordbok) -> ordbok {
     la s_priv = opts["priv"]
-    la t_cert = _opt_liste(opts, "cert_der")
-    la t_id_pub: liste_heiltall = []
-    hvis lengde(t_cert) == 0 { t_id_pub = eddsa.public_key(opts["id_seed"]) }
+    _krev32(s_priv)
+    s_priv = _kopi(s_priv)
+    la identity = _tenar_identitet(opts)
     returner {
         "rolle": "tenar", "fase": "start", "suite": "chacha20",
         "priv": s_priv, "pub": dh.scalarmult_base(s_priv),
-        "id_seed": opts["id_seed"], "id_pub": t_id_pub,
-        "cert_der": t_cert, "priv_seed": _opt_liste(opts, "priv_seed"),
+        "id_seed": identity["seed"], "id_pub": identity["raw_pub"], "tenar_identity":identity,
+        "cert_der": identity["leaf"], "priv_seed": identity["seed"],
         "krev_klient": finnes_nøkkel(opts, "require_client_cert") og opts["require_client_cert"],
-        "klient_ca": _opt_liste(opts, "client_ca_der"),
-        "crl_der": _opt_liste(opts, "crl_der"),
-        "ocsp_der": _opt_liste(opts, "ocsp_der"),
+        "klient_ca": _kopi(_opt_liste(opts, "client_ca_der")),
+        "crl_der": _kopi(_opt_liste(opts, "crl_der")),
+        "ocsp_der": _kopi(_opt_liste(opts, "ocsp_der")),
         "transcript": [], "inbuf": [],
         "seq_r": 0, "seq_w": 0,
         "peer_verified": usann, "peer_cert_present": usann, "peer_subject": "", "cipher": "", "tls_version": ""
@@ -145,11 +248,24 @@ funksjon _avled_app(s: ordbok) -> heiltall {
 funksjon _feil(melding: tekst) -> ordbok {
     returner {"status": "feil", "feil": melding, "ut": []}
 }
+funksjon _feil_alert(melding: tekst, description: heiltall) -> ordbok {
+    la result = _feil(melding) result["alert_description"] = description
+    returner result
+}
+funksjon _record_alert_code(result: ordbok) -> heiltall {
+    hvis finnes_nøkkel(result,"alert_description") { returner result["alert_description"] }
+    returner 80
+}
 
 # ─── Klient: bygg ClientHello og send ──────────────────────────────────────
 funksjon start(s: ordbok) -> liste_heiltall {
-    hvis s["rolle"] != "klient" { returner [] }
+    hvis s["rolle"] != "klient" og s["rolle"] != "tenar" { kast "TLS: ukjend sesjonsrolle" }
+    hvis s["fase"] != "start" eller lengde(s["transcript"]) != 0 eller _flagg(s,"read_closed") eller _flagg(s,"write_closed") { kast "TLS: start krev ny ubrukt sesjon" }
+    hvis s["rolle"] == "tenar" { returner [] }
     la CH = hs.build_client_hello({"random": _rnd32(), "session_id": [], "key_share_pub": s["pub"], "server_name": s["hostname"]})
+    la offered = hs.parse_client_hello(CH,4,lengde(CH))
+    s["sni_offered"] = hs.finn_ext(CH,offered["ext_start"],offered["ext_end"],0)["funne"]
+    s["ocsp_offered"] = hs.finn_ext(CH,offered["ext_start"],offered["ext_end"],5)["funne"]
     s["transcript"] = _saman(s["transcript"], CH)
     s["fase"] = "vent_sh"
     returner _rec_plain(22, CH)
@@ -161,7 +277,12 @@ funksjon _split_records(buf: liste_heiltall) -> ordbok {
     la p = 0
     mens p + 5 <= lengde(buf) {
         la len = (buf[p+3] << 8) | buf[p+4]
-        hvis p + 5 + len > lengde(buf) { stopp }
+        la kind = buf[p]
+        hvis kind < 20 eller kind > 23 { returner {"records":[],"rest":[],"feil":"TLS: ukjend record-type","alert_description":10} }
+        la limit = hvis kind == 23 da 16640 ellers 16384
+        hvis len > limit { returner {"records": [], "rest": [], "feil": "TLS: record overflow","alert_description":22} }
+        hvis (kind == 22 og len == 0) eller (kind == 23 og len < 17) { returner {"records":[],"rest":[],"feil":"TLS: ugyldig record-lengd","alert_description":50} }
+        hvis p + 5 + len > lengde(buf) { bryt }
         la r: liste_heiltall = []
         la i = p
         mens i < p + 5 + len { legg_til(r, buf[i]) i = i + 1 }
@@ -171,7 +292,7 @@ funksjon _split_records(buf: liste_heiltall) -> ordbok {
     la rest: liste_heiltall = []
     la j = p
     mens j < lengde(buf) { legg_til(rest, buf[j]) j = j + 1 }
-    returner {"records": records, "rest": rest}
+    returner {"records": records, "rest": rest, "feil": ""}
 }
 
 # Hent handshake-innhald frå eit plaintext record (type 22).
@@ -189,17 +310,63 @@ funksjon _slice(d: liste_heiltall, a: heiltall, b: heiltall) -> liste_heiltall {
     returner ut
 }
 
+// 0: vent på fleire byte, 1: eksakt komplett flight, -1: ugyldig.
+// Ingen transcript eller peer-identitet endrast før alle meldingane er komplette.
+funksjon _klient_flight_klar(data: liste_heiltall, certificate: boolsk) -> heiltall {
+    la types = [20] hvis certificate { types = [11,15,20] }
+    hvis certificate og lengde(data) >= 8 {
+        hvis data[0] == 11 og data[1] == 0 og data[2] == 0 og data[3] == 4 og data[4] == 0 og data[5] == 0 og data[6] == 0 og data[7] == 0 { types = [11,20] }
+    }
+    la p = 0
+    for kind i types {
+        hvis lengde(data)-p < 4 { returner 0 }
+        hvis data[p] != kind { returner -1 }
+        la size = (data[p+1] << 16) | (data[p+2] << 8) | data[p+3]
+        hvis size > 1048572 { returner -1 }
+        hvis size > lengde(data)-p-4 { returner 0 }
+        p = p+4+size
+    }
+    hvis p != lengde(data) { returner -1 }
+    returner 1
+}
+funksjon _krypter_klient_flight(s: ordbok, data: liste_heiltall) -> liste_heiltall {
+    returner _krypter_hs_flight(s,data,"ck_hs")
+}
+funksjon _krypter_hs_flight(s: ordbok, data: liste_heiltall, key: tekst) -> liste_heiltall {
+    hvis lengde(data) == 0 eller lengde(data) > 1048576 { kast "TLS: ugyldig handshake-flightstorleik" }
+    la out: liste_heiltall = [] la p = 0 la seq = 0
+    mens p < lengde(data) {
+        la end = p+16384 hvis end > lengde(data) { end = lengde(data) }
+        la record = rec.krypter_post(s[key]["key"],s[key]["iv"],seq,22,_slice(data,p,end))
+        for b i record { legg_til(out,b) }
+        seq = seq+1 p = end
+    }
+    s["seq_w_hs"] = seq
+    returner out
+}
+
 # ─── Tenar: motta ClientHello, send SH + kryptert flight ────────────────────
+funksjon _gyldig_ccs(record: liste_heiltall) -> boolsk {
+    returner lengde(record) == 6 og record[0] == 20 og record[3] == 0 og record[4] == 1 og record[5] == 1
+}
 funksjon _tenar_motta(s: ordbok, records: liste) -> ordbok {
     hvis s["fase"] == "start" {
         hvis lengde(records) < 1 { returner _feil("ventar ClientHello") }
         la chrec = records[0]
-        hvis chrec[0] != 22 { returner _feil("forventa handshake-record") }
+        hvis chrec[0] == 21 { returner _feil("TLS: motteken alert") }
+        hvis chrec[0] != 22 { returner _feil_alert("forventa handshake-record",10) }
         la ch = _rec_body(chrec)
         la ph = hs.parse_handshake(ch, 0)
-        hvis ikkje ph["ok"] eller ph["type"] != 1 { returner _feil("ugyldig ClientHello") }
+        hvis ikkje ph["ok"] eller ph["type"] != 1 eller ph["next"] != lengde(ch) { returner _feil_alert("ugyldig ClientHello",50) }
         la cparsed = hs.parse_client_hello(ch, ph["start"], ph["end"])
-        hvis ikkje cparsed["ok"] { returner _feil("kunne ikkje parse ClientHello") }
+        hvis ikkje cparsed["ok"] { returner _feil_alert("kunne ikkje parse ClientHello",50) }
+        hvis ikkje hs.client_profile_ok(ch,cparsed) { returner _feil_alert("ClientHello tilbyr ikkje støtta TLS-profil",40) }
+        // Komplette records etter CH må ikkje forsvinne ved fasebytet.
+        la extra = 1
+        mens extra < lengde(records) {
+            hvis ikkje _gyldig_ccs(records[extra]) { returner _feil_alert("TLS: uventa record etter ClientHello",10) }
+            extra = extra+1
+        }
         s["transcript"] = _saman(s["transcript"], _slice(ch, 0, ph["next"]))
         # ServerHello — spegle klientens legacy_session_id (RFC 8446 §4.1.3:
         # ServerHello.legacy_session_id_echo MÅ vere lik ClientHello.legacy_session_id;
@@ -207,16 +374,15 @@ funksjon _tenar_motta(s: ordbok, records: liste) -> ordbok {
         la SH = hs.build_server_hello({"random": _rnd32(), "session_id": cparsed["session_id"], "key_share_pub": s["pub"]})
         s["transcript"] = _saman(s["transcript"], SH)
         la delt = dh.scalarmult(s["priv"], cparsed["key_share_pub"])
+        hvis ikkje _gyldig_delt(delt) { returner _feil_alert("X25519: ugyldig delt loyndom",47) }
         _avled_hs(s, delt)
         # Server flight (rå Ed25519-identitet som cert — M2a)
         la EE = hs.build_encrypted_extensions()
         s["transcript"] = _saman(s["transcript"], EE)
         la CREQ: liste_heiltall = []
         hvis s["krev_klient"] { CREQ = hs.build_certificate_request() s["transcript"] = _saman(s["transcript"], CREQ) }
-        la srv_cert = s["cert_der"]
-        hvis lengde(srv_cert) == 0 { srv_cert = s["id_pub"] }
-        la CERT: liste_heiltall = []
-        hvis lengde(s["ocsp_der"]) > 0 { CERT = hs.build_certificate_stapled(srv_cert, s["ocsp_der"]) } ellers { CERT = hs.build_certificate(srv_cert) }
+        la CERT = s["tenar_identity"]["message"]
+        hvis ikkje cparsed["ocsp_requested"] { CERT = s["tenar_identity"]["plain_message"] }
         s["transcript"] = _saman(s["transcript"], CERT)
         la th_cert = ks.transcript_hash(s["transcript"])
         la cv_content = hs.certificate_verify_content("TLS 1.3, server CertificateVerify", th_cert)
@@ -229,24 +395,46 @@ funksjon _tenar_motta(s: ordbok, records: liste) -> ordbok {
         la SFIN = hs.build_finished(_finished_mac(s["s_hs"], th_cv))
         s["transcript"] = _saman(s["transcript"], SFIN)
         _avled_app(s)
-        # Krypter heile flighten (EE||CERT||CV||SFIN) som eitt record under sk_hs.
+        # Krypter EE||CREQ?||CERT||CV||SFIN i records under sk_hs.
         la flight = _saman(_saman(_saman(_saman(EE, CREQ), CERT), CV), SFIN)
-        la enc = rec.krypter_post(s["sk_hs"]["key"], s["sk_hs"]["iv"], 0, 22, flight)
+        la enc = _krypter_hs_flight(s,flight,"sk_hs")
         s["fase"] = "vent_cfin"
         s["seq_r"] = 0
         returner {"status": "ventande", "feil": "", "ut": _saman(_rec_plain(22, SH), enc)}
     }
     hvis s["fase"] == "vent_cfin" {
-        hvis lengde(records) < 1 { returner _feil("ventar klient-flight") }
-        la dec = rec.dekrypter_post(s["ck_hs"]["key"], s["ck_hs"]["iv"], 0, records[0])
-        hvis dec["status"] != "ok" eller dec["type"] != 22 { returner _feil("kunne ikkje dekryptere klient-flight") }
-        la cf = dec["plaintext"]
+        hvis ikkje finnes_nøkkel(s,"hs_buf") { s["hs_buf"] = [] s["seq_r_hs"] = 0 }
+        la ri = 0 la ready = 0
+        mens ri < lengde(records) {
+            la record = records[ri] ri = ri+1
+            hvis record[0] == 20 {
+                hvis ikkje _gyldig_ccs(record) { returner _feil_alert("TLS: ugyldig ChangeCipherSpec",10) }
+                fortsett
+            }
+            hvis record[0] == 21 { returner _feil("TLS: motteken alert") }
+            hvis record[0] != 23 { returner _feil_alert("TLS: uventa plaintext record",10) }
+            la dec = rec.dekrypter_post(s["ck_hs"]["key"],s["ck_hs"]["iv"],s["seq_r_hs"],record)
+            hvis dec["status"] != "ok" { returner _feil_alert("kunne ikkje dekryptere klient-flight",_record_alert_code(dec)) }
+            s["seq_r_hs"] = s["seq_r_hs"]+1
+            hvis dec["type"] == 21 { returner _feil("TLS: motteken kryptert alert") }
+            hvis dec["type"] != 22 { returner _feil_alert("TLS: uventa klient record-type",10) }
+            hvis lengde(s["hs_buf"])+lengde(dec["plaintext"]) > 1048576 { returner _feil_alert("TLS: klient-flight for stor",80) }
+            s["hs_buf"] = _saman(s["hs_buf"],dec["plaintext"])
+            ready = _klient_flight_klar(s["hs_buf"],s["krev_klient"])
+            hvis ready < 0 { returner _feil("TLS: ugyldig klient-flight") }
+            hvis ready == 1 { bryt }
+        }
+        hvis ready == 0 { returner {"status":"ventande","feil":"","ut":[]} }
+        la cf = s["hs_buf"]
         la p = 0
         hvis s["krev_klient"] {
             la cph = hs.parse_handshake(cf, p)
             hvis ikkje cph["ok"] eller cph["type"] != 11 { returner _feil("forventa klient Certificate") }
             la ccobj = hs.parse_certificate(cf, cph["start"], cph["end"])
-            hvis ikkje ccobj["ok"] eller lengde(ccobj["cert_der"]) == 0 { returner _feil("manglar klientsertifikat") }
+            hvis ikkje ccobj["ok"] { returner _feil_alert("ugyldig klient Certificate",50) }
+            hvis lengde(ccobj["cert_der"]) == 0 { returner _feil_alert("manglar klientsertifikat",116) }
+            // Vaar CertificateRequest ber ikkje om CertificateEntry-utvidingar.
+            hvis ikkje hs.certificate_offers_ok(ccobj,usann) { returner _feil_alert("ikkje-forespurd klient Certificate-utviding",110) }
             la kc_der = ccobj["cert_der"]
             s["transcript"] = _saman(s["transcript"], _slice(cf, p, cph["next"]))
             la th_ccert = ks.transcript_hash(s["transcript"])
@@ -254,15 +442,13 @@ funksjon _tenar_motta(s: ordbok, records: liste) -> ordbok {
             la vph = hs.parse_handshake(cf, p)
             hvis ikkje vph["ok"] eller vph["type"] != 15 { returner _feil("forventa klient CertificateVerify") }
             la vobj = hs.parse_certificate_verify(cf, vph["start"], vph["end"])
-            hvis ikkje vobj["ok"] { returner _feil("ugyldig klient CertificateVerify") }
+            hvis ikkje vobj["ok"] eller vobj["alg"] != hs.SIG_ED25519() { returner _feil("ugyldig klient CertificateVerify-algoritme") }
             la cvc = hs.certificate_verify_content("TLS 1.3, client CertificateVerify", th_ccert)
             la kk = x509.hent_offentleg_nøkkel(kc_der)
             hvis kk["status"] != "ok" eller kk["type"] != "ed25519" { returner _feil("klientsertifikat ikkje Ed25519") }
-            hvis ikkje eddsa.verify(kk["pub"], cvc, vobj["signatur"]) { returner _feil("klient CertificateVerify ugyldig") }
-            hvis lengde(s["klient_ca"]) > 0 {
-                hvis ikkje (_lik(kc_der, s["klient_ca"]) eller x509.verifiser_signert_av(kc_der, s["klient_ca"])) { returner _feil("klientsertifikat ikkje tiltrudd") }
-            }
+            hvis ikkje eddsa.verify(kk["pub"], cvc, vobj["signatur"]) { returner _feil_alert("klient CertificateVerify ugyldig",51) }
             la kinfo = x509.les_der(kc_der)
+            hvis ikkje _verifiser_klientkjede(kinfo, ccobj["chain"], s["klient_ca"]) { returner _feil_alert("klientsertifikat ikkje tiltrudd",46) }
             hvis kinfo["status"] == "ok" { s["peer_subject"] = kinfo["subject"] }
             hvis lengde(s["crl_der"]) > 0 og kinfo["status"] == "ok" {
                 hvis ikkje x509.verifiser_signert_av(s["crl_der"], s["klient_ca"]) { returner _feil("CRL-signatur ugyldig") }
@@ -282,13 +468,21 @@ funksjon _tenar_motta(s: ordbok, records: liste) -> ordbok {
         hvis ikkje ph["ok"] eller ph["type"] != 20 { returner _feil("forventa Finished") }
         la cf_obj = hs.parse_finished(cf, ph["start"], ph["end"])
         la th_fin = ks.transcript_hash(s["transcript"])
-        hvis ikkje _lik(cf_obj["verify_data"], _finished_mac(s["c_hs"], th_fin)) { returner _feil("client Finished MAC feil") }
+        hvis ikkje _lik(cf_obj["verify_data"], _finished_mac(s["c_hs"], th_fin)) { returner _feil_alert("client Finished MAC feil",51) }
         s["transcript"] = _saman(s["transcript"], _slice(cf, p, ph["next"]))
+        s["hs_buf"] = []
         s["cipher"] = "TLS_CHACHA20_POLY1305_SHA256"
         s["tls_version"] = "TLSv1.3"
         s["fase"] = "etablert"
         s["seq_w"] = 0
         s["seq_r"] = 0
+        // Byt først til app-nøklar når klient-Finished er verifisert.
+        la remaining: liste_heiltall = []
+        mens ri < lengde(records) {
+            for b i records[ri] { legg_til(remaining,b) }
+            ri = ri+1
+        }
+        s["inbuf"] = _saman(remaining,s["inbuf"])
         returner {"status": "ferdig", "feil": "", "ut": []}
     }
     returner _feil("uventa tenar-fase " + s["fase"])
@@ -298,20 +492,68 @@ funksjon _tenar_motta(s: ordbok, records: liste) -> ordbok {
 # krypterte records, og flight fordelt over fleire motta()-kall) ──────────────
 # Parse komplette handshake-meldingar frå s["hs_buf"], prosesser kvar. Returnerer
 # ferdig når server Finished er verifisert (då er transcript = CH..server-Finished).
+funksjon _klientsertifikat_valbart(s, data, start: heiltall, end: heiltall) -> boolsk {
+    hvis ikkje finnes_nøkkel(s,"klient_identity") eller ikkje s["klient_identity"]["present"] { returner usann }
+    la filters = hs.finn_ext(data,start+3,end,48)
+    hvis filters["funne"] og lengde(filters["data"]) > 2 { returner usann }
+    la algorithms = hs.finn_ext(data,start+3,end,50)
+    hvis ikkje algorithms["funne"] { algorithms = hs.finn_ext(data,start+3,end,13) }
+    hvis ikkje algorithms["funne"] { returner usann }
+    la message = s["klient_identity"]["message"]
+    la certs = hs.parse_certificate(message,4,lengde(message))
+    hvis ikkje certs["ok"] { returner usann }
+    la i = 0
+    for cert i certs["chain"] {
+        hvis lengde(cert) == 32 {
+            hvis ikkje hs._vec16_has(algorithms["data"],hs.SIG_ED25519()) { returner usann }
+        } ellers {
+            la fields = xchain.hent_felt(cert)
+            hvis ikkje fields["ok"] { returner usann }
+            la skip = i == lengde(certs["chain"])-1 og fields["self_issued"]
+            hvis ikkje skip {
+                la scheme = 0
+                hvis fields["sig_alg_oid"] == xchain.OID_ED25519() { scheme = 2055 }
+                hvis fields["sig_alg_oid"] == xchain.OID_RSA_SHA256() { scheme = 1025 }
+                hvis fields["sig_alg_oid"] == xchain.OID_ECDSA_SHA256() { scheme = 1027 }
+                hvis scheme == 0 eller ikkje hs._vec16_has(algorithms["data"],scheme) { returner usann }
+            }
+        }
+        i = i+1
+    }
+    returner lengde(certs["chain"]) > 0
+}
 funksjon _klient_prosesser_hs(s: ordbok) -> ordbok {
+    hvis ikkje finnes_nøkkel(s,"hs_stage") { s["hs_stage"] = 0 }
     la buf = s["hs_buf"]
     la p = 0
     mens p + 4 <= lengde(buf) {
+        la size = (buf[p+1] << 16) | (buf[p+2] << 8) | buf[p+3]
+        hvis size > 1048572 { returner _feil_alert("TLS: handshake-melding for stor",80) }
         la mph = hs.parse_handshake(buf, p)
-        hvis ikkje mph["ok"] eller mph["next"] > lengde(buf) { stopp }   # ufullstendig → vent på meir
+        hvis ikkje mph["ok"] eller mph["next"] > lengde(buf) { bryt }   # ufullstendig → vent på meir
         la raw = _slice(buf, p, mph["next"])
         la t = mph["type"]
+        la stage = s["hs_stage"]
+        la allowed = (t == 8 og stage == 0) eller (t == 13 og stage == 1) eller (t == 11 og (stage == 1 eller stage == 2)) eller (t == 15 og stage == 3) eller (t == 20 og stage == 4)
+        hvis ikkje allowed { returner _feil_alert("TLS: handshake-melding i feil rekkjefølgje",10) }
+        hvis t == 8 { s["hs_stage"] = 1 }
+        hvis t == 13 { s["hs_stage"] = 2 }
+        hvis t == 11 { s["hs_stage"] = 3 }
+        hvis t == 15 { s["hs_stage"] = 4 }
+        hvis t == 20 {
+            hvis mph["next"] != lengde(buf) { returner _feil_alert("TLS: ekstra byte etter server Finished",10) }
+            s["hs_stage"] = 5
+        }
+
         hvis t == 8 {
+            hvis ikkje hs.encrypted_extensions_profile_ok(buf,mph["start"],mph["end"],_flagg(s,"sni_offered")) { returner _feil("ugyldig EncryptedExtensions eller ikkje-tilbydd utviding") }
             s["transcript"] = _saman(s["transcript"], raw)
         } ellers hvis t == 11 {
             la cobj = hs.parse_certificate(buf, mph["start"], mph["end"])
-            hvis ikkje cobj["ok"] { returner _feil("ugyldig Certificate") }
+            hvis ikkje cobj["ok"] eller lengde(cobj["chain"]) == 0 { returner _feil_alert("ugyldig eller tom tenar Certificate",50) }
+            hvis ikkje hs.certificate_offers_ok(cobj,_flagg(s,"ocsp_offered")) { returner _feil_alert("ikkje-forespurd tenar Certificate-utviding",110) }
             s["cert_pub"] = cobj["cert_der"]
+            s["cert_chain"] = cobj["chain"]
             hvis finnes_nøkkel(cobj, "ocsp") { s["ocsp_der"] = cobj["ocsp"] }
             s["cert_info"] = x509.les_der(cobj["cert_der"])
             s["cert_key"] = x509.hent_offentleg_nøkkel(cobj["cert_der"])
@@ -319,7 +561,7 @@ funksjon _klient_prosesser_hs(s: ordbok) -> ordbok {
             s["th_cert"] = ks.transcript_hash(s["transcript"])
         } ellers hvis t == 15 {
             la cvobj = hs.parse_certificate_verify(buf, mph["start"], mph["end"])
-            hvis ikkje cvobj["ok"] { returner _feil("ugyldig CertificateVerify") }
+            hvis ikkje cvobj["ok"] { returner _feil_alert("ugyldig CertificateVerify",50) }
             la cv_content = hs.certificate_verify_content("TLS 1.3, server CertificateVerify", s["th_cert"])
             la alg = cvobj["alg"]
             la cv_ok = usann
@@ -339,23 +581,25 @@ funksjon _klient_prosesser_hs(s: ordbok) -> ordbok {
                 cv_ok = x509.verifiser_data_rsa_pss(s["cert_pub"], cv_content, cvobj["signatur"])
                 s["peer_subject"] = x509.subject_cn(s["cert_pub"])
             }
-            hvis ikkje cv_ok { returner _feil("CertificateVerify-signatur ugyldig (alg " + tekst(alg) + ")") }
-            s["peer_verified"] = sann
+            hvis ikkje cv_ok { returner _feil_alert("CertificateVerify-signatur ugyldig (alg " + tekst(alg) + ")",51) }
             hvis ikkje _verifiser_vertsnamn(s["cert_info"], s["hostname"]) {
-                returner _feil("sertifikat gjeld ikkje vertsnamn " + s["hostname"])
+                returner _feil_alert("sertifikat gjeld ikkje vertsnamn " + s["hostname"],42)
             }
-            hvis ikkje _verifiser_tillit(s["cert_info"], s["cert_pub"], s["ca_der"]) {
-                returner _feil("sertifikat ikkje tiltrudd")
+            hvis ikkje _verifiser_tenarkjede(s["cert_info"], s["cert_chain"], s["ca_der"], s["hostname"]) {
+                returner _feil_alert("sertifikat ikkje tiltrudd",46)
             }
+            s["peer_verified"] = sann
             s["transcript"] = _saman(s["transcript"], raw)
         } ellers hvis t == 20 {
             la sfobj = hs.parse_finished(buf, mph["start"], mph["end"])
             la th_cv = ks.transcript_hash(s["transcript"])
-            hvis ikkje _lik(sfobj["verify_data"], _finished_mac(s["s_hs"], th_cv)) { returner _feil("server Finished MAC feil") }
+            hvis ikkje _lik(sfobj["verify_data"], _finished_mac(s["s_hs"], th_cv)) { returner _feil_alert("server Finished MAC feil",51) }
             s["transcript"] = _saman(s["transcript"], raw)
             s["hs_buf"] = _slice(buf, mph["next"], lengde(buf))
             returner {"status": "ferdig", "feil": "", "ut": []}
         } ellers hvis t == 13 {
+            hvis ikkje hs.parse_handshake_extensions(buf,mph["start"],mph["end"],sann) { returner _feil("ugyldig CertificateRequest") }
+            s["client_cert_eligible"] = _klientsertifikat_valbart(s,buf,mph["start"],mph["end"])
             s["cert_requested"] = sann
             s["transcript"] = _saman(s["transcript"], raw)
         } ellers {
@@ -380,8 +624,8 @@ funksjon _vert_matchar_san(hostname: tekst, sans: liste_tekst) -> ordbok {
         hvis builtin.starts_with(san, "DNS:") {
             har_san = sann
             la navn = builtin.lower(builtin.slice(san, 4, lengde(san)))
-            hvis navn == hn { treff = sann }
-            hvis builtin.starts_with(navn, "*.") {
+            hvis ikkje ip.er_ip_host(hostname) og navn == hn { treff = sann }
+            hvis ikkje ip.er_ip_host(hostname) og builtin.starts_with(navn, "*.") {
                 la suffix = builtin.slice(navn, 1, lengde(navn))
                 hvis builtin.ends_with(hn, suffix) {
                     la fram = builtin.slice(hn, 0, lengde(hn) - lengde(suffix))
@@ -390,7 +634,7 @@ funksjon _vert_matchar_san(hostname: tekst, sans: liste_tekst) -> ordbok {
             }
         } ellers hvis builtin.starts_with(san, "IP:") {
             har_san = sann
-            hvis builtin.slice(san, 3, lengde(san)) == hostname { treff = sann }
+            hvis ip.matchar(hostname,builtin.slice(san, 3, lengde(san))) { treff = sann }
         }
         i = i + 1
     }
@@ -399,10 +643,10 @@ funksjon _vert_matchar_san(hostname: tekst, sans: liste_tekst) -> ordbok {
 
 funksjon _verifiser_vertsnamn(info: ordbok, hostname: tekst) -> boolsk {
     hvis hostname == "" { returner sann }
-    hvis info["status"] != "ok" { returner sann }
+    hvis info["status"] != "ok" { returner usann }
     la res = _vert_matchar_san(hostname, info["sans"])
     hvis res["treff"] { returner sann }
-    hvis res["har_san"] { returner usann }
+    hvis res["har_san"] eller ip.er_ip_host(hostname) { returner usann }
     la cn = builtin.lower(_cn_frå_subject(info["subject"]))
     returner cn != "" og cn == builtin.lower(hostname)
 }
@@ -413,28 +657,38 @@ funksjon _klient_motta(s: ordbok, records: liste) -> ordbok {
         la r = records[ri]
         la rtype = r[0]
         ri = ri + 1
-        hvis rtype == 20 { fortsett }   # ChangeCipherSpec (middleware-compat) — hopp over
+        hvis rtype == 20 {
+            hvis (s["fase"] != "vent_sh" og s["fase"] != "vent_flight") eller ikkje _gyldig_ccs(r) { returner _feil_alert("TLS: ugyldig ChangeCipherSpec eller feil fase",10) }
+            fortsett
+        }
         hvis s["fase"] == "vent_sh" {
-            hvis rtype != 22 { returner _feil("forventa ServerHello, fekk record-type " + tekst(rtype)) }
+            hvis rtype == 21 { returner _feil("TLS: motteken alert") }
+            hvis rtype != 22 { returner _feil_alert("forventa ServerHello, fekk record-type " + tekst(rtype),10) }
             la sh = _rec_body(r)
             la ph = hs.parse_handshake(sh, 0)
-            hvis ikkje ph["ok"] eller ph["type"] != 2 { returner _feil("ugyldig ServerHello") }
+            hvis ikkje ph["ok"] eller ph["type"] != 2 eller ph["next"] != lengde(sh) { returner _feil_alert("ugyldig ServerHello",50) }
             la sparsed = hs.parse_server_hello(sh, ph["start"], ph["end"])
-            hvis ikkje sparsed["ok"] { returner _feil("kunne ikkje parse ServerHello") }
+            hvis ikkje sparsed["ok"] { returner _feil_alert("kunne ikkje parse ServerHello",50) }
+            hvis sparsed["suite"] != hs.SUITE_CHACHA20() eller sparsed["valgt_versjon"] != 772 eller lengde(sparsed["key_share_pub"]) != 32 eller lengde(sparsed["session_id"]) != 0 { returner _feil_alert("ServerHello valde ikkje tilbydd TLS-profil",47) }
             s["transcript"] = _saman(s["transcript"], _slice(sh, 0, ph["next"]))
             la delt = dh.scalarmult(s["priv"], sparsed["key_share_pub"])
+            hvis ikkje _gyldig_delt(delt) { returner _feil_alert("X25519: ugyldig delt loyndom",47) }
             _avled_hs(s, delt)
             s["hs_buf"] = []
             s["seq_r_hs"] = 0
+            s["hs_stage"] = 0
             s["cert_pub"] = []
             s["th_cert"] = []
             s["fase"] = "vent_flight"
         } ellers hvis s["fase"] == "vent_flight" {
-            hvis rtype != 23 { returner _feil("forventa kryptert record, fekk " + tekst(rtype)) }
+            hvis rtype == 21 { returner _feil("TLS: motteken alert") }
+            hvis rtype != 23 { returner _feil_alert("forventa kryptert record, fekk " + tekst(rtype),10) }
             la dec = rec.dekrypter_post(s["sk_hs"]["key"], s["sk_hs"]["iv"], s["seq_r_hs"], r)
-            hvis dec["status"] != "ok" { returner _feil("kunne ikkje dekryptere hs-record") }
+            hvis dec["status"] != "ok" { returner _feil_alert("kunne ikkje dekryptere hs-record",_record_alert_code(dec)) }
             s["seq_r_hs"] = s["seq_r_hs"] + 1
-            hvis dec["type"] != 22 { fortsett }   # ikkje handshake (t.d. alert/CCS-inner) — hopp
+            hvis dec["type"] == 21 { returner _feil("TLS: motteken kryptert alert") }
+            hvis dec["type"] != 22 { returner _feil_alert("TLS: uventa kryptert record-type i handshake",10) }
+            hvis lengde(s["hs_buf"])+lengde(dec["plaintext"]) > 1048576 { returner _feil_alert("TLS: handshake-buffer for stor",80) }
             s["hs_buf"] = _saman(s["hs_buf"], dec["plaintext"])
             la pr = _klient_prosesser_hs(s)
             hvis pr["status"] == "feil" { returner pr }
@@ -443,15 +697,14 @@ funksjon _klient_motta(s: ordbok, records: liste) -> ordbok {
                 s["ocsp_stapled"] = lengde(s["ocsp_der"]) > 0
                 hvis s["ocsp_stapled"] { s["ocsp_status"] = x509.ocsp_status(s["ocsp_der"]) }
                 hvis s["require_ocsp"] {
-                    hvis ikkje s["ocsp_stapled"] { returner _feil("OCSP staple required") }
-                    hvis s["ocsp_status"] != "good" { returner _feil("OCSP certificate status not good") }
+                    returner _feil("OCSP: kryptografisk verifisering av respons er ikkje implementert")
                 }
                 _avled_app(s)
                 s["cipher"] = "TLS_CHACHA20_POLY1305_SHA256"
                 s["tls_version"] = "TLSv1.3"
                 la klient_flight: liste_heiltall = []
-                hvis s["cert_requested"] og lengde(s["klient_cert"]) > 0 {
-                    la CCERT = hs.build_certificate(s["klient_cert"])
+                hvis s["cert_requested"] og _flagg(s,"client_cert_eligible") {
+                    la CCERT = s["klient_identity"]["message"]
                     s["transcript"] = _saman(s["transcript"], CCERT)
                     la th_cc = ks.transcript_hash(s["transcript"])
                     la ccv_content = hs.certificate_verify_content("TLS 1.3, client CertificateVerify", th_cc)
@@ -459,15 +712,27 @@ funksjon _klient_motta(s: ordbok, records: liste) -> ordbok {
                     la CCV = hs.build_certificate_verify(hs.SIG_ED25519(), ccv_sig)
                     s["transcript"] = _saman(s["transcript"], CCV)
                     klient_flight = _saman(CCERT, CCV)
+                } ellers hvis s["cert_requested"] {
+                    la empty = hs.build_certificate_chain([])
+                    s["transcript"] = _saman(s["transcript"],empty)
+                    klient_flight = empty
                 }
                 la th_fin = ks.transcript_hash(s["transcript"])
                 la CFIN = hs.build_finished(_finished_mac(s["c_hs"], th_fin))
                 klient_flight = _saman(klient_flight, CFIN)
-                la enc = rec.krypter_post(s["ck_hs"]["key"], s["ck_hs"]["iv"], 0, 22, klient_flight)
+                la enc = _krypter_klient_flight(s,klient_flight)
                 s["transcript"] = _saman(s["transcript"], CFIN)
                 s["fase"] = "etablert"
                 s["seq_w"] = 0
                 s["seq_r"] = 0
+                // _split_records har allereie skilt ut komplette etterfølgjande records.
+                // Legg dei tilbake framfor eventuell ufullstendig transportrest.
+                la remaining: liste_heiltall = []
+                mens ri < lengde(records) {
+                    for b i records[ri] { legg_til(remaining,b) }
+                    ri = ri+1
+                }
+                s["inbuf"] = _saman(remaining,s["inbuf"])
                 returner {"status": "ferdig", "feil": "", "ut": enc}
             }
         } ellers {
@@ -478,9 +743,54 @@ funksjon _klient_motta(s: ordbok, records: liste) -> ordbok {
 }
 
 # Hovudinngang: mat inn byte, få {status, ut, feil}. status: ventande|ferdig|feil.
+funksjon _avbryt(s: ordbok) {
+    s["fase"] = "feil" s["peer_verified"] = usann
+    s["inbuf"] = [] s["hs_buf"] = [] s["postbuf"] = []
+    s["read_closed"] = sann s["write_closed"] = sann
+    s["key_update_pending"] = usann
+}
+funksjon _handshake_alert(s: ordbok, description: heiltall) -> liste_heiltall {
+    hvis _flagg(s,"write_closed") { returner [] }
+    # Plaintext er berre tillate foer nokkelmaterialet for skriveretninga finst.
+    hvis s["rolle"] == "klient" og s["fase"] == "vent_sh" og ikkje finnes_nøkkel(s,"ck_hs") og ikkje finnes_nøkkel(s,"ck_ap") { returner _rec_plain(21,[2,description]) }
+    hvis s["rolle"] == "tenar" og s["fase"] == "start" og ikkje finnes_nøkkel(s,"sk_hs") og ikkje finnes_nøkkel(s,"sk_ap") { returner _rec_plain(21,[2,description]) }
+    la key = "" la counter = ""
+    hvis s["rolle"] == "klient" og s["fase"] == "vent_flight" {
+        key = "ck_hs" counter = "seq_w_hs"
+    } ellers hvis s["rolle"] == "tenar" og s["fase"] == "vent_cfin" {
+        # Server Finished er alt sendt: serverens skriveretning brukar app-nokkel.
+        key = "sk_ap" counter = "seq_w"
+    } ellers { returner [] }
+    hvis ikkje finnes_nøkkel(s,key) { returner [] }
+    la seq = 0 hvis finnes_nøkkel(s,counter) { seq = s[counter] }
+    la keys = s[key]
+    la wire = rec.krypter_post(keys["key"],keys["iv"],seq,21,[2,description])
+    s[counter] = seq+1
+    returner wire
+}
 funksjon motta(s: ordbok, innkomande: liste_heiltall) -> ordbok {
+    hvis s["fase"] == "feil" { returner _feil("TLS-sesjonen er avslutta etter feil") }
+    la resultat = {}
+    prøv { resultat = _motta_aktiv(s, innkomande) }
+    fang (e) { resultat = _feil_alert("TLS: " + tekst(e),80) }
+    hvis resultat["status"] == "feil" {
+        hvis finnes_nøkkel(resultat,"alert_description") {
+            prøv { resultat["ut"] = _handshake_alert(s,resultat["alert_description"]) }
+            fang (e) { resultat["ut"] = [] }
+        }
+        _avbryt(s)
+    }
+    returner resultat
+}
+
+funksjon _motta_aktiv(s: ordbok, innkomande: liste_heiltall) -> ordbok {
+    hvis lengde(s["inbuf"]) + lengde(innkomande) > 1048576 { returner _feil("TLS: innbuffergrense") }
+    for b i innkomande {
+        hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { returner _feil("TLS: ugyldig byte") }
+    }
     s["inbuf"] = _saman(s["inbuf"], innkomande)
     la delt = _split_records(s["inbuf"])
+    hvis delt["feil"] != "" { returner _feil_alert(delt["feil"],delt["alert_description"]) }
     s["inbuf"] = delt["rest"]
     la records = delt["records"]
     hvis lengde(records) == 0 { returner {"status": "ventande", "feil": "", "ut": []} }
@@ -490,16 +800,243 @@ funksjon motta(s: ordbok, innkomande: liste_heiltall) -> ordbok {
 
 # ─── Applikasjonsdata ───────────────────────────────────────────────────────
 funksjon krypter_app(s: ordbok, data: liste_heiltall) -> liste_heiltall {
+    hvis _flagg(s,"write_closed") { kast "TLS: skriving er avslutta" }
+    hvis s["fase"] != "etablert" { kast "TLS: applikasjonsdata krev etablert sesjon" }
+    hvis finnes_nøkkel(s, "key_update_pending") og s["key_update_pending"] { kast "TLS: KeyUpdate-svar krevst før applikasjonsdata" }
+    # Reserver siste støtta record til KeyUpdate eller close_notify.
+    hvis s["seq_w"] >= rec.MAKS_SEKVENS() { kast "TLS: KeyUpdate krevst ved sekvensgrensa" }
     la keys = hvis s["rolle"] == "klient" da s["ck_ap"] ellers s["sk_ap"]
     la post = rec.krypter_post(keys["key"], keys["iv"], s["seq_w"], 23, data)
     s["seq_w"] = s["seq_w"] + 1
     returner post
 }
+
+// Vi brukar ikkje resumption. NewSessionTicket blir avgrensa og KeyUpdate
+// oppdaterer mottaksnøklar; ukjende handshake-meldingar blir avviste.
+// RFC 8446 §§4.6.3, 5.1, 7.2: KeyUpdate blir sendt under gammal nøkkel;
+// neste record startar på sekvens 0 under ny trafikk-løyndom.
+funksjon _oppdater_app_nøkkel(s: ordbok, write: boolsk) {
+    la client = s["rolle"] == "klient"
+    la cdir = (write og client) eller (ikkje write og ikkje client)
+    la secret_name = hvis cdir da "c_ap" ellers "s_ap"
+    la key_name = hvis cdir da "ck_ap" ellers "sk_ap"
+    la next = ks.expand_label(s[secret_name], "traffic upd", [], 32)
+    la keys = rec.traffic_keys(next)
+    s[secret_name] = next s[key_name] = keys
+    hvis write { s["seq_w"] = 0 } ellers { s["seq_r"] = 0 }
+}
+funksjon key_update(s: ordbok, request: boolsk) -> liste_heiltall {
+    hvis _flagg(s,"write_closed") { kast "TLS: skriving er avslutta" }
+    hvis s["fase"] != "etablert" { kast "TLS: KeyUpdate krev etablert sesjon" }
+    hvis request og finnes_nøkkel(s, "key_update_pending") og s["key_update_pending"] { kast "TLS: KeyUpdate-svar skal ikkje be om nytt svar" }
+    la keys = hvis s["rolle"] == "klient" da s["ck_ap"] ellers s["sk_ap"]
+    la flag = hvis request da 1 ellers 0
+    la post = rec.krypter_post(keys["key"], keys["iv"], s["seq_w"], 22, [24, 0, 0, 1, flag])
+    _oppdater_app_nøkkel(s, sann)
+    s["key_update_pending"] = usann
+    returner post
+}
+# Transportvenleg straum: eventuelt KeyUpdate under gammal nokkel, saa appdata
+# under ny nokkel. Valider payload foer nokkelbyttet kan endre tilstanden.
+funksjon krypter_app_med_oppdatering(s: ordbok, data: liste_heiltall) -> liste_heiltall {
+    hvis _flagg(s,"write_closed") eller s["fase"] != "etablert" { kast "TLS: skriving krev open etablert sesjon" }
+    hvis s["rolle"] != "klient" og s["rolle"] != "tenar" { kast "TLS: ukjend rolle" }
+    la keys = hvis s["rolle"] == "klient" da s["ck_ap"] ellers s["sk_ap"]
+    rec._krev_input(keys["key"],keys["iv"],s["seq_w"],23,data,32)
+    la prefix: liste_heiltall = []
+    hvis _flagg(s,"key_update_pending") eller s["seq_w"] == rec.MAKS_SEKVENS() {
+        prefix = key_update(s,usann)
+    }
+    returner _saman(prefix,krypter_app(s,data))
+}
+funksjon post_handshake(s: ordbok, data: liste_heiltall) -> boolsk {
+    la ok = usann
+    prøv { ok = _post_handshake_aktiv(s, data) } fang (e) { ok = usann }
+    hvis ikkje ok {
+        _avbryt(s)
+    }
+    returner ok
+}
+funksjon _post_handshake_aktiv(s: ordbok, data: liste_heiltall) -> boolsk {
+    returner _post_handshake_vurder(s,data)["status"] == "ok"
+}
+// Strukturert variant for transport som skal sende fatal-alert før lukking.
+funksjon post_handshake_result(s: ordbok, data: liste_heiltall) -> ordbok {
+    la result = {}
+    prøv { result = _post_handshake_vurder(s,data) }
+    fang (e) { result = {"status":"feil","alert_description":80} }
+    result["ut"] = []
+    hvis result["status"] != "ok" {
+        prøv { result["ut"] = _app_alert(s,result["alert_description"]) } fang (e) { result["ut"] = [] }
+        _avbryt(s)
+    }
+    returner result
+}
+funksjon _post_handshake_vurder(s: ordbok, data: liste_heiltall) -> ordbok {
+    hvis s["fase"] != "etablert" eller (s["rolle"] != "klient" og s["rolle"] != "tenar") { returner {"status":"feil","alert_description":50} }
+    hvis _flagg(s,"read_closed") { returner {"status":"feil","alert_description":50} }
+    hvis lengde(data) == 0 { returner {"status":"feil","alert_description":50} }
+    la buf: liste_heiltall = []
+    hvis finnes_nøkkel(s, "postbuf") { buf = s["postbuf"] }
+    hvis lengde(buf) + lengde(data) > 65536 { returner {"status":"feil","alert_description":80} }
+    for b i data { hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { returner {"status":"feil","alert_description":50} } }
+    buf = _saman(buf, data)
+    la p = 0
+    mens p + 4 <= lengde(buf) {
+        la n = (buf[p+1] << 16) | (buf[p+2] << 8) | buf[p+3]
+        hvis buf[p] == 24 {
+            hvis n != 1 eller s["fase"] != "etablert" { returner {"status":"feil","alert_description":50} }
+            hvis p+5 > lengde(buf) { bryt }
+            hvis p+5 != lengde(buf) { returner {"status":"feil","alert_description":10} }
+            hvis buf[p+4] > 1 eller buf[p+4] < 0 { returner {"status":"feil","alert_description":47} }
+            _oppdater_app_nøkkel(s, usann)
+            hvis buf[p+4] == 1 { s["key_update_pending"] = sann }
+            p = p+5
+            fortsett
+        }
+        hvis s["rolle"] != "klient" { returner {"status":"feil","alert_description":10} }
+        hvis buf[p] != 4 { returner {"status":"feil","alert_description":10} }
+        hvis n < 14 eller n > 65532 { returner {"status":"feil","alert_description":50} }
+        hvis p + 4 + n > lengde(buf) { bryt }
+        la ende = p + 4 + n
+        la q = p + 12
+        la nonce_n = buf[q]
+        q = q + 1 + nonce_n
+        hvis q + 2 > ende { returner {"status":"feil","alert_description":50} }
+        la ticket_n = (buf[q] << 8) | buf[q+1]
+        q = q + 2 + ticket_n
+        hvis ticket_n == 0 eller q + 2 > ende { returner {"status":"feil","alert_description":50} }
+        la ext_n = (buf[q] << 8) | buf[q+1]
+        hvis q + 2 + ext_n != ende { returner {"status":"feil","alert_description":50} }
+        q = q+2 la seen = {}
+        mens q < ende {
+            hvis q+4 > ende { returner {"status":"feil","alert_description":50} }
+            la kind = (buf[q] << 8) | buf[q+1]
+            la size = (buf[q+2] << 8) | buf[q+3]
+            q = q+4
+            hvis size > ende-q eller finnes_nøkkel(seen,tekst(kind)) { returner {"status":"feil","alert_description":50} }
+            seen[tekst(kind)] = sann
+            // early_data i NewSessionTicket har eksakt uint32 max_early_data_size.
+            hvis kind == 42 og size != 4 { returner {"status":"feil","alert_description":50} }
+            hvis ikkje hs.extension_context_ok(kind,4) { returner {"status":"feil","alert_description":110} }
+            q = q+size
+        }
+
+        p = ende
+    }
+    s["postbuf"] = _slice(buf, p, lengde(buf))
+    returner {"status":"ok"}
+}
+
+// Alert blir ferdig kryptert før terminal opprydding. Kallaren sender ut også ved feil.
+funksjon _app_alert(s: ordbok, description: heiltall) -> liste_heiltall {
+    hvis s["fase"] != "etablert" eller _flagg(s,"write_closed") { returner [] }
+    hvis s["rolle"] != "klient" og s["rolle"] != "tenar" { returner [] }
+    la keys = hvis s["rolle"] == "klient" da s["ck_ap"] ellers s["sk_ap"]
+    la wire = rec.krypter_post(keys["key"],keys["iv"],s["seq_w"],21,[2,description])
+    s["seq_w"] = s["seq_w"]+1
+    returner wire
+}
+
 funksjon dekrypter_app(s: ordbok, post: liste_heiltall) -> ordbok {
+    hvis _flagg(s,"read_closed") { returner {"status":"feil","error":"TLS: lesing er avslutta","plaintext":[],"type":0,"ut":[]} }
+    hvis s["fase"] != "etablert" { returner {"status": "feil", "error": "TLS: sesjonen er ikkje etablert", "plaintext": [], "type": 0,"ut":[]} }
+    la result = {}
+    prøv { result = _dekrypter_app_aktiv(s,post) }
+    fang (e) { result = {"status":"feil","error":"TLS: "+tekst(e),"plaintext":[],"type":0,"ut":[],"alert_description":80} }
+    result["ut"] = []
+    hvis result["status"] != "ok" {
+        hvis finnes_nøkkel(result,"alert_description") {
+            prøv { result["ut"] = _app_alert(s,result["alert_description"]) } fang (e) { result["ut"] = [] }
+        }
+        _avbryt(s)
+    }
+    returner result
+}
+funksjon _dekrypter_app_aktiv(s: ordbok, post: liste_heiltall) -> ordbok {
     la keys = hvis s["rolle"] == "klient" da s["sk_ap"] ellers s["ck_ap"]
     la r = rec.dekrypter_post(keys["key"], keys["iv"], s["seq_r"], post)
+    hvis r["status"] == "ok" og r["type"] == 21 og ikkje _handter_alert(s,r["plaintext"]) {
+        r = {"status":"feil","error":"TLS: fatal eller ugyldig alert","plaintext":[],"type":0}
+    }
+    hvis r["status"] == "ok" og r["type"] != 22 og finnes_nøkkel(s, "postbuf") og lengde(s["postbuf"]) > 0 {
+        r = {"status":"feil", "error":"TLS: avbroten handshake-fragmentering", "plaintext":[], "type":0,"alert_description":10}
+    }
     hvis r["status"] == "ok" { s["seq_r"] = s["seq_r"] + 1 }
+
     returner r
+}
+
+// Streaming app-mottak tek også med records bevart etter server Finished.
+// Post-handshake blir handsama her; kallaren skal ikkje handsame dei på nytt.
+funksjon motta_app(s: ordbok, inn: liste_heiltall) -> ordbok {
+    la result = {}
+    prøv { result = _motta_app_aktiv(s,inn) }
+    fang (e) { result = {"status":"feil","feil":"TLS: "+tekst(e),"meldingar":[],"alert_description":80} }
+    hvis ikkje finnes_nøkkel(result,"ut") { result["ut"] = [] }
+    hvis result["status"] == "feil" {
+        hvis finnes_nøkkel(result,"alert_description") {
+            prøv { result["ut"] = _app_alert(s,result["alert_description"]) } fang (e) { result["ut"] = [] }
+        }
+        _avbryt(s)
+    }
+    returner result
+}
+funksjon _motta_app_aktiv(s: ordbok, inn: liste_heiltall) -> ordbok {
+    hvis s["fase"] != "feil" og _flagg(s,"read_closed") og lengde(inn) == 0 og lengde(s["inbuf"]) == 0 { returner {"status":"lukka","feil":"","meldingar":[]} }
+    hvis s["fase"] != "etablert" { returner {"status":"feil","feil":"TLS: sesjonen er ikkje etablert","meldingar":[]} }
+    hvis lengde(s["inbuf"])+lengde(inn) > 1048576 { returner {"status":"feil","feil":"TLS: innbuffergrense","meldingar":[],"alert_description":80} }
+    for b i inn { hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { returner {"status":"feil","feil":"TLS: ugyldig byte","meldingar":[],"alert_description":80} } }
+    la records = _split_records(_saman(s["inbuf"],inn))
+    hvis records["feil"] != "" { returner {"status":"feil","feil":records["feil"],"meldingar":[],"alert_description":_record_alert_code(records)} }
+    s["inbuf"] = records["rest"]
+    la messages: liste = []
+    for record i records["records"] {
+        la decoded = dekrypter_app(s,record)
+        hvis decoded["status"] != "ok" { returner {"status":"feil","feil":decoded["error"],"meldingar":[],"ut":decoded["ut"]} }
+        hvis decoded["type"] == 22 {
+            la post = post_handshake_result(s,decoded["plaintext"])
+            hvis post["status"] != "ok" { returner {"status":"feil","feil":"TLS: ugyldig post-handshake","meldingar":[],"ut":post["ut"]} }
+        } ellers { legg_til(messages,{"type":decoded["type"],"plaintext":decoded["plaintext"]}) }
+    }
+    hvis _flagg(s,"read_closed") {
+        hvis lengde(s["inbuf"]) > 0 { returner {"status":"feil","feil":"TLS: byte etter close_notify","meldingar":[],"alert_description":10} }
+        returner {"status":"lukka","feil":"","meldingar":messages}
+    }
+    hvis lengde(records["records"]) == 0 { returner {"status":"ventande","feil":"","meldingar":[]} }
+
+    returner {"status":"ok","feil":"","meldingar":messages}
+}
+
+funksjon _flagg(s: ordbok, key: tekst) -> boolsk { returner finnes_nøkkel(s,key) og s[key] }
+funksjon _handter_alert(s: ordbok, data: liste_heiltall) -> boolsk {
+    hvis lengde(data) != 2 eller (data[0] != 1 og data[0] != 2) { returner usann }
+    hvis data[1] == 90 { returner sann } // user_canceled avsluttar ikkje retninga.
+    hvis data[1] != 0 { returner usann }
+    s["read_closed"] = sann
+    hvis _flagg(s,"write_closed") { s["fase"] = "avslutta" }
+    returner sann
+}
+funksjon close_notify(s: ordbok) -> liste_heiltall {
+    hvis s["fase"] == "feil" { kast "TLS: sesjonen er avslutta etter feil" }
+    hvis _flagg(s,"write_closed") { returner [] }
+    hvis s["fase"] != "etablert" { kast "TLS: close_notify krev etablert sesjon" }
+    la keys = hvis s["rolle"] == "klient" da s["ck_ap"] ellers s["sk_ap"]
+    la record = rec.krypter_post(keys["key"],keys["iv"],s["seq_w"],21,[1,0])
+    s["seq_w"] = s["seq_w"]+1 s["write_closed"] = sann
+    hvis _flagg(s,"read_closed") { s["fase"] = "avslutta" }
+    returner record
+}
+// Transporteigaren melder EOF eksplisitt; manglande autentisert close er trunkering.
+funksjon transport_slutt(s: ordbok) -> boolsk {
+    la clean = (s["fase"] == "etablert" eller s["fase"] == "avslutta") og _flagg(s,"read_closed")
+    for name i ["inbuf","hs_buf","postbuf"] {
+        hvis finnes_nøkkel(s,name) og lengde(s[name]) > 0 { clean = usann }
+    }
+    s["inbuf"] = [] s["hs_buf"] = [] s["postbuf"] = []
+    s["write_closed"] = sann
+    hvis clean { s["fase"] = "avslutta" } ellers { _avbryt(s) }
+    returner clean
 }
 
 funksjon status() { returner {"abi": "norscode-tls13-session-v1", "suite": "TLS_CHACHA20_POLY1305_SHA256", "roller": "klient,tenar"} }

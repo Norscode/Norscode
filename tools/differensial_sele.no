@@ -1,23 +1,9 @@
-// tools/differensial_sele.no — Omgang 2 (AOT-masterplan): differensial-sele.
-//
-// Køyrer eit program BÅDE via VM-tolk (`vm.køyr_ncb`) og AOT-native
-// (`bygg-native` + køyr binæren), og samanliknar returverdien. For AOT er
-// returverdien exit-koden (0–255). Skil dei seg → codegen har eit avvik frå
-// tolk-orakelet, og selen feilar. Dette er verifiseringsverktøyet som gjer
-// codegen-fiksar (t.d. Omgang 1 null-tryggleik) etterprøvbare.
-//
-// Bruk:
-//   NORSCODE_ENABLE_EXEC_PROSESS=1 \
-//   NORSCODE_VM_CAPABILITIES=env.read,process.exec,disk.read,disk.write \
-//   NORSCODE_VM_DISK_ROOT="$PWD,.,/tmp,/private/tmp" \
-//   NORSCODE_DIFF_FILE=<fil.no> ./bin/nc run tools/differensial_sele.no
-//
-// MERK: testar codegen i den KØYRANDE seeden. For å teste kjelde-codegen må
-// seeden vere rebygd frå kjelde (fixpunkt/CI). Exit-kode-samanlikninga dekker
-// heiltal 0–255; utvid til stdout-samanlikning ved behov.
-
-bruk selfhost.vm som vm
+// Differensialport: VM og AOT skal ha same exit, stdout, stderr og lokale fileffektar.
+// Standard er blokkerande. NORSCODE_DIFF_STRICT=0 er eksplisitt diagnostikk.
+// Kvar side får ei tom, isolert arbeidsmappe. Inputfila kan importere frå NORSCODE_ROOT.
 bruk tools.process_runner som prosess
+bruk std.runtime_filesystem som fs
+bruk std.liste som liste
 
 funksjon env(namn: tekst) -> tekst {
     prøv { returner miljo_hent(namn) } fang (e) { returner "" }
@@ -25,101 +11,87 @@ funksjon env(namn: tekst) -> tekst {
 }
 
 funksjon aot_target() -> tekst {
-    // Overstyr via NORSCODE_DIFF_TARGET; standard linux-x86_64 (CI-verten).
-    // Unngår builtin.system_info som ikkje finst i committa stage0-seed.
     la t = env("NORSCODE_DIFF_TARGET")
     hvis t != "" { returner t }
     returner "linux-x86_64"
 }
 
-// Kompilatoren er den innebakte i den køyrande seeden (builtin.kompiler_fil, gata på
-// process.exec i VM-en) — same kompilator som bygg-native brukar, so sela samanliknar
-// berre KØYRINGA (tolk vs AOT-codegen). Før vart selfhost.kompiler importert og TOLKA:
-// tregt, og ein fiksatur på ~90 linjer tømde 1 GiB-GC-heapen under kompileringa
-// (aotfloat 2026-09-26, diff_desimal_samanlikning), medan `nc run` av same fil var grøn.
-funksjon køyr_tolk(kjelde: tekst) -> heiltall {
-    la ncb = builtin.json_parse_raw(builtin.kompiler_fil(kjelde, "__main__"))
-    returner vm.køyr_ncb(ncb)
+funksjon program_stdout(s: tekst, vm: boolsk) -> tekst {
+    // Berre den eine kjende avslutningsmarkøren frå den ytre VM-en blir fjerna.
+    // Ikkje filtrer vilkårlege programlinjer som byrjar med «[vm]».
+    la markør = "[vm] entry returned\n"
+    hvis vm og builtin.ends_with(s, markør) { returner builtin.slice(s, 0, lengde(s) - lengde(markør)) }
+    returner s
 }
 
-funksjon køyr_aot(root: tekst, src_sti: tekst, target: tekst) -> ordbok {
-    prøv { filops_lag_dir(root + "/build/diff") } fang (e) {}
-    la ut = root + "/build/diff/aot_bin"
-    la miljø = {
-        "NORSCODE_ENABLE_EXEC_PROSESS": "1",
-        "NORSCODE_VM_CAPABILITIES": "env.read,process.exec,disk.read,disk.write",
-        "NORSCODE_VM_DISK_ROOT": root + ",.,/tmp,/private/tmp"
+funksjon fileffektar(rot: tekst) -> tekst {
+    la walk = fs.native_walk_files_filtrert(rot, "", "", "")
+    hvis walk["status"] != "ok" { kast "differensial: kan ikkje lese fileffektar" }
+    la filer: liste_tekst = []
+    for rel i builtin.split(tekst(walk["data"]), "\n") {
+        hvis rel != "" { legg_til(filer, rel) }
     }
-    la bygg = prosess.køyr(root + "/bin/nc",
-        ["bygg-native", "--target", target, src_sti, ut], root, miljø, 600000)
-    hvis ikkje prosess.ok(bygg) {
-        returner { "ok": "usann", "steg": "bygg-native", "res": bygg }
+    liste.sorter_tekst(filer)
+    la ut: liste_tekst = []
+    for rel i filer {
+        legg_til(ut, rel + "=" + builtin.sha256_bytes(builtin.fil_les_binær(rot + "/" + rel)))
     }
-    la kjor = prosess.køyr(ut, [], root, {}, 120000)
-    returner { "ok": "sann", "exit": kjor["exit_code"], "res": kjor }
+    returner builtin.join(ut, "\n")
 }
 
-funksjon filops_lag_dir(sti: tekst) -> heiltall {
-    prøv { builtin.mkdir_p(sti) } fang (e) {}
-    returner 0
+funksjon samanlikn(ref, aot, ref_filer: tekst, aot_filer: tekst) -> tekst {
+    hvis tekst(ref["status"]) != "ferdig" { returner "VM-prosessen fullfoerte ikkje" }
+    hvis tekst(aot["status"]) != "ferdig" { returner "AOT-prosessen fullfoerte ikkje" }
+    hvis tekst(ref["exit_code"]) != tekst(aot["exit_code"]) { returner "ulik exit-kode" }
+    hvis program_stdout(tekst(ref["stdout"]), sann) != program_stdout(tekst(aot["stdout"]), usann) { returner "ulik stdout" }
+    hvis tekst(ref["stderr"]) != tekst(aot["stderr"]) { returner "ulik stderr" }
+    hvis ref_filer != aot_filer { returner "ulike lokale fileffektar" }
+    returner ""
+}
+
+funksjon avslutt_diff(feil: tekst) -> heiltall {
+    hvis feil == "" { skriv("[OK] VM == AOT (exit, stdout, stderr, lokale filer)\n") returner 0 }
+    skriv("[FEIL] " + feil + "\n")
+    hvis env("NORSCODE_DIFF_STRICT") == "0" {
+        skriv("Diagnostikk: ikkje kvalifiseringsbevis\n")
+        returner 0
+    }
+    returner 1
 }
 
 funksjon start() -> heiltall {
     la root = env("NORSCODE_ROOT")
-    hvis root == "" { root = "." }
+    hvis root == "" { root = tekst(builtin.system_info()["cwd"]) }
     la fil = env("NORSCODE_DIFF_FILE")
     hvis fil == "" { skriv("Feil: sett NORSCODE_DIFF_FILE=<fil.no>\n") returner 2 }
-    la target = aot_target()
-    hvis target == "" { skriv("Feil: ingen AOT-target for denne verten\n") returner 2 }
-
-    la kjelde = builtin.fil_les(fil)
-    skriv("[differensial] " + fil + " (target " + target + ")\n")
-
-    la tolk = køyr_tolk(kjelde)
-    skriv("  tolk (vm.køyr_ncb) = " + tekst(tolk) + "\n")
-
-    // Diagnostikk-modus (standard): rapporter avvik men blokker ikkje CI, fordi
-    // AOT enno ikkje er ved paritet (det er heile poenget med omgangane). Sett
-    // NORSCODE_DIFF_STRICT=1 for å feile ved avvik (målretta verifisering).
-    la strikt = env("NORSCODE_DIFF_STRICT") == "1"
-
-    // NORSCODE_DIFF_EXPECT=<n>: tolken må òg gje n (mod 256). VM-en i seeden er sjølv
-    // AOT-kompilert, so ein codegen-feil kan slå likt ut på begge sider (common mode):
-    // på seeden før aotfloat gav diff_desimal_tekst 108 i tolken — «tolk == AOT» åleine hadde
-    // sleppt gjennom om AOT òg gav 108. Fiksturar med fasit (exit 42) set denne.
-    // AOT-sida køyrer likevel, so loggen viser begge.
-    la fasit_brot = usann
-    la venta_tekst = env("NORSCODE_DIFF_EXPECT")
-    hvis venta_tekst != "" {
-        hvis (tolk % 256) != heltall_fra_tekst(venta_tekst) {
-            skriv("  [FEIL] tolken gav " + tekst(tolk) + ", fasit er " + venta_tekst + "\n")
-            fasit_brot = sann
-        }
-    }
-
-    la aot = køyr_aot(root, fil, target)
-    hvis tekst(aot["ok"]) != "sann" {
-        skriv("  [FEIL] AOT-steget feila ved " + tekst(aot["steg"]) + "\n")
-        prosess.skriv_resultat(aot["res"])
-        hvis strikt { returner 1 }
-        returner 0
-    }
-    la aot_exit = heltall_fra_tekst(tekst(aot["exit"]))
-    skriv("  AOT (bygg-native + køyr) = " + tekst(aot_exit) + "\n")
-
-    hvis (tolk % 256) == aot_exit {
-        hvis fasit_brot {
-            skriv("  [FEIL] tolk == AOT, men begge avvik frå fasiten " + venta_tekst + "\n")
-            hvis strikt { returner 1 }
-            returner 0
-        }
-        skriv("  [OK] tolk == AOT\n")
-        returner 0
-    }
-    skriv("  [AVVIK] tolk=" + tekst(tolk) + " (mod256=" + tekst(tolk % 256) +
-          ") != AOT=" + tekst(aot_exit) + "\n")
-    hvis strikt { returner 1 }
-    skriv("  (diagnostikk-modus: avvik rapportert, blokkerer ikkje CI. " +
-          "Sett NORSCODE_DIFF_STRICT=1 for streng.)\n")
-    returner 0
+    hvis ikkje builtin.starts_with(fil, "/") { fil = root + "/" + fil }
+    fs.native_lag_mappe(root, "build/diff")
+    la tmp = fs.native_tempområde(root + "/build/diff", "run-")
+    hvis tmp["status"] != "created" { returner 2 }
+    la dir = root + "/build/diff/" + tekst(tmp["relative"])
+    fs.native_lag_mappe(dir, "ref")
+    fs.native_lag_mappe(dir, "aot")
+    la miljø = {"NORSCODE_ROOT": root, "NORSCODE_ENABLE_EXEC_PROSESS": "1",
+        "NORSCODE_VM_CAPABILITIES": "env.read,env.write,process.exec,disk.read,disk.write",
+        "NORSCODE_VM_DISK_ROOT": root + ",.,/tmp,/private/tmp"}
+    skriv("[differensial] " + fil + " target=" + aot_target() + " bevis=" + dir + "\n")
+    la ref = prosess.køyr(root + "/bin/nc", ["run", fil], dir + "/ref", miljø, 120000)
+    fil_skriv(dir + "/ref.stdout", tekst(ref["stdout"]))
+    fil_skriv(dir + "/ref.stderr", tekst(ref["stderr"]))
+    la ref_filer = fileffektar(dir + "/ref")
+    fil_skriv(dir + "/ref.files", ref_filer)
+    la bygg = prosess.køyr(root + "/bin/nc", ["bygg-native", "--target", aot_target(), fil, dir + "/aot_bin"], root, miljø, 600000)
+    fil_skriv(dir + "/build.stdout", tekst(bygg["stdout"]))
+    fil_skriv(dir + "/build.stderr", tekst(bygg["stderr"]))
+    hvis ikkje prosess.ok(bygg) { prosess.skriv_resultat(bygg) returner avslutt_diff("bygg-native feila") }
+    la aot = prosess.køyr(dir + "/aot_bin", [], dir + "/aot", miljø, 120000)
+    fil_skriv(dir + "/aot.stdout", tekst(aot["stdout"]))
+    fil_skriv(dir + "/aot.stderr", tekst(aot["stderr"]))
+    la aot_filer = fileffektar(dir + "/aot")
+    fil_skriv(dir + "/aot.files", aot_filer)
+    fil_skriv(dir + "/results.tsv", "side\tstatus\texit\nref\t" + tekst(ref["status"]) + "\t" + tekst(ref["exit_code"]) + "\naot\t" + tekst(aot["status"]) + "\t" + tekst(aot["exit_code"]) + "\n")
+    la feil = samanlikn(ref, aot, ref_filer, aot_filer)
+    la venta = env("NORSCODE_DIFF_EXPECT")
+    hvis venta != "" og tekst(ref["exit_code"]) != venta { feil = "VM avvik fraa venta fasit " + venta }
+    returner avslutt_diff(feil)
 }
