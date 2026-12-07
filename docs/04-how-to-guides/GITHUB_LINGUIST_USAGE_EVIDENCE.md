@@ -1,6 +1,6 @@
 # GitHub Linguist – bevis for Norscode-bruk
 
-**Kontrolldato:** 28. oktober 2026\
+**Kontrolldato:** 7. desember 2026\
 **Status:** Foreløpig **ikke** dokumentert tilstrekkelig uavhengig bruk for innsending.
 
 ## Hva GitHub Linguist krever
@@ -18,6 +18,16 @@ Jeg undersøkte kode via den tilknyttede GitHub-kodesøk-funksjonen:
 | Globalt kodetekstsøk `Norscode` | Det finnes også irrelevante treff med ordstrengen på andre kontoer | Søk på språkets navn alene gir ikke bevis for uavhengig programkode |
 
 **Konklusjon:** Disse søkene dokumenterer faktisk bruk **i flere repositorier under samme eier**, men viser ikke en tilstrekkelig spredning på uavhengige eiere. Ingen global indeks-telling er bekreftet. Dette er **ikke** grunnlag for å hevde at GitHub Linguists terskel er oppfylt.
+
+## Ny kontroll 7. desember 2026
+
+GitHub Code Search API rapporterte null treff for hver av de tre mer presise søkene nedenfor (uten `Norscode`-organisasjonen og forks):
+
+- `"bruk std.tekst som" extension:no -org:Norscode -is:fork`
+- `"funksjon start" "heiltall" extension:no -org:Norscode -is:fork`
+- `"Norscode" "funksjon" extension:no -org:Norscode -is:fork`
+
+Det bredere søket `"funksjon" "returner" extension:no -org:Norscode -is:fork` rapporterte 207 kandidattreff. Blant de første 30 var norsk Vim-dokumentasjon, datasett og tre eksempler fra [Norse](https://github.com/sebastos1/norse/tree/b74b5f313ca4c4f86052e818d8e9f981b246297e/examples), et annet språk med samme endelse og nøkkelord. De tre Norse-eksemplene matchet den opprinnelige regelen, men ikke den skjerpede. Ingen av disse treffene skal telles som bekreftet Norscode-bruk. Null i de presise søkene beviser heller ikke at ingen uavhengige prosjekter finnes. Resultatene er ikke en telling av kvalifiserte filer i Linguists ettårsvindu.
 
 ## Etterprøvbar søkeprosedyre
 
