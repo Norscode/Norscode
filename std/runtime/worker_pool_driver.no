@@ -1,0 +1,234 @@
+// Pump-driven native transport. Berre éin koordinator-eigar; private OS-workers.
+bruk std.runtime.worker_pool_state som state
+bruk std.runtime.worker_pool_os som os
+bruk std.runtime.worker_pool_registry som registry
+funksjon now(driver) -> heiltall {
+    la t = os.monotonic_ms(driver["config"])
+    hvis t > driver["now"] { driver["now"] = t }
+    returner driver["now"]
+}
+funksjon ny(config: heiltall, scope: tekst, callbacks) {
+    la expected = registry.words(callbacks)
+    hvis os.registry_word(config,-1) != lengde(expected) { kast "worker pool: callback registry mismatch" }
+    la index = 0
+    mens index < lengde(expected) {
+        hvis os.registry_word(config,index) != expected[index] { kast "worker pool: callback registry mismatch" }
+        index = index+1
+    }
+    la rt = state.ny(scope)
+    la created = state.create(rt,2,24,callbacks)
+    hvis created["status"] != "created" { kast "worker pool: invalid pool configuration" }
+    la ph = created["pool_handle"]
+    la d = {"runtime":rt,"pool_handle":ph,"config":config,"sequence":[0,0],"claims":[null,null],"ids":[0,0],"now":0,"closed":usann,"completed":0}
+    d["dispatch_staging"] = [null,null]
+    d["dispatch_pending"] = [usann,usann]
+    d["shutdown_stop_sent"] = [usann,usann]
+    d["drained"] = usann d["joined"] = [usann,usann] d["stopped"] = [usann,usann]
+    la owner_lease = os.acquire(config)
+    hvis owner_lease == 0 { kast "worker pool: transport already owned or retired" }
+    d["owner_lease"] = owner_lease
+    la started = []
+    prøv {
+        la w = 0
+        mens w < 2 {
+            hvis os.start(config,w) != 0 { kast "worker pool: OS create failed" }
+            legg_til(started,w)
+            la limit = now(d)+10000
+            la id = os.id(config,w)
+            mens id == 0 og now(d) < limit { id = os.id(config,w) }
+            hvis id == 0 { kast "worker pool: OS startup timeout" }
+            la registered = state.register_worker(rt,ph,w,id)
+            hvis registered["status"] == "error" { kast registered["error"] }
+            d["ids"][w] = id
+            w = w+1
+        }
+    } fang (e) {
+        d["startup_pending"] = sann d["startup_started"] = started
+        d["startup_stop_sent"] = [usann,usann] d["startup_error"] = tekst(e)
+        prøv { recover_startup(d) } fang (cleanup) {
+            // Intern eigarreferanse; ABI-adapteren bevarer henne, ikkje klienten.
+            kast {"kind":"worker-pool-startup-recovery","error":tekst(cleanup),"cause":tekst(e),"recovery":d}
+        }
+        kast e
+    }
+    returner d
+}
+funksjon recover_startup(d) {
+    hvis d["startup_pending"] != sann { kast "worker pool: no pending startup cleanup" }
+    // Send stopp til alle før ein join kan feile eller blokkere.
+    for w i d["startup_started"] {
+        hvis ikkje d["joined"][w] og ikkje d["startup_stop_sent"][w] {
+            prøv {
+                hvis os.publish(d["config"],w,-1) == 0 { d["startup_stop_sent"][w] = sann }
+            } fang (error) { }
+        }
+    }
+    la all = sann
+    for w i d["startup_started"] {
+        hvis ikkje d["joined"][w] og d["startup_stop_sent"][w] {
+            prøv {
+                hvis os.join(d["config"],w) == 0 { d["joined"][w] = sann }
+            } fang (error) { }
+        }
+        hvis ikkje d["joined"][w] { all = usann }
+    }
+    hvis ikkje all { kast "worker pool: startup cleanup join failed" }
+    hvis ikkje d["drained"] {
+        state.shutdown(d["runtime"],d["pool_handle"],sann,now(d))
+        for w i d["startup_started"] {
+            hvis d["ids"][w] != 0 og ikkje d["stopped"][w] {
+                la r = state.worker_stopped(d["runtime"],d["pool_handle"],w,d["ids"][w])
+                hvis r["status"] == "error" { kast "worker pool: startup join acknowledgement failed" }
+                d["stopped"][w] = sann
+            }
+        }
+        d["drained"] = sann
+    }
+    hvis ikkje d["closed"] {
+        hvis os.release(d["config"],d["owner_lease"]) != 0 { kast "worker pool: startup transport release failed" }
+        d["closed"] = sann
+    }
+    la result = state.destroy(d["runtime"],d["pool_handle"])
+    hvis result["status"] != "finished" { kast "worker pool: startup state cleanup failed" }
+    d["startup_pending"] = usann
+    returner {"status":"closed"}
+}
+funksjon submit(d, callback, args, deadline: heiltall) {
+    returner state.submit(d["runtime"],d["pool_handle"],callback,args,deadline,now(d))
+}
+funksjon dispatch_put(d, worker: heiltall, offset: heiltall, value: heiltall) {
+    hvis os.put(d["config"],worker,offset,value) != 0 { kast "worker pool: dispatch write failed" }
+}
+funksjon dispatch_put64(d, worker: heiltall, offset: heiltall, value: heiltall) {
+    la i = 0
+    mens i < 8 { dispatch_put(d,worker,offset+i,(value >> (i*8)) & 255) i = i+1 }
+}
+// Berre upublisert buffer kan skrivast om. Planen overlever delvis skriving.
+funksjon stage_dispatch(d, worker: heiltall) {
+    la plan = d["dispatch_staging"][worker]
+    hvis plan == null { returner }
+    prøv {
+        la bytes = plan["bytes"] la offset = 0
+        hvis plan["text"] {
+            dispatch_put64(d,worker,0,0x4e435742) dispatch_put64(d,worker,8,3)
+            dispatch_put64(d,worker,16,lengde(bytes)) dispatch_put64(d,worker,24,plan["status"])
+            dispatch_put64(d,worker,65592,0) offset = 32
+        }
+        la i = 0
+        mens i < lengde(bytes) { dispatch_put(d,worker,offset+i,bytes[i]) i = i+1 }
+        hvis ikkje plan["text"] { mens i < 256 { dispatch_put(d,worker,i,0) i = i+1 } }
+    } fang (error) { kast "worker pool: dispatch write failed" }
+    d["dispatch_staging"][worker] = null
+    d["dispatch_pending"][worker] = sann
+}
+// Behald ferdigskriven pakke, claim og sekvens ved avvist publisering.
+funksjon flush_dispatch(d, worker: heiltall) -> heiltall {
+    hvis ikkje d["dispatch_pending"][worker] { returner 0 }
+    prøv {
+        hvis os.publish(d["config"],worker,d["sequence"][worker]) != 0 { kast "worker pool: dispatch publish failed" }
+    } fang (error) { kast "worker pool: dispatch publish failed" }
+    d["dispatch_pending"][worker] = usann
+    returner 1
+}
+// Rapporter første feil etter at uavhengige arbeidarar har fått framdrift.
+funksjon pump_error(first: tekst, error) -> tekst {
+    hvis first != "" { returner first }
+    la message = tekst(error)
+    hvis message == "" { returner "worker pool: pump failed" }
+    returner message
+}
+funksjon pump(d) -> heiltall {
+    hvis d["closed"] eller d["drained"] { returner 0 }
+    la failure = ""
+    la progress = 0 la w = 0
+    mens w < 2 {
+        prøv {
+            stage_dispatch(d,w)
+            progress = progress+flush_dispatch(d,w)
+            la claim = d["claims"][w]
+            hvis claim != null og os.done(d["config"],w) == d["sequence"][w] {
+                la packet = [] la i = 128
+                mens i < 256 { legg_til(packet,os.get(d["config"],w,i)) i = i+1 }
+                la r = state.complete_packet(d["runtime"],d["pool_handle"],claim["task_handle"],w,claim["lease"],packet,now(d))
+                hvis ikkje finnes_nøkkel(r,"task_handle") { kast "worker pool: invalid transport completion" }
+                d["claims"][w] = null d["completed"] = d["completed"]+1 progress = progress+1
+            }
+        } fang (error) { failure = pump_error(failure,error) }
+        w = w+1
+    }
+    w = 0
+    mens w < 2 {
+        prøv {
+            hvis d["claims"][w] == null {
+                la claim = state.claim(d["runtime"],d["pool_handle"],w,now(d))
+                hvis claim["status"] == "running" {
+                    la packet = state.request_packet(d["runtime"],d["pool_handle"],claim["task_handle"],w,claim["lease"])
+                    hvis packet["status"] != "ready" { kast "worker pool: invalid dispatch lease" }
+                    d["sequence"][w] = d["sequence"][w]+1 d["claims"][w] = claim
+                    d["dispatch_staging"][w] = {"bytes":packet["bytes"],"text":usann}
+                    stage_dispatch(d,w)
+                    progress = progress+flush_dispatch(d,w)
+                } ellers hvis claim["status"] != "idle" { kast "worker pool: worker claim failed" }
+            }
+        } fang (error) { failure = pump_error(failure,error) }
+        w = w+1
+    }
+    hvis failure != "" { kast failure }
+    returner progress
+}
+funksjon status(d, task) { returner state.status(d["runtime"],d["pool_handle"],task,now(d)) }
+funksjon cancel(d, task) { returner state.cancel(d["runtime"],d["pool_handle"],task,now(d)) }
+funksjon release(d, task) { returner state.release(d["runtime"],d["pool_handle"],task) }
+funksjon wait(d, task, timeout: heiltall) {
+    la waiter = state.begin_wait(d["runtime"],d["pool_handle"],task,timeout,now(d))
+    hvis waiter["status"] != "waiting" { returner waiter }
+    mens sann {
+        pump(d)
+        la r = state.poll_wait(d["runtime"],waiter,now(d))
+        hvis r["status"] != "pending" { returner r }
+    }
+}
+funksjon shutdown(d, cancel_pending: boolsk) {
+    hvis d["closed"] { returner {"status":"closed"} }
+    hvis ikkje d["drained"] {
+        state.shutdown(d["runtime"],d["pool_handle"],cancel_pending,now(d))
+        mens sann {
+            pump(d)
+            hvis d["claims"][0] == null og d["claims"][1] == null { bryt }
+        }
+        d["drained"] = sann
+    }
+    // Ingen join før alle arbeidarar har fått eit stadfesta stoppsignal.
+    la stop_failed = usann
+    la w = 0
+    mens w < 2 {
+        hvis ikkje d["joined"][w] og ikkje d["shutdown_stop_sent"][w] {
+            prøv {
+                hvis os.publish(d["config"],w,-1) == 0 { d["shutdown_stop_sent"][w] = sann }
+                ellers { stop_failed = sann }
+            } fang (error) { stop_failed = sann }
+        }
+        w = w+1
+    }
+    hvis stop_failed { kast "worker pool: shutdown stop failed" }
+    w = 0
+    mens w < 2 {
+        hvis ikkje d["joined"][w] {
+            hvis os.join(d["config"],w) != 0 { kast "worker pool: shutdown join failed" }
+            d["joined"][w] = sann
+        }
+        hvis ikkje d["stopped"][w] {
+            la r = state.worker_stopped(d["runtime"],d["pool_handle"],w,d["ids"][w])
+            hvis r["status"] == "error" { kast "worker pool: rejected join acknowledgement" }
+            d["stopped"][w] = sann
+        }
+        w = w+1
+    }
+    hvis os.release(d["config"],d["owner_lease"]) != 0 { kast "worker pool: transport release failed" }
+    d["closed"] = sann
+    returner {"status":"closed"}
+}
+funksjon destroy(d) {
+    hvis ikkje d["closed"] { returner {"status":"error","error":"worker pool: transport not released"} }
+    returner state.destroy(d["runtime"],d["pool_handle"])
+}

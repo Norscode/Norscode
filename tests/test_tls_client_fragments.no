@@ -1,0 +1,104 @@
+bruk std.tls13_session som tls
+bruk std.tls13_handshake som hs
+bruk std.tls13_record som rec
+bruk std.x509_chain som chain
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+funksjon start() -> heiltall {
+    la cert = hs.encode_handshake(11,[1,2,3])
+    la cv = hs.encode_handshake(15,[4,5])
+    la fin = hs.build_finished([6,7])
+    la flight = tls._saman(tls._saman(cert,cv),fin)
+    la i = 0 mens i < lengde(flight) {
+        assert_eq(tls._klient_flight_klar(tls._slice(flight,0,i),sann),0) i = i+1
+    }
+    assert_eq(tls._klient_flight_klar(flight,sann),1)
+    assert_eq(tls._klient_flight_klar(fin,usann),1)
+    assert_eq(tls._klient_flight_klar(flight,usann),-1)
+    assert_eq(tls._klient_flight_klar(tls._saman(flight,[0]),sann),-1)
+    assert_eq(tls._klient_flight_klar([11,255,255,255],sann),-1)
+    assert_eq(tls._klient_flight_klar(tls._saman(cv,fin),sann),-1)
+    skriv("M2 TLS client fragment framing OK\n")
+    returner 0
+}
+funksjon setup(root, server_cert, server_seed, leaf, mid, client_seed) -> ordbok {
+    la c = tls.ny_klient({"priv":client_seed,"hostname":"example.test","ca_der":root,"client_cert_chain":[leaf,mid],"client_priv_seed":client_seed})
+    la s = tls.ny_tenar({"priv":server_seed,"cert_der":server_cert,"priv_seed":server_seed,"require_client_cert":sann,"client_ca_der":root})
+    la sr = tls.motta(s,tls.start(c)) assert_eq(sr["status"],"ventande")
+    la cr = tls.motta(c,sr["ut"]) assert_eq(cr["status"],"ferdig")
+    returner {"c":c,"s":s,"out":cr["ut"]}
+}
+funksjon data_both(c,s) {
+    assert(c["peer_verified"]) assert(s["peer_verified"])
+    la data = [65,0,255]
+    assert_eq(builtin.json_stringify(tls.dekrypter_app(s,tls.krypter_app(c,data))["plaintext"]),builtin.json_stringify(data))
+    assert_eq(builtin.json_stringify(tls.dekrypter_app(c,tls.krypter_app(s,data))["plaintext"]),builtin.json_stringify(data))
+}
+funksjon closed(s, bytes) {
+    assert_eq(tls.motta(s,bytes)["status"],"feil")
+    assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+    assert_eq(lengde(s["hs_buf"]),0)
+    assert_eq(tls.motta(s,[])["status"],"feil")
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la m: liste_heiltall = [] la c: liste_heiltall = [] la s: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(m,i+33) legg_til(c,i+65) legg_til(s,i+97) i = i+1 }
+    la root = ca.cert("Root","Root",[],[],ed.public_key(r),r)
+    la mid = ca.cert("Mid","Root",ca.ca(0,sann),[],ed.public_key(m),r)
+    la pad: liste_heiltall = [] i = 0 mens i < 17000 { legg_til(pad,0) i = i+1 }
+    // Ukjend ikkje-kritisk utviding gir eit reelt, signert sertifikat over 16 KiB.
+    la body = chain._tlv(6,[42,3,4,5]) chain._legg(body,chain._tlv(4,pad))
+    la ext = purpose.leaf_extensions(2,sann) chain._legg(ext,chain._tlv(48,body))
+    la leaf = ca.cert("Alice","Mid",ext,[],ed.public_key(c),m)
+    la server_cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(s),r)
+    for mode i [0,1,2,3,4,5,6] {
+        la ctx = setup(root,server_cert,s,leaf,mid,c)
+        la client = ctx["c"] la server = ctx["s"]
+        la records = tls._split_records(ctx["out"])["records"] assert_eq(lengde(records),2)
+        assert_eq(client["seq_w_hs"],2)
+        hvis mode == 0 {
+            assert_eq(tls.motta(server,ctx["out"])["status"],"ferdig") data_both(client,server)
+        } ellers hvis mode == 1 {
+            // Transportkutt midt i record-headeren og deretter to heile records.
+            la before = lengde(server["transcript"])
+            assert_eq(tls.motta(server,tls._slice(records[0],0,2))["status"],"ventande")
+            assert_eq(tls.motta(server,tls._slice(records[0],2,lengde(records[0])))["status"],"ventande")
+            assert(ikkje server["peer_verified"]) assert_eq(lengde(server["transcript"]),before)
+            assert_eq(tls.motta(server,records[1])["status"],"ferdig") data_both(client,server)
+        } ellers hvis mode == 2 { closed(server,records[1]) }
+        ellers hvis mode == 3 {
+            assert_eq(tls.motta(server,records[0])["status"],"ventande") closed(server,records[0])
+        } ellers hvis mode == 4 {
+            assert_eq(tls.motta(server,records[0])["status"],"ventande")
+            records[1][lengde(records[1])-1] = records[1][lengde(records[1])-1] ^ 1
+            closed(server,records[1])
+        } ellers hvis mode == 5 {
+            // Ny record-inndeling som deler Certificate sin fire-byte header.
+            la plain: liste_heiltall = [] i = 0
+            mens i < 2 {
+                la dec = rec.dekrypter_post(client["ck_hs"]["key"],client["ck_hs"]["iv"],i,records[i])
+                assert_eq(dec["status"],"ok") chain._legg(plain,dec["plaintext"]) i = i+1
+            }
+            la first = rec.krypter_post(client["ck_hs"]["key"],client["ck_hs"]["iv"],0,22,tls._slice(plain,0,2))
+            assert_eq(tls.motta(server,first)["status"],"ventande") assert(ikkje server["peer_verified"])
+            la p = 2 la seq = 1
+            mens p < lengde(plain) {
+                la end = p+16384 hvis end > lengde(plain) { end = lengde(plain) }
+                la record = rec.krypter_post(client["ck_hs"]["key"],client["ck_hs"]["iv"],seq,22,tls._slice(plain,p,end))
+                la result = tls.motta(server,record)
+                hvis end == lengde(plain) { assert_eq(result["status"],"ferdig") }
+                ellers { assert_eq(result["status"],"ventande") assert(ikkje server["peer_verified"]) }
+                seq = seq+1 p = end
+            }
+            data_both(client,server)
+        } ellers {
+            assert_eq(tls.motta(server,records[0])["status"],"ventande")
+            la dec = rec.dekrypter_post(client["ck_hs"]["key"],client["ck_hs"]["iv"],1,records[1])
+            la extra = tls._saman(dec["plaintext"],[0])
+            closed(server,rec.krypter_post(client["ck_hs"]["key"],client["ck_hs"]["iv"],1,22,extra))
+        }
+    }
+    skriv("M2 TLS client fragmented mTLS OK\n")
+    returner 0
+}

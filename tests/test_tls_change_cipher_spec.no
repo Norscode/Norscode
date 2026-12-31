@@ -1,0 +1,103 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.chacha20_poly1305 som chacha
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+funksjon state(role: tekst, phase: tekst) -> ordbok {
+    returner {"rolle":role,"fase":phase,"inbuf":[],"hs_buf":[],"seq_r_hs":7,"transcript":[9,8],"peer_verified":usann}
+}
+funksjon failed(s, result) {
+    assert_eq(result["status"],"feil") assert_eq(s["fase"],"feil")
+    assert(ikkje s["peer_verified"]) assert_eq(lengde(s["inbuf"]),0) assert_eq(lengde(s["hs_buf"]),0)
+}
+// Omgaa den trygge sendaren for aa prove ein autentisert, forbode innertype.
+funksjon protected_ccs(keys) -> liste_heiltall {
+    la header: liste_heiltall = [23,3,3,0,18]
+    la encrypted = chacha.krypter(keys["key"],rec._nonce(keys["iv"],0),[1,20],header)
+    returner tls._saman(tls._saman(header,rec._liste(encrypted["ciphertext"])),rec._liste(encrypted["tag"]))
+}
+funksjon start() -> heiltall {
+    la ccs = tls._rec_plain(20,[1])
+    assert(tls._gyldig_ccs(ccs)) assert(ikkje tls._gyldig_ccs([]))
+    for phase i ["vent_sh","vent_flight","vent_cfin"] {
+        la role = "klient" hvis phase == "vent_cfin" { role = "tenar" }
+        la s = state(role,phase)
+        assert_eq(tls.motta(s,ccs)["status"],"ventande")
+        assert_eq(s["seq_r_hs"],7) assert_eq(lengde(s["transcript"]),2)
+        assert_eq(s["fase"],phase)
+        la fragmented = state(role,phase)
+        assert_eq(tls.motta(fragmented,tls._slice(ccs,0,5))["status"],"ventande")
+        assert_eq(lengde(fragmented["inbuf"]),5)
+        assert_eq(tls.motta(fragmented,[1])["status"],"ventande")
+        assert_eq(lengde(fragmented["inbuf"]),0) assert_eq(fragmented["seq_r_hs"],7)
+        for payload i [[],[0],[2],[1,0]] {
+            la bad = state(role,phase)
+            la result = tls.motta(bad,tls._rec_plain(20,payload))
+            assert(builtin.starts_with(result["feil"],"TLS: ugyldig ChangeCipherSpec"))
+            failed(bad,result)
+            assert(builtin.starts_with(tls.motta(bad,[])["feil"],"TLS-sesjonen"))
+        }
+    }
+    for role i ["klient","tenar"] {
+        for phase i ["start","etablert"] {
+            la s = state(role,phase) failed(s,tls.motta(s,ccs))
+        }
+    }
+    skriv("M2 TLS CCS phase and body rules OK\n")
+    returner 0
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la ss: liste_heiltall = [] la cs: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(ss,i+33) legg_til(cs,i+65) i = i+1 }
+    la root = ca.cert("Root","Root",[],[],ed.public_key(r),r)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la ccs = tls._rec_plain(20,[1])
+    for mode i [0,1,2,3,4,5,6,7,8,9,10,11,12,13] {
+        la c = tls.ny_klient({"priv":cs,"hostname":"example.test","ca_der":root})
+        la s = tls.ny_tenar({"priv":ss,"cert_der":cert,"priv_seed":ss})
+        la ch = tls.start(c)
+        hvis mode == 0 { ch = tls._saman(ch,ccs) }
+        hvis mode == 1 { ch = tls._saman(ch,tls._rec_plain(20,[0])) }
+        hvis mode == 2 { ch = tls._saman(ch,tls._rec_plain(22,[1])) }
+        la sr = tls.motta(s,ch)
+        hvis mode == 1 eller mode == 2 { failed(s,sr) fortsett }
+        assert_eq(sr["status"],"ventande")
+        la flight = sr["ut"]
+        hvis mode == 3 { flight = tls._saman(ccs,flight) }
+        hvis mode == 4 eller mode == 5 {
+            la parts = tls._split_records(flight)["records"]
+            flight = tls._saman(parts[0],ccs)
+            hvis mode == 5 { flight = tls._saman(parts[0],tls._rec_plain(20,[2])) }
+            la j = 1 mens j < lengde(parts) { flight = tls._saman(flight,parts[j]) j = j+1 }
+        }
+        hvis mode == 6 { flight = tls._saman(flight,ccs) }
+        hvis mode == 7 { flight = tls._saman(tls._rec_plain(20,[1,0]),flight) }
+        hvis mode == 12 {
+            la first = tls._split_records(flight)["records"][0]
+            flight = tls._saman(first,protected_ccs(s["sk_hs"]))
+        }
+        la cr = tls.motta(c,flight)
+        hvis mode == 5 eller mode == 7 eller mode == 12 { failed(c,cr) fortsett }
+        assert_eq(cr["status"],"ferdig") assert(c["peer_verified"])
+        hvis mode == 6 { failed(c,tls.motta_app(c,[])) fortsett }
+        la fin = cr["ut"]
+        hvis mode == 8 { fin = tls._saman(ccs,fin) }
+        hvis mode == 9 { fin = tls._saman(tls._rec_plain(20,[]),fin) }
+        hvis mode == 10 { fin = protected_ccs(c["ck_hs"]) }
+        hvis mode == 11 { fin = tls._saman(fin,ccs) }
+        hvis mode == 13 {
+            assert_eq(tls.motta(s,tls._slice(ccs,0,5))["status"],"ventande")
+            assert_eq(tls.motta(s,[1])["status"],"ventande")
+            assert_eq(s["seq_r_hs"],0)
+        }
+        la result = tls.motta(s,fin)
+        hvis mode == 9 eller mode == 10 { failed(s,result) fortsett }
+        assert_eq(result["status"],"ferdig")
+        hvis mode == 11 { failed(s,tls.motta_app(s,[])) fortsett }
+        assert_eq(tls.motta_app(s,tls.krypter_app(c,[1,0,255]))["meldingar"][0]["plaintext"][2],255)
+        assert_eq(tls.motta_app(c,tls.krypter_app(s,[2]))["meldingar"][0]["plaintext"][0],2)
+    }
+    skriv("M2 TLS CCS authenticated handshake lifecycle OK\n")
+    returner 0
+}

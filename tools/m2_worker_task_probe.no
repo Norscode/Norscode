@@ -1,0 +1,79 @@
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.worker_task_binding som binding
+bruk selfhost.native_execution.arm64_worker_callback som worker
+bruk selfhost.native_execution.arm64_worker_task som task_wire
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk tools.m2_pthread_probe som pthread
+bruk tools.process_runner som prosess
+bruk std.runtime_filesystem som fs
+
+funksjon compile_task(ncb, template, name: tekst) {
+    la before = builtin.sha256(builtin.json_stringify(ncb))
+    la template_before = builtin.sha256(builtin.json_stringify(template))
+    la bound = binding.bind(ncb, template, "__main__."+name)
+    assert_eq(builtin.sha256(builtin.json_stringify(ncb)), before)
+    assert_eq(builtin.sha256(builtin.json_stringify(template)), template_before)
+    la compiled = codegen.ncval_compile_worker(bound, binding.BOUNDARY())
+    hvis compiled["ok"] != "sann" { kast tekst(compiled["error"]) }
+    compiled["task_boundary"] = task_wire.BOUNDARY_ABI()
+    returner compiled
+}
+funksjon rejected(ncb, template, name: tekst) -> boolsk {
+    prøv { binding.bind(ncb, template, name) } fang (e) { returner sann }
+    returner usann
+}
+funksjon start() -> heiltall {
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { skriv("worker task krev macOS ARM64\n") returner 2 }
+    hvis miljo_hent("NORSCODE_GC_ALLOC") != "1" { skriv("worker task krev NORSCODE_GC_ALLOC=1\n") returner 2 }
+    la root = tekst(info["cwd"])
+    fs.native_lag_mappe(root, "build/m2")
+    la temp = fs.native_tempområde(root+"/build/m2", "worker-task-")
+    hvis temp["status"] != "created" { returner 2 }
+    la ut = root+"/build/m2/"+tekst(temp["relative"])
+    skriv("worker-task-bevis: "+ut+"\n")
+    for name i ["m2_worker_task", "m2_worker_task_boundary"] {
+        la c = prosess.køyr(root+"/bin/nc", ["compile", "tools/fixtures/"+name+".no", "-o", ut+"/"+name+".ncb.json"], root, {"NORSCODE_NCB_BINARY":"0"}, 30000)
+        fil_skriv(ut+"/"+name+".compile.stdout", tekst(c["stdout"])) fil_skriv(ut+"/"+name+".compile.stderr", tekst(c["stderr"]))
+        hvis ikkje prosess.ok(c) { prosess.skriv_resultat(c) returner 1 }
+    }
+    la ncb = builtin.json_parse_raw(fil_les(ut+"/m2_worker_task.ncb.json"))
+    la template = builtin.json_parse_raw(fil_les(ut+"/m2_worker_task_boundary.ncb.json"))
+    assert(rejected(ncb, template, "__main__.missing"))
+    assert(rejected(ncb, template, "__main__.start"))
+    assert(rejected({"functions":ncb["functions"], "module_initializers":["__main__.start"]}, template, "__main__.user_task"))
+    la marker_rejected = usann
+    prøv { worker.program_task(828928688128, {"ok":"sann"}) } fang (e) { marker_rejected = sann }
+    assert(marker_rejected)
+    la compiled = compile_task(ncb, template, "user_task")
+    la first = worker.program_task(828928688128, compiled)
+    la second = worker.program_task(833223655424, compiled)
+    fil_skriv(ut+"/manifest.tsv", "schema\tnorscode-worker-task-v1\ntarget\tmacos-arm64\nwire\tNCWV v2; status 1=value,2=task-error; error_code at +96\ncycles\t8\nworkers_per_cycle\t2\nboundary\tcompiled Norscode try/catch; one direct callback binding\ncallback_sha256\t"+builtin.sha256_bytes(compiled["image"])+"\ncleanup\tbalanced handlers; zero live objects; munmap before result status\nstatus\tisolated tasks; no general pool dispatch or worker reuse\n")
+    fil_skriv(ut+"/hashes.tsv", "path\tsha256\n")
+    for fil i ["dist/norscode_native", "selfhost/native_execution/arm64_gc.no", "selfhost/native_execution/arm64_worker_context.no", "selfhost/native_execution/arm64_worker_callback.no", "selfhost/native_execution/arm64_worker_transfer.no", "selfhost/native_execution/arm64_worker_task.no", "selfhost/native_execution/worker_task_binding.no", "selfhost/native_execution/macho_arm64_codegen.no", "selfhost/native_execution/macho_arm64_imports.no", "selfhost/native_execution/macho_arm64_emitter.no", "tools/m2_pthread_probe.no", "tools/m2_worker_transfer_main.no", "tools/m2_worker_task_main.no", "tools/m2_worker_task_probe.no", "tools/fixtures/m2_worker_task.no", "tools/fixtures/m2_worker_task_boundary.no"] {
+        fil_append(ut+"/hashes.tsv", fil+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(root+"/"+fil))+"\n")
+    }
+    fil_skriv(ut+"/results.tsv", "case\tstatus\texit\taccepted\n")
+    la failures = 0
+    for kind i ["task-ok", "task-left-throws", "task-right-throws", "task-text-error", "task-cleanup-error", "task-nested-return", "task-runtime-error", "task-bare-throws", "task-recursive-throws", "task-catch-in-cleanup", "task-unmatched-catch", "task-result-type", "task-result-count", "task-result-element", "task-bad-request", "task-bad-count", "task-error-detail-limit"] {
+        skriv("[worker task] build "+kind+"\n")
+        la left = first
+        la name = ""
+        hvis kind == "task-result-type" { name = "bad_type" }
+        hvis kind == "task-result-count" { name = "bad_count" }
+        hvis kind == "task-result-element" { name = "bad_element" }
+        hvis kind == "task-error-detail-limit" { name = "large_error" }
+        hvis name != "" { left = worker.program_task(828928688128, compile_task(ncb, template, name)) }
+        la bin = ut+"/"+kind
+        macho.skriv_program(bin, pthread.lag_kode_med_workers(kind, left, second), ["_pthread_create", "_pthread_join", "_pthread_self"])
+        fil_append(ut+"/hashes.tsv", bin+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(bin))+"\n")
+        la r = prosess.køyr(bin, [], root, {}, 15000)
+        fil_skriv(bin+".stdout", tekst(r["stdout"])) fil_skriv(bin+".stderr", tekst(r["stderr"]))
+        la ok = r["status"] == "ferdig" og tekst(r["exit_code"]) == "42" og tekst(r["stdout"]) == "M2 pthread OS threads OK\n" og tekst(r["stderr"]) == ""
+        fil_append(ut+"/results.tsv", kind+"\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(ok)+"\n")
+        skriv("[worker task] "+kind+" exit="+tekst(r["exit_code"])+" accepted="+tekst(ok)+"\n")
+        hvis ikkje ok { failures = failures+1 prosess.skriv_resultat(r) }
+    }
+    hvis failures > 0 { returner 1 }
+    returner 0
+}

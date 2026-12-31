@@ -1,0 +1,105 @@
+bruk std.x509_chain som chain
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_ipv6 som ipv6
+bruk tests.test_tls_server_chain som flight
+funksjon dns(name: tekst) -> liste_heiltall {
+    la bytes: liste_heiltall = [] la i = 0
+    mens i < lengde(name) { legg_til(bytes,builtin.char_code(builtin.slice(name,i,i+1))) i = i+1 }
+    returner chain._tlv(130,bytes)
+}
+funksjon nc(permit: liste, exclude: liste) -> liste_heiltall {
+    la body: liste_heiltall = []
+    la p: liste_heiltall = [] for base i permit { chain._legg(p,chain._tlv(48,base)) }
+    la e: liste_heiltall = [] for base i exclude { chain._legg(e,chain._tlv(48,base)) }
+    hvis lengde(p) > 0 { chain._legg(body,chain._tlv(160,p)) }
+    hvis lengde(e) > 0 { chain._legg(body,chain._tlv(161,e)) }
+    returner ca.extension(30,chain._tlv(48,body))
+}
+funksjon noncritical() -> liste_heiltall {
+    la data = chain._tlv(6,[85,29,30])
+    chain._legg(data,chain._tlv(4,chain._tlv(48,chain._tlv(160,chain._tlv(48,dns("example.test"))))))
+    returner chain._tlv(48,data)
+}
+funksjon ipv4() -> liste_heiltall { returner chain._tlv(135,[192,0,2,0,255,255,255,0]) }
+funksjon start() -> heiltall {
+    la c = chain.ca_constraints(ca.frame(nc([dns("example.test"),dns("other.test")],[dns("blocked.example.test")])))
+    assert(c["ok"]) assert(c["nc"])
+    assert(chain._nc_name("a.example.test","DNS",c))
+    assert(chain._nc_name("EXAMPLE.test","DNS",c))
+    assert(chain._nc_name("other.test","DNS",c))
+    for bad i ["notexample.test","a.otherexample.test","blocked.example.test","a.blocked.example.test","*.example.test","example.test.","a..example.test"] { assert(ikkje chain._nc_name(bad,"DNS",c)) }
+    c = chain.ca_constraints(ca.frame(nc([ipv4()],[])))
+    assert(c["ok"]) assert(chain._nc_name("192.0.2.1","IP",c))
+    assert(ikkje chain._nc_name("192.0.3.1","IP",c))
+    assert(ikkje chain._nc_name("2001:db8::1","IP",c))
+    la addr = [32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,0]
+    la mask = [255,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0]
+    chain._legg(addr,mask)
+    c = chain.ca_constraints(ca.frame(nc([chain._tlv(135,addr)],[])))
+    assert(c["ok"]) assert(chain._nc_name("2001:DB8::123","IP",c))
+    assert(ikkje chain._nc_name("2001:db9::1","IP",c))
+    for bad i [nc([],[]),nc([dns(".example.test")],[]),nc([dns("*.example.test")],[]),nc([chain._tlv(134,[97])],[]),nc([chain._tlv(135,[1,2,3])],[]),nc([chain._tlv(135,[192,0,2,0,255,0,255,0])],[])] {
+        assert(ikkje chain.ca_constraints(ca.frame(bad))["ok"])
+    }
+    la noncritical = chain._tlv(6,[85,29,30])
+    chain._legg(noncritical,chain._tlv(4,chain._tlv(48,chain._tlv(160,chain._tlv(48,dns("example.test"))))))
+    c = chain.ca_constraints(ca.frame(chain._tlv(48,noncritical)))
+    assert(c["ok"]) assert(c["nc"]) assert(ikkje chain._nc_name("evil.test","DNS",c))
+    la base = dns("example.test") chain._legg(base,[128,1,1])
+    assert(ikkje chain.ca_constraints(ca.frame(ca.extension(30,chain._tlv(48,chain._tlv(160,chain._tlv(48,base))))))["ok"])
+    la duplicate = nc([dns("example.test")],[]) chain._legg(duplicate,nc([dns("other.test")],[]))
+    assert(ikkje chain.ca_constraints(ca.frame(duplicate))["ok"])
+    skriv("M2 X509 name constraints parser OK\n")
+    returner 0
+}
+funksjon live() -> heiltall {
+    la root_seed: liste_heiltall = [] la mid_seed: liste_heiltall = [] la seed: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(root_seed,i+1) legg_til(mid_seed,i+33) legg_til(seed,i+65) i = i+1 }
+    la pub = ed.public_key(seed) la mid_pub = ed.public_key(mid_seed)
+    la root = ca.cert("Root","Root",[],[],ed.public_key(root_seed),root_seed)
+    la ext = ca.ca(0,sann) chain._legg(ext,nc([dns("example.test")],[dns("blocked.example.test")]))
+    la mid = ca.cert("Mid","Root",ext,[],mid_pub,root_seed)
+    la good = ca.cert("example.test","Mid",[],["example.test"],pub,mid_seed)
+    flight.flight([good,mid],root,seed,sann)
+    for names i [["example.test","evil.test"],["blocked.example.test"],["*.example.test"]] {
+        la bad = ca.cert("example.test","Mid",[],names,pub,mid_seed)
+        la host = "example.test" hvis names[0] == "blocked.example.test" { host = names[0] }
+        hvis names[0] == "*.example.test" { host = "a.example.test" }
+        flight.flight_host([bad,mid],root,seed,host,usann)
+    }
+    la nc_ext = ca.ca(0,sann) chain._legg(nc_ext,noncritical())
+    la nc_mid = ca.cert("Mid","Root",nc_ext,[],mid_pub,root_seed)
+    la nc_leaf = ca.cert("evil.test","Mid",[],["evil.test"],pub,mid_seed)
+    flight.flight_host([nc_leaf,nc_mid],root,seed,"evil.test",usann)
+    la legacy = ca.cert("evil.test","Mid",[],[],pub,mid_seed)
+    flight.flight_host([legacy,mid],root,seed,"evil.test",usann)
+    ext = ca.ca(0,sann) chain._legg(ext,nc([ipv4()],[]))
+    la ip_mid = ca.cert("Mid","Root",ext,[],mid_pub,root_seed)
+    la ip_leaf = ca.cert("other.test","Mid",ipv6.extension([192,0,2,42]),[],pub,mid_seed)
+    flight.flight_host([ip_leaf,ip_mid],root,seed,"192.0.2.42",sann)
+    ip_leaf = ca.cert("other.test","Mid",ipv6.extension([192,0,3,42]),[],pub,mid_seed)
+    flight.flight_host([ip_leaf,ip_mid],root,seed,"192.0.3.42",usann)
+    la v6 = [32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,0]
+    chain._legg(v6,[255,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0])
+    la denied = [32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]
+    chain._legg(denied,[255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255])
+    ext = ca.ca(0,sann) chain._legg(ext,nc([chain._tlv(135,v6)],[chain._tlv(135,denied)]))
+    la v6_mid = ca.cert("Mid","Root",ext,[],mid_pub,root_seed)
+    la v6_leaf = ca.cert("other.test","Mid",ipv6.extension([32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,42]),[],pub,mid_seed)
+    flight.flight_host([v6_leaf,v6_mid],root,seed,"2001:db8::2a",sann)
+    v6_leaf = ca.cert("other.test","Mid",ipv6.extension([32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]),[],pub,mid_seed)
+    flight.flight_host([v6_leaf,v6_mid],root,seed,"2001:db8::1",usann)
+    v6_leaf = ca.cert("other.test","Mid",ipv6.extension([32,1,13,185,0,0,0,0,0,0,0,0,0,0,0,42]),[],pub,mid_seed)
+    flight.flight_host([v6_leaf,v6_mid],root,seed,"2001:db9::2a",usann)
+    // Rot og mellom-CA sine tillatne DNS-område må begge oppfyllast.
+    ext = ca.ca(1,sann) chain._legg(ext,nc([dns("allowed.example.test")],[]))
+    la restricted_root = ca.cert("Root","Root",ext,[],ed.public_key(root_seed),root_seed)
+    flight.flight([good,mid],restricted_root,seed,usann)
+    la allowed = ca.cert("allowed.example.test","Mid",[],["allowed.example.test"],pub,mid_seed)
+    flight.flight_host([allowed,mid],restricted_root,seed,"allowed.example.test",sann)
+    la leaf_nc = ca.cert("example.test","Mid",nc([dns("example.test")],[]),["example.test"],pub,mid_seed)
+    flight.flight([leaf_nc,mid],root,seed,usann)
+    skriv("M2 X509 signed name constraints OK\n")
+    returner 0
+}

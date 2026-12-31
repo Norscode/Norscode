@@ -1,0 +1,118 @@
+bruk tests.test_tls_hello_validation som hello
+bruk std.tls13_session som tls
+bruk std.tls13_handshake som hs
+bruk std.tls13_record som rec
+bruk std.tls13_keyschedule som ks
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+funksjon start() -> heiltall {
+    assert_eq(hello.start(),0)
+    la cr = hs.build_certificate_request()
+    assert(hs.parse_handshake_extensions(cr,4,lengde(cr),sann))
+    la cut = 4
+    mens cut < lengde(cr) {
+        assert(ikkje hs.parse_handshake_extensions(cr,4,cut,sann))
+        cut = cut + 1
+    }
+    for body i [[],[0],[0,1,0],[0,4,0,1,0,1],[0,8,0,1,0,0,0,1,0,0]] {
+        assert(ikkje hs.parse_handshake_extensions(body,0,lengde(body),usann))
+        la bad = {"hs_buf":hs.encode_handshake(8,body),"transcript":[]}
+        assert_eq(tls._klient_prosesser_hs(bad)["status"],"feil")
+        assert_eq(lengde(bad["transcript"]),0)
+    }
+    for body i [[],[0,0,0],[1,0,0,0],[0,0,7,0,13,0,3,0,1,8],[0,0,8,0,13,0,4,0,2,4,3],[0,0,16,0,13,0,4,0,2,8,7,0,13,0,4,0,2,8,7]] {
+        assert(ikkje hs.parse_handshake_extensions(body,0,lengde(body),sann))
+        la bad = {"hs_buf":hs.encode_handshake(13,body),"transcript":[],"hs_stage":1}
+        assert_eq(tls._klient_prosesser_hs(bad)["status"],"feil")
+        assert_eq(lengde(bad["transcript"]),0)
+        assert(ikkje finnes_nøkkel(bad,"cert_requested"))
+    }
+    // Ukjend, velavgrensa EE-extension er framleis gyldig.
+    assert(hs.parse_handshake_extensions([0,5,18,52,0,1,7],0,7,usann))
+    assert(ikkje hs.parse_handshake_extensions([0,0],-1,2,usann))
+    assert(ikkje hs.parse_handshake_extensions([0,0],0,3,usann))
+    la cert = [1,7,0,0,6,0,0,1,42,0,0]
+    assert(ikkje hs.parse_certificate(cert,0,lengde(cert))["ok"])
+    la ee = hs.build_encrypted_extensions()
+    la s = {"hs_buf":ee,"transcript":[]}
+    assert_eq(tls._klient_prosesser_hs(s)["status"],"ventande") assert_eq(s["hs_stage"],1)
+    s["hs_buf"] = ee
+    assert_eq(tls._klient_prosesser_hs(s)["status"],"feil")
+    for t i [11,13,15,20] {
+        la bad = {"hs_buf":hs.encode_handshake(t,[]),"transcript":[]}
+        assert_eq(tls._klient_prosesser_hs(bad)["status"],"feil")
+        assert_eq(lengde(bad["transcript"]),0)
+    }
+    la partial = {"hs_buf":[8,0],"transcript":[]}
+    assert_eq(tls._klient_prosesser_hs(partial)["status"],"ventande") assert_eq(partial["hs_stage"],0)
+    skriv("M2 TLS handshake ordering rules OK\n")
+    returner 0
+}
+funksjon message(cert, seed, secret, mode: heiltall) -> liste_heiltall {
+    la ee = hs.build_encrypted_extensions() la cr = hs.build_certificate_request()
+    la cm = hs.build_certificate(cert) la out: liste_heiltall = []
+    hvis mode != 6 { hs._legg(out,ee) }
+    hvis mode == 1 { hs._legg(out,ee) }
+    hvis mode == 3 { hs._legg(out,cr) hs._legg(out,cr) }
+    hs._legg(out,cm)
+    hvis mode == 2 { hs._legg(out,cm) }
+    la content = hs.certificate_verify_content("TLS 1.3, server CertificateVerify",ks.transcript_hash(out))
+    la cv = hs.build_certificate_verify(hs.SIG_ED25519(),ed.sign(seed,content))
+    hvis mode != 7 { hs._legg(out,cv) }
+    hvis mode == 4 { hs._legg(out,cv) }
+    hvis mode == 5 { hs._legg(out,cr) }
+    hs._legg(out,hs.build_finished(tls._finished_mac(secret,ks.transcript_hash(out))))
+    hvis mode == 8 { hs._legg(out,[0]) }
+    returner out
+}
+funksjon state(root, key, iv) -> ordbok {
+    la s = tls.ny_klient({"priv":key,"hostname":"example.test","ca_der":root})
+    s["fase"] = "vent_flight" s["hs_buf"] = [] s["seq_r_hs"] = 0
+    s["sk_hs"] = {"key":key,"iv":iv} s["ck_hs"] = {"key":key,"iv":iv}
+    s["s_hs"] = key s["c_hs"] = key s["master"] = key
+    returner s
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la seed: liste_heiltall = [] la key: liste_heiltall = [] la iv: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(seed,i+33) legg_til(key,i) i = i+1 }
+    i = 0 mens i < 12 { legg_til(iv,i) i = i+1 }
+    la root = ca.cert("Root","Root",[],[],ed.public_key(r),r)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(seed),r)
+    for mode i [0,1,2,3,4,5,6,7,8,9] {
+        la s = state(root,key,iv) la msg = message(cert,seed,key,mode)
+        la result = {}
+        hvis mode == 9 {
+            la first = rec.krypter_post(key,iv,0,22,tls._slice(msg,0,2))
+            assert_eq(tls.motta(s,first)["status"],"ventande") assert_eq(s["hs_stage"],0)
+            result = tls.motta(s,rec.krypter_post(key,iv,1,22,tls._slice(msg,2,lengde(msg))))
+        } ellers { result = tls.motta(s,rec.krypter_post(key,iv,0,22,msg)) }
+        hvis mode == 0 eller mode == 9 {
+            assert_eq(result["status"],"ferdig") assert_eq(s["hs_stage"],5) assert(s["peer_verified"])
+        } ellers {
+            assert_eq(result["status"],"feil") assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+            assert_eq(lengde(s["hs_buf"]),0) assert_eq(tls.motta(s,[])["status"],"feil")
+        }
+    }
+    la wrong = state(root,key,iv)
+    assert_eq(tls.motta(wrong,rec.krypter_post(key,iv,0,23,[1]))["status"],"feil")
+    assert_eq(wrong["fase"],"feil")
+    // Gyldig record-tag skal ikkje gjere ugyldige handshake-bodyar gyldige.
+    for body i [[0],[0,4,0,1,0,1],[0,8,0,1,0,0,0,1,0,0]] {
+        la s = state(root,key,iv)
+        la raw = hs.encode_handshake(8,body)
+        assert_eq(tls.motta(s,rec.krypter_post(key,iv,0,22,raw))["status"],"feil")
+        assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+        assert_eq(lengde(s["hs_buf"]),0)
+    }
+    for body i [[0,0,0],[1,0,0,0],[0,0,8,0,13,0,4,0,2,4,3]] {
+        la s = state(root,key,iv)
+        la raw = hs.build_encrypted_extensions()
+        hs._legg(raw,hs.encode_handshake(13,body))
+        assert_eq(tls.motta(s,rec.krypter_post(key,iv,0,22,raw))["status"],"feil")
+        assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+        assert_eq(lengde(s["hs_buf"]),0)
+    }
+    skriv("M2 TLS authenticated ordering OK\n")
+    returner 0
+}

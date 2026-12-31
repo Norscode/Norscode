@@ -1,0 +1,120 @@
+// Ordinær thread-pool-v1-ABI over den eksplisitt bundne tekstdriveren.
+bruk std.runtime.thread_abi som abi
+bruk std.runtime.worker_pool_registry som registry
+bruk std.runtime.worker_pool_state som state
+bruk std.runtime.worker_pool_text_driver som driver
+funksjon schema() -> tekst { returner "norscode-pool-adapter-v1" }
+funksjon ny(config: heiltall, scope: tekst, callbacks) {
+    state.ny(scope)
+    hvis lengde(scope) > 40 { kast "pool adapter: scope too long" }
+    registry.words(callbacks)
+    la copied = [] for name i callbacks { legg_til(copied,name) }
+    returner {"schema":schema(),"config":config,"scope":scope,"callbacks":copied,"generation":0,"pools":{},"startup_recovery":null}
+}
+funksjon cleanup_pending(context) {
+    la d = context["startup_recovery"]
+    hvis d == null { returner }
+    driver.recover_startup(d)
+    context["startup_recovery"] = null
+}
+funksjon current() { kast "pool adapter not bound" }
+funksjon install(context) { kast "pool adapter not bound" }
+// Berre koordinatoren. Kall før atomic-låsen blir teken, aldri frå worker-heapen.
+funksjon pump_context(context) -> heiltall {
+    hvis context == null { returner 0 }
+    hvis builtin.type(context) != "ordbok" eller context["schema"] != schema() { kast "pool adapter: invalid pump context" }
+    la count = 0
+    for key i nøkler(context["pools"]) {
+        la d = context["pools"][key]
+        hvis ikkje d["closed"] { count = count+driver.pump(d) }
+    }
+    returner count
+}
+funksjon pump() -> heiltall { returner pump_context(current()) }
+funksjon validate_install(old, context) {
+    hvis old != null og old["startup_recovery"] != null { kast "pool adapter: pending startup cleanup prevents replacement" }
+    hvis old != null og lengde(nøkler(old["pools"])) != 0 { kast "pool adapter: live or retained pools prevent replacement" }
+    hvis context != null og (builtin.type(context) != "ordbok" eller context["schema"] != schema()) { kast "pool adapter: invalid context" }
+    returner context
+}
+funksjon _result(status: tekst, ph: tekst, th: tekst, value: tekst, error: tekst) {
+    returner {"abi":abi.pool_versjon(),"status":status,"pool_handle":ph,"task_handle":th,"value":value,"error":error,"backend":"norscode-pthread-aot","workers":2}
+}
+funksjon _error(message: tekst) { returner _result("error","","","",message) }
+funksjon _timeout(value) -> heiltall {
+    hvis builtin.type(value) != "tekst" { kast "pool adapter: timeout must be decimal text" }
+    hvis value == "-1" { returner -1 }
+    hvis lengde(value) < 1 eller lengde(value) > 10 { kast "pool adapter: invalid timeout" }
+    la n = 0 la i = 0
+    mens i < lengde(value) {
+        la digit = builtin.char_code(builtin.slice(value,i,i+1))-48
+        hvis digit < 0 eller digit > 9 { kast "pool adapter: invalid timeout" }
+        n = n*10+digit
+        hvis n > 2147483647 { kast "pool adapter: timeout limit" }
+        i = i+1
+    }
+    returner n
+}
+funksjon _reap(context, ph: tekst, d) {
+    hvis d["closed"] og lengde(nøkler(d["text_tasks"])) == 0 {
+        hvis driver.destroy(d)["status"] != "finished" { kast "pool adapter: destroy failed" }
+        la kept = {}
+        for key i nøkler(context["pools"]) { hvis key != ph { kept[key] = context["pools"][key] } }
+        context["pools"] = kept
+    }
+}
+funksjon _request(context, req) {
+    hvis builtin.type(context) != "ordbok" eller context["schema"] != schema() { returner _error("pool adapter not installed") }
+    hvis builtin.type(req) != "ordbok" eller req["abi"] != abi.pool_versjon() { returner _error("pool adapter: invalid ABI/request") }
+    la op = req["operation"]
+    hvis op == "create" {
+        hvis req["workers"] != "2" { returner _error("pool adapter: exactly two workers supported") }
+        cleanup_pending(context)
+        for key i nøkler(context["pools"]) { hvis ikkje context["pools"][key]["closed"] { returner _error("pool adapter: transport in use") } }
+        hvis lengde(nøkler(context["pools"])) >= 8 eller context["generation"] >= 2147483647 { returner _error("pool adapter: retained pool/generation limit") }
+        context["generation"] = context["generation"]+1
+        la d = null
+        prøv { d = driver.ny(context["config"],context["scope"]+"-"+tekst(context["generation"]),context["callbacks"]) }
+        fang (error) {
+            hvis builtin.type(error) == "ordbok" og error["kind"] == "worker-pool-startup-recovery" {
+                context["startup_recovery"] = error["recovery"]
+                kast error["error"]
+            }
+            kast error
+        }
+        la ph = d["pool_handle"] context["pools"][ph] = d
+        returner _result("ready",ph,"","","")
+    }
+    hvis op != "submit" og op != "status" og op != "wait" og op != "cancel" og op != "release" og op != "shutdown" { returner _error("pool adapter: unknown operation") }
+    la ph = req["pool_handle"]
+    hvis builtin.type(ph) != "tekst" eller ikkje finnes_nøkkel(context["pools"],ph) { returner _error("pool adapter: stale pool handle") }
+    la d = context["pools"][ph]
+    hvis op == "shutdown" {
+        hvis req["cancel_pending"] != "0" og req["cancel_pending"] != "1" { returner _error("pool adapter: invalid cancel flag") }
+        la r = driver.shutdown(d,req["cancel_pending"] == "1")
+        hvis r["status"] != "closed" { returner _error("pool adapter: shutdown failed") }
+        _reap(context,ph,d)
+        returner _result("finished",ph,"","","")
+    }
+    la th = "" la r = {}
+    hvis op == "submit" {
+        hvis builtin.type(req["fn"]) != "tekst" { returner _error("pool adapter: invalid callback") }
+        r = driver.submit(d,req["fn"],req["args"],0)
+        hvis builtin.type(r["task_handle"]) == "tekst" { th = r["task_handle"] }
+    } ellers {
+        th = req["task_handle"]
+        hvis builtin.type(th) != "tekst" eller th == "" { returner _error("pool adapter: invalid task handle") }
+        hvis ikkje finnes_nøkkel(d["text_tasks"],th) { returner _error("pool adapter: stale or foreign task handle") }
+        hvis op == "wait" { r = driver.wait(d,th,_timeout(req["timeout_ms"])) }
+        ellers hvis op == "status" { driver.pump(d) r = driver.status(d,th) }
+        ellers hvis op == "cancel" { r = driver.cancel(d,th) }
+        ellers { r = driver.release(d,th) _reap(context,ph,d) }
+    }
+    la value = hvis builtin.type(r["value"]) == "tekst" da r["value"] ellers ""
+    la error = hvis builtin.type(r["error"]) == "tekst" da r["error"] ellers ""
+    returner _result(r["status"],ph,th,value,error)
+}
+funksjon request(context, req) {
+    prøv { returner _request(context,req) }
+    fang (e) { returner _error(tekst(e)) }
+}

@@ -1,0 +1,62 @@
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.arm64_worker_callback som worker
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk tools.m2_pthread_probe som pthread
+bruk tools.process_runner som prosess
+bruk std.runtime_filesystem som fs
+
+funksjon start() -> heiltall {
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { skriv("worker callback krev macOS ARM64\n") returner 2 }
+    hvis miljo_hent("NORSCODE_GC_ALLOC") != "1" { skriv("worker callback krev NORSCODE_GC_ALLOC=1\n") returner 2 }
+    la root = tekst(info["cwd"])
+    fs.native_lag_mappe(root, "build/m2")
+    la temp = fs.native_tempområde(root + "/build/m2", "worker-callback-")
+    hvis temp["status"] != "created" { returner 2 }
+    la ut = root + "/build/m2/" + tekst(temp["relative"])
+    skriv("worker-callback-bevis: " + ut + "\n")
+    la src = "tools/fixtures/m2_worker_callback.no"
+    la c = prosess.køyr(root+"/bin/nc", ["compile", src, "-o", ut+"/callback.ncb.json"], root, {"NORSCODE_NCB_BINARY":"0"}, 30000)
+    fil_skriv(ut+"/compile.stdout", tekst(c["stdout"])) fil_skriv(ut+"/compile.stderr", tekst(c["stderr"]))
+    hvis ikkje prosess.ok(c) { prosess.skriv_resultat(c) returner 1 }
+    la ncb = builtin.json_parse_raw(fil_les(ut+"/callback.ncb.json"))
+    la missing = codegen.ncval_compile_worker(ncb, "__main__.missing")
+    assert_eq(missing["ok"], "usann")
+    assert_eq(codegen.ncval_compile_worker(ncb, "__main__.start")["ok"], "usann")
+    la with_init = {"functions": ncb["functions"], "module_initializers": ["__main__.start"]}
+    assert_eq(codegen.ncval_compile_worker(with_init, "__main__.worker")["ok"], "usann")
+    skriv("[worker callback] compile non-entry AOT\n")
+    la compiled = codegen.ncval_compile_worker(ncb, "__main__.worker")
+    hvis compiled["ok"] != "sann" { skriv(tekst(compiled["error"])+"\n") returner 1 }
+    fil_skriv(ut+"/manifest.tsv", "schema\tnorscode-worker-aot-callback-v1\ntarget\tmacos-arm64\ncycles\t8\nworkers_per_cycle\t2\ncallback\t__main__.worker\ncallback_sha256\t"+builtin.sha256_bytes(compiled["image"])+"\nsharing\tscalar input; private NcVal result inspected before munmap\nstatus\tisolated candidate; no general pool dispatch\n")
+    fil_skriv(ut+"/hashes.tsv", "path\tsha256\n")
+    for fil i ["dist/norscode_native", "selfhost/native_execution/arm64_gc.no", "selfhost/native_execution/arm64_worker_context.no", "selfhost/native_execution/arm64_worker_callback.no", "selfhost/native_execution/macho_arm64_codegen.no", "selfhost/native_execution/macho_arm64_emitter.no", "selfhost/native_execution/macho_arm64_imports.no", "tools/m2_pthread_probe.no", "tools/m2_worker_callback_probe.no", src] {
+        fil_append(ut+"/hashes.tsv", fil+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(root+"/"+fil))+"\n")
+    }
+    skriv("[worker callback] build native workers; callback bytes="+tekst(lengde(compiled["image"]))+"\n")
+    la first = worker.program(828928688128, 101, compiled)
+    la second = worker.program(833223655424, 202, compiled)
+    skriv("[worker callback] worker bytes="+tekst(lengde(first))+","+tekst(lengde(second))+"\n")
+    la bin = ut+"/callback"
+    macho.skriv_program(bin, pthread.lag_kode_med_workers("callback", first, second), ["_pthread_create", "_pthread_join", "_pthread_self"])
+    fil_append(ut+"/hashes.tsv", bin+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(bin))+"\n")
+    la r = prosess.køyr(bin, [], root, {}, 15000)
+    fil_skriv(ut+"/callback.stdout", tekst(r["stdout"])) fil_skriv(ut+"/callback.stderr", tekst(r["stderr"]))
+    la ok = r["status"] == "ferdig" og tekst(r["exit_code"]) == "42" og tekst(r["stdout"]) == "M2 pthread OS threads OK\n" og tekst(r["stderr"]) == ""
+    fil_skriv(ut+"/results.tsv", "case\tstatus\texit\taccepted\ncallback\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(ok)+"\n")
+    prosess.skriv_resultat(r)
+    hvis ikkje ok { returner 1 }
+    // Feilinjeksjon: ein ret-stubb returnerer argumentets int-boks som feil type.
+    // Han maa stoppast av worker-grensa foer suksessmarkoer eller resultatlesing.
+    la invalid = {"ok":"sann", "globals":compiled["globals"], "image":[192, 3, 95, 214]}
+    la bad = ut+"/invalid-result"
+    macho.skriv_program(bad, pthread.lag_kode_med_workers("callback", worker.program(828928688128, 101, invalid), worker.program(833223655424, 202, invalid)), ["_pthread_create", "_pthread_join", "_pthread_self"])
+    fil_append(ut+"/hashes.tsv", bad+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(bad))+"\n")
+    la negative = prosess.køyr(bad, [], root, {}, 15000)
+    fil_skriv(ut+"/invalid-result.stdout", tekst(negative["stdout"])) fil_skriv(ut+"/invalid-result.stderr", tekst(negative["stderr"]))
+    la rejected = negative["status"] == "ferdig" og tekst(negative["exit_code"]) == "188" og tekst(negative["stdout"]) == "" og builtin.contains(tekst(negative["stderr"]), "result/context check failed")
+    fil_append(ut+"/results.tsv", "invalid-result\t"+tekst(negative["status"])+"\t"+tekst(negative["exit_code"])+"\t"+tekst(rejected)+"\n")
+    skriv("[worker callback] invalid-result rejected="+tekst(rejected)+"\n")
+    hvis ikkje rejected { prosess.skriv_resultat(negative) returner 1 }
+    returner 0
+}

@@ -1,0 +1,100 @@
+bruk std.tls13_session som tls
+bruk std.tls13_handshake som hs
+bruk std.tls13_keyschedule som ks
+bruk std.tls13_record som rec
+bruk std.x509_chain som chain
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+bruk tests.test_tls_server_chain som server
+funksjon start() -> heiltall {
+    la anchor = ca.frame([])
+    la client = ca.frame(purpose.leaf_extensions(2,sann))
+    assert(chain.tls_klient_formål([client,anchor])["ok"])
+    assert(ikkje chain.tls_tenar_formål([client,anchor])["ok"])
+    assert(ikkje chain.tls_klient_formål([ca.frame(purpose.eku(1)),anchor])["ok"])
+    assert(ikkje chain.tls_klient_formål([ca.frame(purpose.leaf_extensions(2,usann)),anchor])["ok"])
+    assert(ikkje chain.tls_klient_formål([client,ca.frame(purpose.eku(1)),anchor])["ok"])
+    assert(chain.tls_klient_formål([ca.frame(purpose.eku(0)),anchor])["ok"])
+    assert(ikkje chain.valider_tls_klient([client,anchor],[],"2026-10-31T12:00:00Z")["gyldig"])
+    la pin: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(pin,i) i = i+1 }
+    la bad = {"status":"feil"}
+    assert(tls._verifiser_klientkjede(bad,[pin],pin))
+    assert(ikkje tls._verifiser_klientkjede(bad,[pin,pin],pin))
+    assert(ikkje tls._verifiser_klientkjede(bad,[pin],[]))
+    assert(ikkje tls._verifiser_klientkjede(bad,[],pin))
+    skriv("M2 TLS client chain purpose OK\n")
+    returner 0
+}
+// Serverens offentlege mottak: kryptert Certificate + CV + gyldig Finished.
+funksjon flight(certs: liste, root, seed, expected: boolsk, bad_finished: boolsk) {
+    flight_alg(certs,root,seed,expected,bad_finished,hs.SIG_ED25519())
+}
+funksjon flight_alg(certs: liste, root, seed, expected: boolsk, bad_finished: boolsk, alg: heiltall) {
+    la message = server.certificate(certs)
+    la cv = hs.certificate_verify_content("TLS 1.3, client CertificateVerify",ks.transcript_hash(message))
+    hs._legg(message,hs.build_certificate_verify(alg,ed.sign(seed,cv)))
+    la key: liste_heiltall = [] la iv: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(key,i) i = i+1 }
+    i = 0 mens i < 12 { legg_til(iv,i) i = i+1 }
+    la mac = tls._finished_mac(key,ks.transcript_hash(message))
+    hvis bad_finished { mac[0] = mac[0] ^ 1 }
+    hs._legg(message,hs.build_finished(mac))
+    la s = {"rolle":"tenar","fase":"vent_cfin","inbuf":[],"transcript":[],"krev_klient":sann,"klient_ca":root,"crl_der":[],"ck_hs":{"key":key,"iv":iv},"c_hs":key,"peer_verified":usann,"peer_cert_present":usann}
+    la result = tls.motta(s,rec.krypter_post(key,iv,0,22,message))
+    assert_eq(s["peer_verified"],expected)
+    hvis expected {
+        assert_eq(result["status"],"ferdig") assert_eq(s["fase"],"etablert")
+        assert(s["peer_cert_present"]) assert(s["peer_subject"] != "")
+    } ellers {
+        assert_eq(result["status"],"feil") assert_eq(s["fase"],"feil")
+        assert_eq(tls.motta(s,[])["status"],"feil")
+    }
+}
+funksjon live() -> heiltall {
+    la root_seed: liste_heiltall = [] la mid_seed: liste_heiltall = [] la seed: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(root_seed,i+1) legg_til(mid_seed,i+33) legg_til(seed,i+65) i = i+1 }
+    la root = ca.cert("Root","Root",[],[],ed.public_key(root_seed),root_seed)
+    la mid_ext = ca.ca(0,sann) chain._legg(mid_ext,purpose.eku(2))
+    la mid = ca.cert("Mid","Root",mid_ext,[],ed.public_key(mid_seed),root_seed)
+    // Klienten har inga DNS-SAN og skal ikkje trenge tenarvertsnamn.
+    la leaf = ca.cert("Alice","Mid",purpose.leaf_extensions(2,sann),[],ed.public_key(seed),mid_seed)
+    flight([leaf,mid],root,seed,sann,usann)
+    flight([leaf,mid,root],root,seed,sann,usann)
+    la direct = ca.cert("Alice","Root",purpose.leaf_extensions(2,sann),[],ed.public_key(seed),root_seed)
+    flight([direct],root,seed,sann,usann)
+    flight_alg([direct],root,seed,usann,usann,1027)
+    la wrong_purpose = ca.cert("Alice","Root",purpose.leaf_extensions(1,sann),[],ed.public_key(seed),root_seed)
+    flight([wrong_purpose],root,seed,usann,usann)
+    flight([leaf],root,seed,usann,usann)
+    flight([leaf,mid],[],seed,usann,usann)
+    flight([leaf,mid],root,mid_seed,usann,usann)
+    flight([leaf,mid],root,seed,usann,sann)
+    la other = ca.cert("Other","Other",[],[],ed.public_key(root_seed),root_seed)
+    flight([leaf,mid,root],other,seed,usann,usann)
+    for ext i [purpose.leaf_extensions(1,sann),purpose.leaf_extensions(2,usann)] {
+        la bad = ca.cert("Alice","Mid",ext,[],ed.public_key(seed),mid_seed)
+        flight([bad,mid],root,seed,usann,usann)
+    }
+    la server_ext = ca.ca(0,sann) chain._legg(server_ext,purpose.eku(1))
+    la server_mid = ca.cert("Mid","Root",server_ext,[],ed.public_key(mid_seed),root_seed)
+    flight([leaf,server_mid],root,seed,usann,usann)
+    la nonca = ca.cert("Mid","Root",purpose.eku(2),[],ed.public_key(mid_seed),root_seed)
+    flight([leaf,nonca],root,seed,usann,usann)
+    // Full mTLS-handshake med direkte klientsertifikat og applikasjonsdata.
+    la server_seed: liste_heiltall = [] i = 0
+    mens i < 32 { legg_til(server_seed,i+97) i = i+1 }
+    la server_cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(server_seed),root_seed)
+    la c = tls.ny_klient({"priv":seed,"hostname":"example.test","ca_der":root,"client_cert_der":direct,"client_priv_seed":seed})
+    la s = tls.ny_tenar({"priv":server_seed,"cert_der":server_cert,"priv_seed":server_seed,"require_client_cert":sann,"client_ca_der":root})
+    la sr = tls.motta(s,tls.start(c)) assert_eq(sr["status"],"ventande")
+    la cr = tls.motta(c,sr["ut"]) assert_eq(cr["status"],"ferdig")
+    assert_eq(tls.motta(s,cr["ut"])["status"],"ferdig")
+    assert(c["peer_verified"]) assert(s["peer_verified"])
+    la data = [65,0,255]
+    assert_eq(builtin.json_stringify(tls.dekrypter_app(s,tls.krypter_app(c,data))["plaintext"]),builtin.json_stringify(data))
+    assert_eq(builtin.json_stringify(tls.dekrypter_app(c,tls.krypter_app(s,data))["plaintext"]),builtin.json_stringify(data))
+    skriv("M2 TLS client signed chain dispatch OK\n")
+    returner 0
+}

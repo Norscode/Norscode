@@ -1,0 +1,152 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.native_gap som net
+bruk std.native_sys som sys
+bruk tests.test_tls_app_alert som fixture
+bruk tests.test_tls_loopback_key_update som loopback
+bruk tests.test_tls_handshake_alert som alert
+
+funksjon state(role) { returner {"sess":fixture.state(role),"fd":-1,"etablert":sann,"appbuf":[],"plainbuf":[]} }
+funksjon wire(st,seq,kind,data) {
+    la s = st["sess"]
+    la keys = hvis s["rolle"] == "klient" da s["sk_ap"] ellers s["ck_ap"]
+    returner rec.krypter_post(keys["key"],keys["iv"],seq,kind,data)
+}
+funksjon start() -> heiltall {
+    for role i ["klient","tenar"] {
+        la st = state(role)
+        la bytes = tls._saman(wire(st,0,21,[1,90]),wire(st,1,23,[0,255,7]))
+        la r = net._tls_app_batch(st,bytes)
+        assert_eq(r["status"],"ok") assert(ikkje tls._flagg(st["sess"],"read_closed"))
+        assert_eq(builtin.json_stringify(st["plainbuf"]),"[0,255,7]")
+        la bad = wire(st,3,23,[9]) bad[lengde(bad)-1] = bad[lengde(bad)-1] ^ 1
+        r = net._tls_app_batch(st,tls._saman(wire(st,2,23,[8]),bad))
+        assert_eq(r["status"],"feil") assert_eq(lengde(st["plainbuf"]),0)
+        la keys = hvis role == "klient" da st["sess"]["ck_ap"] ellers st["sess"]["sk_ap"]
+        alert.decoded(keys,0,r["ut"],20)
+        st = state(role)
+        st["sess"]["inbuf"] = wire(st,0,23,[4,5])
+        r = net._tls_app_batch(st,[])
+        assert_eq(r["status"],"ok") assert_eq(builtin.json_stringify(st["plainbuf"]),"[4,5]")
+        st = state(role)
+        r = net._tls_app_batch(st,tls._saman(wire(st,0,23,[7]),wire(st,1,21,[1,0])))
+        assert_eq(r["status"],"lukka") assert_eq(st["plainbuf"][0],7)
+        assert(tls.transport_slutt(st["sess"]))
+    }
+    skriv("M2 TLS native shared receive batch rules OK\n") returner 0
+}
+funksjon lifecycle() {
+    la st = state("tenar") st["sess"]["inbuf"] = wire(st,0,23,[0,255,7])
+    la r = net._tls_les_st(st,"test:buffered","read_hex",1)
+    assert_eq(r["status"],"ok") assert_eq(r["data_hex"],"00")
+    r = net._tls_les_st(st,"test:buffered","read_hex",8)
+    assert_eq(r["status"],"ok") assert_eq(r["data_hex"],"ff07")
+    st = state("tenar")
+    r = net._tls_motta(st,"test:cancel","read_hex",8,{"status":"ok","data":wire(st,0,21,[1,90])})
+    assert_eq(r["status"],"ventende") assert(st["etablert"])
+    r = net._tls_motta(st,"test:cancel","read_hex",8,{"status":"ok","data":wire(st,1,23,[9])})
+    assert_eq(r["data_hex"],"09")
+    r = net._tls_motta(st,"test:close","read_hex",8,{"status":"ok","data":wire(st,2,21,[1,0])})
+    assert_eq(r["status"],"closed")
+    assert_eq(net._tls_les_st(st,"test:closed","read_hex",8)["status"],"closed")
+    assert_eq(lengde(tls.krypter_app(st["sess"],[7])) > 0,sann)
+    r = net._tls_motta(st,"test:eof","read_hex",8,{"status":"lukka","data":[]})
+    assert_eq(r["status"],"closed") assert_eq(st["sess"]["fase"],"avslutta")
+    for data i [[],[23,3,3,0,22,0]] {
+        st = state("tenar") st["sess"]["inbuf"] = data
+        r = net._tls_motta(st,"test:truncated","read_hex",8,{"status":"lukka","data":[]})
+        assert_eq(r["status"],"feil") assert_eq(st["etablert"],usann)
+        assert_eq(st["sess"]["fase"],"feil") assert_eq(lengde(st["plainbuf"]),0)
+    }
+    st = state("tenar")
+    r = net._tls_motta(st,"test:read-error","read_hex",8,{"status":"feil","data":[]})
+    assert_eq(r["status"],"feil") assert_eq(st["etablert"],usann)
+    st = state("tenar")
+    r = net._tls_motta(st,"test:ku-send-error","read_hex",8,{"status":"ok","data":wire(st,0,22,[24,0,0,1,1])})
+    assert_eq(r["status"],"feil") assert_eq(st["etablert"],usann)
+    assert_eq(lengde(st["plainbuf"]),0)
+    skriv("M2 TLS native EOF and receive lifecycle OK\n")
+}
+funksjon ready(fd) {
+    la poll = net._sk_buf() net._sys_pollfd(poll,fd,sys._flagg("POLLIN"))
+    assert(net._sys_poll(poll,1,5000,poll+128) > 0)
+}
+funksjon tcp_case(mode) {
+    la listener = -1 la client = -1 la server = -1
+    prøv {
+        listener = net.socket_new(sys._flagg("AF_INET"),sys._flagg("SOCK_STREAM"))
+        assert_eq(net.socket_bind(listener,"127.0.0.1",0),0) assert_eq(net.socket_listen(listener,4),0)
+        client = net.socket_new(sys._flagg("AF_INET"),sys._flagg("SOCK_STREAM"))
+        assert_eq(net.socket_connect(client,"127.0.0.1",net._nw_lokal_port(listener)),0)
+        server = net.socket_accept(listener)
+        assert_eq(net._pg_nonblock(client),0) assert_eq(net._pg_nonblock(server),0)
+        la st = state("tenar") st["fd"] = server
+        hvis mode == 3 {
+            la old_write = st["sess"]["sk_ap"]
+            la request = wire(st,0,22,[24,0,0,1,1])
+            assert_eq(net._tls_fd_skriv(client,request),lengde(request))
+            la received = loopback.read_chunk(server,32768)
+            mens lengde(received) < lengde(request) { received = tls._saman(received,loopback.read_chunk(server,32768)) }
+            la result = net._tls_motta(st,"test:ku","read_hex",32768,{"status":"ok","data":received})
+            assert_eq(result["status"],"ventende") assert(ikkje st["sess"]["key_update_pending"])
+            la reply = loopback.read_chunk(client,32768)
+            mens lengde(reply) < 27 { reply = tls._saman(reply,loopback.read_chunk(client,32768)) }
+            la decoded = rec.dekrypter_post(old_write["key"],old_write["iv"],0,reply)
+            assert_eq(decoded["status"],"ok") assert_eq(decoded["type"],22)
+            assert_eq(builtin.json_stringify(decoded["plaintext"]),"[24,0,0,1,0]")
+            la payload = tls._saman(wire(st,0,21,[1,90]),wire(st,1,23,[0,255,9]))
+            assert_eq(net._tls_fd_skriv(client,payload),lengde(payload))
+            result = {"status":"ventende"} la attempts = 0
+            mens result["status"] == "ventende" og attempts < 32 {
+                ready(server)
+                result = net._tls_les_st(st,"test:ku-app","read_hex",1) attempts = attempts+1
+            }
+            assert_eq(result["status"],"ok") assert_eq(result["data_hex"],"00")
+            assert_eq(net._tls_les_st(st,"test:rest","read_hex",8)["data_hex"],"ff09")
+            assert(ikkje st["sess"]["read_closed"])
+            la close = wire(st,2,21,[1,0])
+            assert_eq(net._tls_fd_skriv(client,close),lengde(close))
+            result = {"status":"ventende"} attempts = 0
+            mens result["status"] == "ventende" og attempts < 32 {
+                ready(server)
+                result = net._tls_les_st(st,"test:close","read_hex",8) attempts = attempts+1
+            }
+            assert_eq(result["status"],"closed")
+            la sent = net._tls_send_app(st,"test:half-close",[7]) assert_eq(sent["status"],"ok")
+            la response = loopback.read_chunk(client,32768)
+            mens lengde(response) < 23 { response = tls._saman(response,loopback.read_chunk(client,32768)) }
+            la keys = st["sess"]["sk_ap"]
+            decoded = rec.dekrypter_post(keys["key"],keys["iv"],0,response)
+            assert_eq(decoded["status"],"ok") assert_eq(decoded["plaintext"][0],7)
+        } ellers {
+            la good = wire(st,0,23,[7]) la bad = wire(st,1,23,[8]) la code = 20
+            hvis mode == 0 { bad[lengde(bad)-1] = bad[lengde(bad)-1] ^ 1 }
+            hvis mode == 1 { bad = wire(st,1,22,[24,0,0,1,2]) code = 47 }
+            hvis mode == 2 { bad = [23,3,3,65,1] code = 22 }
+            la batch = tls._saman(good,bad)
+            assert_eq(net._tls_fd_skriv(client,batch),lengde(batch))
+            // Gje heile den kontrollerte transportbatchen til faktisk mottak/avslutning.
+            la received = loopback.read_chunk(server,32768)
+            mens lengde(received) < lengde(batch) { received = tls._saman(received,loopback.read_chunk(server,32768)) }
+            la result = net._tls_motta(st,"test:tcp","read_hex",32768,{"status":"ok","data":received})
+            assert_eq(result["status"],"feil") assert_eq(lengde(st["plainbuf"]),0)
+            la response = loopback.read_chunk(client,32768)
+            mens lengde(response) < 24 { response = tls._saman(response,loopback.read_chunk(client,32768)) }
+            alert.decoded(st["sess"]["sk_ap"],0,response,code)
+            assert_eq(st["etablert"],usann)
+            la poll = net._sk_buf() net._sys_pollfd(poll,client,sys._flagg("POLLIN"))
+            assert(net._sys_poll(poll,1,5000,poll+128) > 0)
+            assert_eq(net._tls_fd_les(client)["status"],"lukka")
+        }
+    } endeleg {
+        hvis server >= 0 { net.socket_close(server) }
+        hvis client >= 0 { net.socket_close(client) }
+        hvis listener >= 0 { net.socket_close(listener) }
+    }
+
+}
+funksjon live() -> heiltall {
+    lifecycle()
+    for mode i [0,1,2,3] { tcp_case(mode) }
+    skriv("M2 TLS native TCP fatal alerts and half-close OK\n") returner 0
+}

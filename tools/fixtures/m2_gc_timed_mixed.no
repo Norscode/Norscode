@@ -1,0 +1,116 @@
+bruk tests.test_gc_endurance som graphs
+bruk tools.fixtures.m2_gc_timed som pressure
+bruk selfhost.native_execution.heap_layout som layout
+
+funksjon metrics_ok(elapsed, rounds, automatic, samples, base, peak) -> boolsk {
+    returner duration_metrics_ok(60000,elapsed,rounds,automatic,samples,base,peak)
+}
+funksjon duration_ok(duration) -> boolsk {
+    returner duration >= 60000 og duration <= 86400000
+}
+funksjon duration_metrics_ok(duration, elapsed, rounds, automatic, samples, base, peak) -> boolsk {
+    returner duration_ok(duration) og elapsed >= duration og elapsed < duration+30000 og rounds >= 128 og automatic >= 4 og samples >= 2 og base > 0 og peak >= base og peak-base < 8388608
+}
+// Mark-sweep flyttar ikkje levande objekt. Mål unionen av sorterte live-map-
+// intervall; fronten åleine inkluderer frie hol og er ikkje levande volum.
+funksjon retained_bytes(control) {
+    la epoch = builtin.raw_load64(control+80)
+    la heap = builtin.raw_load64(control+88)
+    la count = builtin.raw_load64(control+56)
+    la map = control+heap+1048576+heap/128
+    la previous = builtin.raw_load64(control+64)
+    la total = 0 la i = 0
+    mens i < count {
+        la address = builtin.raw_load64(map+i*16)
+        la size = builtin.raw_load64(map+i*16+8)
+        la end = address+size
+        hvis end > previous {
+            la start = address
+            hvis previous > start { start = previous }
+            total = total+end-start previous = end
+        }
+        i = i+1
+    }
+    // Eit nytt collect under avlesinga ville gjort målinga ugyldig.
+    assert_eq(builtin.raw_load64(control+80),epoch)
+    returner total
+}
+funksjon equal(actual, expected, field, slot, round) {
+    hvis actual != expected {
+        fil_append(miljo_hent("NORSCODE_M2_GC_METRICS")+".failure.tsv",tekst(round)+"\t"+tekst(slot)+"\t"+field+"\t"+tekst(actual)+"\t"+tekst(expected)+"\n")
+    }
+    assert_eq(actual,expected)
+}
+funksjon check(roots, ids, ages, round) {
+    la i = 0
+    mens i < 16 {
+        la node = roots[i]()
+        equal(node["data"][0],ids[i],"id",i,round) equal(node["data"][1],ages[i],"age",i,round)
+        assert_eq(node["self"]["data"][2],255)
+        assert_eq(lengde(node["bytes"]),256)
+        equal(node["bytes"][0],ids[i]&255,"bytes-first",i,round)
+        equal(node["bytes"][255],(ids[i]+255)&255,"bytes-last",i,round)
+        assert_eq(lengde(node["text"]),2048)
+        assert_eq(builtin.slice(node["text"],2016,2048),"abcdefghijklmnopqrstuvwxyz012345")
+        node["data"][1] = round ages[i] = round
+        assert_eq(node["self"]["data"][1],round)
+        i = i+1
+    }
+}
+funksjon start() -> heiltall {
+    hvis miljo_hent("NORSCODE_M2_OOM_PROBE") != "native-arm64-timed-mixed-v1" eller miljo_hent("NORSCODE_GC_ALLOC") != "1" { returner 2 }
+    la output = miljo_hent("NORSCODE_M2_GC_METRICS")
+    hvis output == "" { returner 2 }
+    la duration = 60000
+    la requested = miljo_hent("NORSCODE_M2_GC_DURATION_MS")
+    hvis requested != "" {
+        prøv { duration = heltall_fra_tekst(requested) } fang (e) { returner 2 }
+        hvis tekst(duration) != requested eller ikkje duration_ok(duration) { returner 2 }
+    }
+    la control = layout.HEAP_VA("macos-arm64")
+    fil_skriv(output+".progress.tsv","heap\t"+tekst(builtin.raw_load64(control+88))+"\n")
+    assert_eq(builtin.raw_load64(control+88),134217728)
+    la roots = [] la ids = [] la ages = [] la i = 0
+    mens i < 16 { legg_til(roots,graphs.graph(i)) legg_til(ids,i) legg_til(ages,-1) i = i+1 }
+    builtin.gc_collect()
+    la front_peak = builtin.native_heap_bytes()
+    la base = retained_bytes(control) la peak = base
+    fil_append(output+".progress.tsv","base\t"+tekst(base)+"\n")
+    la epoch = builtin.raw_load64(control+80)
+    la explicit_epochs = 0 la samples = 0
+    la begin = builtin.pthread_now_ms()
+    la elapsed = 0 la round = 0
+    mens elapsed < duration og round < 100000000 {
+        la slot = round%16 la id = round+16
+        roots[slot] = graphs.graph(id) ids[slot] = id ages[slot] = -1
+        hvis round == 0 { fil_append(output+".progress.tsv","first_graph\tok\n") }
+        graphs.garbage(round,128)
+        i = 0
+        mens i < 8 { pressure.churn(round+i) i = i+1 }
+        hvis round == 0 { fil_append(output+".progress.tsv","first_pressure\tok\n") }
+        check(roots,ids,ages,round)
+        hvis round == 0 { fil_append(output+".progress.tsv","first_check\tok\n") }
+        hvis round%64 == 63 {
+            la before = builtin.raw_load64(control+80)
+            builtin.gc_collect()
+            explicit_epochs = explicit_epochs+builtin.raw_load64(control+80)-before
+            la front = builtin.native_heap_bytes()
+            hvis front > front_peak { front_peak = front }
+            la current = retained_bytes(control)
+            fil_append(output+".progress.tsv","sample\t"+tekst(round)+"\t"+tekst(current)+"\t"+tekst(front)+"\n")
+            hvis current > peak { peak = current }
+            assert(current-base < 8388608)
+            check(roots,ids,ages,round)
+            samples = samples+1
+        }
+        round = round+1
+        elapsed = builtin.pthread_now_ms()-begin
+        assert(elapsed >= 0)
+    }
+    la automatic = builtin.raw_load64(control+80)-epoch-explicit_epochs
+    assert(duration_metrics_ok(duration,elapsed,round,automatic,samples,base,peak))
+    fil_skriv(output,"requested_ms\t"+tekst(duration)+"\nelapsed_ms\t"+tekst(elapsed)+"\nrounds\t"+tekst(round)+"\ngarbage_cycles\t"+tekst(round*128)+"\npressure_blocks\t"+tekst(round*8)+"\nautomatic_epochs\t"+tekst(automatic)+"\nexplicit_epochs\t"+tekst(explicit_epochs)+"\nsamples\t"+tekst(samples)+"\nbase_bytes\t"+tekst(base)+"\npeak_bytes\t"+tekst(peak)+"\ngrowth_bytes\t"+tekst(peak-base)+"\nfront_peak_bytes\t"+tekst(front_peak)+"\n")
+    hvis duration == 60000 { skriv("M2 native timed mixed GC 60 seconds OK\n") }
+    ellers { skriv("M2 native timed mixed GC "+tekst(duration)+" ms OK\n") }
+    returner 0
+}

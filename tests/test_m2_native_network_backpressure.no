@@ -1,0 +1,96 @@
+bruk std.socket som socket
+bruk std.sched som sched
+
+funksjon gjenta(s: tekst, tal: heiltall) -> tekst {
+    la out = "" la i = 0
+    mens i < tal { out = out+s i = i+1 }
+    returner out
+}
+funksjon overfør(sender, mottakar, payload: tekst) {
+    la loop = sched.ny()
+    la future = socket.native_skriv_async(loop,sender,payload,15000)
+    la received = "" la polls = 0 la start = builtin.now_ms()
+    mens lengde(received) < lengde(payload) eller sched.future_status(loop,future) == "ventende" {
+        assert(builtin.now_ms()-start < 15000)
+        sched.io_poll(loop) polls = polls+1
+        la r = socket.native_les(mottakar,4093)
+        assert(r["status"] == "ok" eller r["status"] == "ventende")
+        hvis r["status"] == "ok" { received = received+r["data"] }
+        assert(lengde(received) <= lengde(payload))
+    }
+    assert_eq(sched.future_status(loop,future),"ferdig")
+    assert_eq(tekst(sched.future_resultat(loop,future)),tekst(lengde(payload)))
+    assert(polls >= 4)
+    assert_eq(received,payload)
+}
+funksjon start() -> heiltall {
+    la listener = socket.native_lytt("127.0.0.1",0,4)
+    assert_eq(listener["status"],"listening")
+    la client = socket.native_tilkoble("127.0.0.1",heltall_fra_tekst(tekst(listener["port"])))
+    assert_eq(client["status"],"connected")
+    la server = socket.native_aksepter_vent(listener,2000)
+    assert_eq(server["status"],"connected")
+    la unit = "A"+builtin.chr(0)+builtin.chr(255)+"z"
+    assert_eq(lengde(unit),4)
+    la payload = gjenta(gjenta(unit,256),128)
+    assert_eq(lengde(payload),131072)
+    overfør(client,server,payload)
+    overfør(server,client,payload)
+
+    // Ikkje les frå peer før write faktisk melder mottrykk. Ingen antakelse
+    // om OS-bufferstorleik; avgrensa til 64 MiB og 15 sekund.
+    la chunk = gjenta("A",32768)
+    la accepted = 0 la blocked = usann la rounds = 0 la start = builtin.now_ms()
+    mens ikkje blocked og rounds < 2048 {
+        assert(builtin.now_ms()-start < 15000)
+        la r = socket.native_skriv(client,chunk)
+        hvis r["status"] == "ventende" { blocked = sann }
+        ellers {
+            assert_eq(r["status"],"ok")
+            la n = heltall_fra_tekst(tekst(r["value"]))
+            assert(n > 0 og n <= 32768)
+            accepted = accepted+n
+        }
+        rounds = rounds+1
+    }
+    assert(blocked og accepted > 0)
+    la loop = sched.ny()
+    la cancelled = socket.native_skriv_async(loop,client,"CANCELLED",15000)
+    assert(sched.future_kanseller(loop,cancelled))
+    sched.io_poll(loop)
+    assert_eq(sched.future_status(loop,cancelled),"kansellert")
+    la timed = socket.native_skriv_async(loop,client,"TIMED-OUT",0)
+    sched.io_poll(loop)
+    assert_eq(sched.future_status(loop,timed),"feil")
+    assert(builtin.index_of(sched.future_feil(loop,timed),"TimeoutFeil") >= 0)
+
+    la marker = "END"+unit+"DONE"
+    la writer = socket.native_skriv_async(loop,client,marker,15000)
+    la got = 0 la suffix = "" start = builtin.now_ms()
+    mens got < accepted+lengde(marker) eller sched.future_status(loop,writer) == "ventende" {
+        assert(builtin.now_ms()-start < 15000)
+        sched.io_poll(loop)
+        la r = socket.native_les(server,8191)
+        assert(r["status"] == "ok" eller r["status"] == "ventende")
+        hvis r["status"] == "ok" {
+            la data = r["data"]
+            la prefix = accepted-got
+            hvis prefix < 0 { prefix = 0 }
+            hvis prefix > lengde(data) { prefix = lengde(data) }
+            assert_eq(builtin.replace(builtin.slice(data,0,prefix),"A",""),"")
+            suffix = suffix+builtin.slice(data,prefix,lengde(data))
+            got = got+lengde(data)
+            assert(got <= accepted+lengde(marker))
+        }
+    }
+    assert_eq(suffix,marker)
+    assert_eq(sched.future_status(loop,writer),"ferdig")
+    assert_eq(tekst(sched.future_resultat(loop,writer)),tekst(lengde(marker)))
+    assert_eq(socket.native_lukk(client)["status"],"closed")
+    assert_eq(socket.native_poll_vent(server,1,2000)["status"],"klar")
+    assert_eq(socket.native_les(server,16)["status"],"eof")
+    assert_eq(socket.native_lukk(server)["status"],"closed")
+    assert_eq(socket.native_lukk(listener)["status"],"closed")
+    skriv("M2 native network backpressure OK\n")
+    returner 0
+}

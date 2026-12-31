@@ -1,0 +1,94 @@
+bruk std.tls13_record som rec
+bruk std.tls13_session som tls
+bruk std.ed25519 som ed
+bruk tests.test_tls_record_rules som fixture
+bruk tests.test_m2_tls_key_update som ku
+bruk tests.test_tls_after_finished som handshake
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+
+funksjon seal(k, iv, seq, aes_mode: boolsk) {
+    hvis aes_mode { returner rec.krypter_post_aesgcm(k,iv,seq,23,[0,255]) }
+    returner rec.krypter_post(k,iv,seq,23,[0,255])
+}
+funksjon open(k, iv, seq, wire, aes_mode: boolsk) {
+    hvis aes_mode { returner rec.dekrypter_post_aesgcm(k,iv,seq,wire) }
+    returner rec.dekrypter_post(k,iv,seq,wire)
+}
+funksjon blocked(s) {
+    la saved = builtin.json_stringify(s) la rejected = usann
+    prøv { tls.krypter_app(s,[1]) } fang (e) { rejected = sann }
+    assert(rejected) assert_eq(builtin.json_stringify(s),saved)
+}
+funksjon start() -> heiltall {
+    la limit = rec.MAKS_SEKVENS() la stop = limit+1
+    assert_eq(builtin.json_stringify(stop),"9223372036854775807")
+    assert_eq(rec._nonce(fixture.key(12),limit)[4],123)
+    assert_eq(rec._nonce(fixture.key(12),limit)[11],245)
+    for aes_mode i [usann,sann] {
+        la n = hvis aes_mode da 16 ellers 32
+        la k = fixture.key(n) la iv = fixture.key(12)
+        la suite_limit = hvis aes_mode da rec.MAKS_SEKVENS_AESGCM() ellers limit
+        for seq i [0,suite_limit-1,suite_limit] {
+            la wire = seal(k,iv,seq,aes_mode)
+            assert_eq(open(k,iv,seq,wire,aes_mode)["status"],"ok")
+            assert_eq(open(k,iv,seq+1,wire,aes_mode)["status"],"feil")
+        }
+        la wire = seal(k,iv,0,aes_mode)
+        for seq i [-1,stop,sann,0.5] {
+            la rejected = usann
+            prøv { seal(k,iv,seq,aes_mode) } fang (e) { rejected = sann }
+            assert(rejected)
+            la result = {"status":"feil","plaintext":[]}
+            prøv { result = open(k,iv,seq,wire,aes_mode) } fang (e) { }
+            assert_eq(result["status"],"feil") assert_eq(lengde(result["plaintext"]),0)
+        }
+    }
+    la c = ku.peer("klient") la s = ku.peer("tenar")
+    c["seq_w"] = limit-1 s["seq_r"] = limit-1
+    assert_eq(tls.dekrypter_app(s,tls.krypter_app(c,[9]))["status"],"ok")
+    assert_eq(c["seq_w"],limit) blocked(c)
+    ku.receive(s,tls.key_update(c,usann))
+    assert_eq(c["seq_w"],0) assert_eq(s["seq_r"],0)
+    assert_eq(tls.dekrypter_app(s,tls.krypter_app(c,[8]))["plaintext"][0],8)
+    c = ku.peer("klient") s = ku.peer("tenar")
+    c["seq_w"] = stop s["seq_r"] = stop
+    blocked(c)
+    la saved = builtin.json_stringify(c) la rejected = usann
+    prøv { tls.key_update(c,usann) } fang (e) { rejected = sann }
+    assert(rejected) assert_eq(builtin.json_stringify(c),saved)
+    assert_eq(tls.dekrypter_app(s,tls.krypter_app(ku.peer("klient"),[1]))["status"],"feil")
+    assert_eq(s["fase"],"feil") assert_eq(s["seq_r"],stop)
+    skriv("M2 TLS sequence boundary rules OK\n")
+    returner 0
+}
+funksjon live() -> heiltall {
+    la rootseed = fixture.key(32) la ss = fixture.key(32) ss[0] = 70
+    la cs = fixture.key(32) cs[0] = 80
+    la root = ca.cert("Root","Root",[],[],ed.public_key(rootseed),rootseed)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),rootseed)
+    for closing i [usann,sann] {
+        la ctx = handshake.setup(root,cert,ss,cs) la c = ctx["c"] la s = ctx["s"]
+        la cr = tls.motta(c,ctx["flight"]) assert_eq(cr["status"],"ferdig")
+        assert_eq(tls.motta(s,cr["ut"])["status"],"ferdig")
+        for client_sends i [sann,usann] {
+            la sender = hvis client_sends da c ellers s
+            la receiver = hvis client_sends da s ellers c
+            sender["seq_w"] = rec.MAKS_SEKVENS()-1 receiver["seq_r"] = rec.MAKS_SEKVENS()-1
+            assert_eq(tls.motta_app(receiver,tls.krypter_app(sender,[9]))["status"],"ok")
+            blocked(sender)
+            hvis closing {
+                la result = tls.motta_app(receiver,tls.close_notify(sender))
+                assert_eq(result["status"],"lukka")
+                assert_eq(sender["seq_w"],rec.MAKS_SEKVENS()+1)
+                assert_eq(receiver["seq_r"],rec.MAKS_SEKVENS()+1)
+            } ellers {
+                assert_eq(tls.motta_app(receiver,tls.key_update(sender,usann))["status"],"ok")
+                assert_eq(sender["seq_w"],0) assert_eq(receiver["seq_r"],0)
+                assert_eq(tls.motta_app(receiver,tls.krypter_app(sender,[7]))["status"],"ok")
+            }
+        }
+    }
+    skriv("M2 TLS sequence boundary handshake lifecycle OK\n")
+    returner 0
+}

@@ -1,0 +1,307 @@
+// Enkelteigar-koordinator for native arbeidarar. Ingen callback-evaluering eller
+// OS-trådar her: transporten må levere claim/svar og stadfeste faktisk join.
+// Avgrensa kopikontrakt: 1..7 int64-argument, 1..8 int64-resultat.
+funksjon abi() -> tekst { returner "norscode-worker-pool-state-v1" }
+funksjon _error(message: tekst) { returner {"abi":abi(),"status":"error","error":message} }
+funksjon _integer(n, low: heiltall, high: heiltall) -> boolsk {
+    returner builtin.type(n) == "heltall" og n >= low og n <= high
+}
+funksjon _copy(values, low: heiltall, high: heiltall) {
+    hvis builtin.type(values) != "liste" eller lengde(values) < low eller lengde(values) > high { kast "worker pool: ugyldig vektor" }
+    la out = []
+    for value i values {
+        hvis builtin.type(value) != "heltall" { kast "worker pool: berre int64 kan kopierast" }
+        legg_til(out,value)
+    }
+    returner out
+}
+// Scope er runtime-instansen sitt eksplisitte namn, ikkje eit klientvalt handle.
+funksjon ny(scope: tekst) {
+    hvis builtin.type(scope) != "tekst" eller lengde(scope) < 1 eller lengde(scope) > 64 eller builtin.index_of(scope,":") >= 0 { kast "worker pool: ugyldig runtime-scope" }
+    for char i builtin.split(scope,"") { hvis builtin.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",char) < 0 { kast "worker pool: ugyldig runtime-scope" } }
+    returner {"scope":scope,"pools":[null,null,null,null,null,null,null,null],"generations":[0,0,0,0,0,0,0,0]}
+}
+funksjon _pool(runtime, handle) {
+    hvis builtin.type(handle) != "tekst" { returner null }
+    for pool i runtime["pools"] { hvis pool != null og pool["handle"] == handle { returner pool } }
+    returner null
+}
+funksjon _task(pool, handle) {
+    hvis builtin.type(handle) != "tekst" { returner null }
+    for task i pool["slots"] { hvis task != null og task["handle"] == handle { returner task } }
+    returner null
+}
+funksjon _tick(pool, now) -> boolsk {
+    hvis ikkje _integer(now,0,9223372036854775807) eller now < pool["now"] { returner usann }
+    pool["now"] = now
+    for task i pool["slots"] {
+        hvis task != null og task["deadline"] > 0 og task["deadline"] <= now {
+            hvis task["state"] == "queued" { task["state"] = "timeout" task["error"] = "deadline elapsed" task["completed_at"] = task["deadline"] }
+            ellers hvis task["state"] == "running" og task["stop_reason"] == "" { task["stop_reason"] = "timeout" }
+        }
+    }
+    returner sann
+}
+funksjon _terminal(task) -> boolsk {
+    returner task["state"] == "finished" eller task["state"] == "error" eller task["state"] == "timeout" eller task["state"] == "cancelled"
+}
+funksjon _snapshot(pool, task) {
+    la value = []
+    for v i task["value"] { legg_til(value,v) }
+    returner {"abi":abi(),"status":task["state"],"pool_handle":pool["handle"],"task_handle":task["handle"],"value":value,"error":task["error"],"stop_reason":task["stop_reason"],"completed_at":task["completed_at"],"error_code":task["error_code"],"error_detail":_copy(task["error_detail"],0,8)}
+}
+funksjon create(runtime, workers, capacity, callbacks) {
+    hvis ikkje _integer(workers,1,8) eller ikkje _integer(capacity,workers,24) { returner _error("invalid worker/capacity bound") }
+    hvis builtin.type(callbacks) != "liste" eller lengde(callbacks) < 1 eller lengde(callbacks) > 8 { returner _error("invalid callback registry") }
+    la names = []
+    for name i callbacks {
+        hvis builtin.type(name) != "tekst" eller lengde(name) == 0 eller lengde(name) > 256 { returner _error("invalid callback name") }
+        for old i names { hvis old == name { returner _error("duplicate callback") } }
+        legg_til(names,name)
+    }
+    la slot = 0
+    mens slot < 8 og (runtime["pools"][slot] != null eller runtime["generations"][slot] >= 2147483647) { slot = slot+1 }
+    hvis slot == 8 { returner _error("pool slots exhausted") }
+    la generation = runtime["generations"][slot]+1
+    la handle = "ncpool:"+runtime["scope"]+":"+tekst(slot)+":"+tekst(generation)
+    la slots = [] la generations = [] la active = [] la ids = [] la stopped = []
+    la i = 0
+    mens i < capacity { legg_til(slots,null) legg_til(generations,0) i = i+1 }
+    i = 0
+    mens i < workers { legg_til(active,"") legg_til(ids,0) legg_til(stopped,usann) i = i+1 }
+    runtime["generations"][slot] = generation
+    runtime["pools"][slot] = {"handle":handle,"slot":slot,"state":"starting","slots":slots,"generations":generations,"callbacks":names,"active":active,"ids":ids,"stopped":stopped,"order":0,"lease":0,"now":0}
+    returner {"abi":abi(),"status":"created","pool_handle":handle}
+}
+funksjon register_worker(runtime, ph, worker, os_id) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    hvis pool["state"] != "starting" eller ikkje _integer(worker,0,lengde(pool["active"])-1) eller ikkje _integer(os_id,1,9223372036854775807) { returner _error("invalid worker registration") }
+    hvis pool["ids"][worker] != 0 { returner _error("worker already registered") }
+    for id i pool["ids"] { hvis id == os_id { returner _error("duplicate OS worker") } }
+    pool["ids"][worker] = os_id
+    la ready = sann
+    for id i pool["ids"] { hvis id == 0 { ready = usann } }
+    hvis ready { pool["state"] = "open" }
+    returner {"abi":abi(),"status":hvis ready da "ready" ellers "starting"}
+}
+funksjon submit(runtime, ph, callback, args, deadline, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    hvis pool["state"] != "open" eller ikkje _integer(deadline,0,9223372036854775807) { returner _error("pool closed or invalid deadline") }
+    la selector = 0 la i = 0
+    for name i pool["callbacks"] { hvis name == callback { selector = i+1 } i = i+1 }
+    hvis selector == 0 { returner _error("unregistered callback") }
+    la copied = []
+    prøv { copied = _copy(args,1,7) } fang (e) { returner _error(tekst(e)) }
+    la slot = 0
+    mens slot < lengde(pool["slots"]) og (pool["slots"][slot] != null eller pool["generations"][slot] >= 2147483647) { slot = slot+1 }
+    hvis slot == lengde(pool["slots"]) { returner _error("task capacity exhausted; release terminal tasks") }
+    hvis pool["generations"][slot] >= 2147483647 eller pool["order"] >= 2147483647 { returner _error("task generation exhausted") }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    pool["generations"][slot] = pool["generations"][slot]+1 pool["order"] = pool["order"]+1
+    la handle = "nctask:"+ph+":"+tekst(slot)+":"+tekst(pool["generations"][slot])
+    la task = {"handle":handle,"slot":slot,"state":"queued","selector":selector,"args":copied,"deadline":deadline,"order":pool["order"],"worker":-1,"lease":0,"stop_reason":"","value":[],"error":"","completed_at":-1,"error_code":0,"error_detail":[]}
+    hvis deadline > 0 og deadline <= now { task["state"] = "timeout" task["error"] = "deadline elapsed" task["completed_at"] = deadline }
+    pool["slots"][slot] = task
+    returner _snapshot(pool,task)
+}
+funksjon claim(runtime, ph, worker, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    hvis pool["state"] == "closed" eller ikkje _integer(worker,0,lengde(pool["active"])-1) { returner _error("invalid worker") }
+    hvis pool["ids"][worker] == 0 eller pool["stopped"][worker] eller pool["active"][worker] != "" { returner _error("worker unavailable") }
+    hvis pool["lease"] >= 2147483647 { returner _error("lease generation exhausted") }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    la selected = null
+    for task i pool["slots"] {
+        hvis task != null og task["state"] == "queued" {
+            hvis selected == null eller task["order"] < selected["order"] { selected = task }
+        }
+    }
+    hvis selected == null { returner {"abi":abi(),"status":"idle"} }
+    pool["lease"] = pool["lease"]+1
+    selected["state"] = "running" selected["worker"] = worker selected["lease"] = pool["lease"]
+    pool["active"][worker] = selected["handle"]
+    la copied = _copy(selected["args"],1,7)
+    returner {"abi":abi(),"status":"running","pool_handle":ph,"task_handle":selected["handle"],"worker":worker,"lease":selected["lease"],"selector":selected["selector"],"args":copied}
+}
+// Transporten returnerer task-handle + worker + lease, ikkje ei delt task-ordbok.
+funksjon complete(runtime, ph, th, worker, lease, value, error: tekst, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    la task = _task(pool,th)
+    hvis task == null { returner _error("stale task handle") }
+    hvis task["state"] != "running" eller ikkje _integer(worker,0,lengde(pool["active"])-1) { returner _error("task not owned by worker") }
+    hvis task["worker"] != worker eller task["lease"] != lease eller pool["active"][worker] != th { returner _error("stale or foreign completion") }
+    hvis builtin.type(error) != "tekst" eller lengde(error) > 4096 { returner _error("invalid error result") }
+    la copied = []
+    prøv { hvis error == "" { copied = _copy(value,1,8) } } fang (e) { returner _error(tekst(e)) }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    hvis task["stop_reason"] != "" { task["state"] = task["stop_reason"] task["error"] = task["stop_reason"] }
+    ellers hvis error != "" { task["state"] = "error" task["error"] = error }
+    ellers { task["state"] = "finished" task["value"] = copied }
+    pool["active"][worker] = "" task["worker"] = -1 task["completed_at"] = now
+    returner _snapshot(pool,task)
+}
+funksjon status(runtime, ph, th, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    la task = _task(pool,th)
+    hvis task == null { returner _error("stale task handle") }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    returner _snapshot(pool,task)
+}
+funksjon cancel(runtime, ph, th, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    la task = _task(pool,th)
+    hvis task == null { returner _error("stale task handle") }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    hvis task["state"] == "queued" { task["state"] = "cancelled" task["error"] = "cancelled" task["completed_at"] = now }
+    ellers hvis task["state"] == "running" og task["stop_reason"] == "" { task["stop_reason"] = "cancelled" }
+    returner _snapshot(pool,task)
+}
+funksjon release(runtime, ph, th) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    la task = _task(pool,th)
+    hvis task == null { returner _error("stale task handle") }
+    hvis ikkje _terminal(task) eller task["worker"] != -1 { returner _error("task still owned") }
+    pool["slots"][task["slot"]] = null
+    returner {"abi":abi(),"status":"finished"}
+}
+funksjon shutdown(runtime, ph, cancel_pending: boolsk, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    hvis pool["state"] == "closed" { returner {"abi":abi(),"status":"closed"} }
+    pool["state"] = "closing"
+    hvis cancel_pending {
+        for task i pool["slots"] {
+            hvis task != null og task["state"] == "queued" { task["state"] = "cancelled" task["error"] = "cancelled" task["completed_at"] = now }
+        }
+    }
+    la i = 0
+    la all = sann
+    mens i < lengde(pool["ids"]) {
+        hvis pool["ids"][i] == 0 { pool["stopped"][i] = sann }
+        hvis ikkje pool["stopped"][i] { all = usann }
+        i = i+1
+    }
+    hvis all { pool["state"] = "closed" }
+    returner {"abi":abi(),"status":pool["state"]}
+}
+// Eitt kvittert OS-join per registrert arbeider. Berre etter full drenering.
+funksjon worker_stopped(runtime, ph, worker, os_id) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    hvis pool["state"] != "closing" eller ikkje _integer(worker,0,lengde(pool["active"])-1) { returner _error("pool not stopping") }
+    hvis pool["ids"][worker] != os_id eller os_id == 0 eller pool["stopped"][worker] { returner _error("stale worker acknowledgement") }
+    for task i pool["slots"] { hvis task != null og ikkje _terminal(task) { returner _error("pool not drained") } }
+    pool["stopped"][worker] = sann
+    la all = sann
+    for stopped i pool["stopped"] { hvis ikkje stopped { all = usann } }
+    hvis all { pool["state"] = "closed" }
+    returner {"abi":abi(),"status":pool["state"]}
+}
+funksjon destroy(runtime, ph) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    hvis pool["state"] != "closed" { returner _error("OS workers not joined") }
+    for task i pool["slots"] { hvis task != null { returner _error("unreleased task") } }
+    runtime["pools"][pool["slot"]] = null
+    returner {"abi":abi(),"status":"finished"}
+}
+
+funksjon _copy_response(response) {
+    la out = {}
+    for key i nøkler(response) {
+        hvis key == "value" eller key == "error_detail" { out[key] = _copy(response[key],0,8) }
+        ellers { out[key] = response[key] }
+    }
+    returner out
+}
+// Ikkje-blokkerande ventekontrakt: transporten driv poll/parkering. Timeout
+// frigjer ikkje task eller worker. Første ferdige venteutfall er uforanderleg.
+funksjon begin_wait(runtime, ph, th, timeout_ms, now) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null eller _task(pool,th) == null { returner _error("stale wait handle") }
+    hvis ikkje _integer(timeout_ms,-1,2147483647) eller ikkje _integer(now,0,9223372036854775807) { returner _error("invalid wait timeout") }
+    hvis timeout_ms > 0 og now > 9223372036854775807-timeout_ms { returner _error("wait deadline overflow") }
+    hvis ikkje _tick(pool,now) { returner _error("nonmonotonic clock") }
+    la deadline = now
+    hvis timeout_ms > 0 { deadline = now+timeout_ms }
+    returner {"abi":abi(),"status":"waiting","pool_handle":ph,"task_handle":th,"deadline":deadline,"infinite":timeout_ms == -1,"done":usann,"result":null}
+}
+funksjon poll_wait(runtime, waiter, now) {
+    hvis waiter["abi"] != abi() eller waiter["status"] != "waiting" { returner _error("invalid waiter") }
+    hvis waiter["done"] { returner _copy_response(waiter["result"]) }
+    la result = status(runtime,waiter["pool_handle"],waiter["task_handle"],now)
+    hvis result["status"] == "error" og ikkje finnes_nøkkel(result,"task_handle") { returner result }
+    la late = ikkje waiter["infinite"] og result["completed_at"] > waiter["deadline"]
+    hvis result["status"] == "queued" eller result["status"] == "running" eller late {
+        hvis ikkje late og (waiter["infinite"] eller now < waiter["deadline"]) { returner {"abi":abi(),"status":"pending"} }
+        result = {"abi":abi(),"status":"timeout","pool_handle":waiter["pool_handle"],"task_handle":waiter["task_handle"],"task_status":result["status"],"error":"wait deadline elapsed","value":[]}
+    }
+    waiter["done"] = sann waiter["result"] = _copy_response(result)
+    returner _copy_response(result)
+}
+
+funksjon _write64(packet, offset: heiltall, value: heiltall) {
+    la i = 0
+    mens i < 8 { packet[offset+i] = (value >> (i*8)) & 255 i = i+1 }
+}
+funksjon _read64(packet, offset: heiltall) -> heiltall {
+    la value = 0
+    hvis packet[offset+7] >= 128 { value = -1 }
+    la i = 7
+    mens i >= 0 { value = (value << 8) | packet[offset+i] i = i-1 }
+    returner value
+}
+// NCWV v2: innsendaren beheld task/worker/lease utanfor meldingsområdet.
+funksjon request_packet(runtime, ph, th, worker, lease) {
+    la pool = _pool(runtime,ph)
+    hvis pool == null { returner _error("stale pool handle") }
+    la task = _task(pool,th)
+    hvis task == null eller task["state"] != "running" eller task["stop_reason"] != "" { returner _error("task not dispatchable") }
+    hvis ikkje _integer(worker,0,lengde(pool["active"])-1) { returner _error("invalid worker") }
+    hvis task["worker"] != worker eller task["lease"] != lease eller pool["active"][worker] != th { returner _error("stale dispatch lease") }
+    la packet = [] la i = 0
+    mens i < 128 { legg_til(packet,0) i = i+1 }
+    _write64(packet,0,0x4e435756) _write64(packet,8,2)
+    _write64(packet,16,lengde(task["args"])+1) _write64(packet,24,1)
+    i = 0
+    for value i task["args"] { _write64(packet,32+i*8,value) i = i+1 }
+    _write64(packet,32+lengde(task["args"])*8,task["selector"])
+    returner {"abi":abi(),"status":"ready","bytes":packet}
+}
+funksjon complete_packet(runtime, ph, th, worker, lease, packet, now) {
+    hvis builtin.type(packet) != "liste" eller lengde(packet) != 128 { returner _error("invalid NCWV packet size") }
+    for b i packet { hvis ikkje _integer(b,0,255) { returner _error("invalid NCWV byte") } }
+    hvis _read64(packet,0) != 0x4e435756 eller _read64(packet,8) != 2 { returner _error("invalid NCWV header") }
+    la count = _read64(packet,16) la state = _read64(packet,24) la code = _read64(packet,96)
+    hvis state != 1 og state != 2 { returner _error("NCWV result not committed") }
+    hvis state == 1 og (code != 0 eller ikkje _integer(count,1,8)) { returner _error("invalid NCWV success") }
+    hvis state == 2 og (ikkje _integer(code,1,5) eller ikkje _integer(count,0,8)) { returner _error("invalid NCWV task error") }
+    hvis state == 2 og code != 1 og count != 0 { returner _error("unexpected NCWV error detail") }
+    // Feil utan detaljar må ikkje innehalde eit delvis serialisert resultat.
+    hvis state == 2 og count == 0 {
+        la i = 32
+        mens i < 96 { hvis packet[i] != 0 { returner _error("partial NCWV error payload") } i = i+1 }
+    }
+    la values = [] la i = 0
+    mens i < count { legg_til(values,_read64(packet,32+i*8)) i = i+1 }
+    la message = ""
+    hvis state == 2 {
+        la errors = ["worker callback threw","worker result type","worker result count","worker result element","worker request rejected"]
+        message = errors[code-1]
+    }
+    la result = complete(runtime,ph,th,worker,lease,values,message,now)
+    hvis state == 2 og result["status"] == "error" og finnes_nøkkel(result,"task_handle") {
+        la pool = _pool(runtime,ph) la task = _task(pool,th)
+        task["error_code"] = code task["error_detail"] = values
+        returner _snapshot(pool,task)
+    }
+    returner result
+}

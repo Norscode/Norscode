@@ -1,0 +1,84 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+bruk tests.test_tls_server_after_finished som flow
+funksjon start() -> heiltall {
+    for level i [1,2] {
+        la s = {"fase":"etablert","peer_verified":sann}
+        assert(tls._handter_alert(s,[level,0])) assert(s["read_closed"])
+        assert_eq(s["fase"],"etablert")
+        s["write_closed"] = sann assert(tls._handter_alert(s,[level,0])) assert_eq(s["fase"],"avslutta")
+    }
+    for bytes i [[],[1],[1,0,0],[0,0],[3,0],[1,40],[2,40]] { assert(ikkje tls._handter_alert({},bytes)) }
+    la canceled = {"fase":"etablert"} assert(tls._handter_alert(canceled,[1,90])) assert(ikkje tls._flagg(canceled,"read_closed"))
+    la eof = {"fase":"etablert","peer_verified":sann}
+    assert(ikkje tls.transport_slutt(eof)) assert_eq(eof["fase"],"feil") assert(ikkje eof["peer_verified"])
+    skriv("M2 TLS alert and EOF rules OK\n")
+    returner 0
+}
+funksjon blocked(s) {
+    la rejected = usann prøv { tls.krypter_app(s,[1]) } fang (e) { rejected = sann } assert(rejected)
+    rejected = usann prøv { tls.key_update(s,usann) } fang (e) { rejected = sann } assert(rejected)
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la ss: liste_heiltall = [] la cs: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(ss,i+33) legg_til(cs,i+65) i = i+1 }
+    la root = ca.cert("Root","Root",[],[],ed.public_key(r),r)
+    la server_cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la client_cert = ca.cert("Alice","Root",purpose.leaf_extensions(2,sann),[],ed.public_key(cs),r)
+    for mode i [0,1,2,3,4,5,6,7,8,9,10] {
+        la ctx = flow.setup(root,server_cert,ss,client_cert,cs,sann)
+        la c = ctx["c"] la s = ctx["s"] assert_eq(tls.motta(s,ctx["flight"])["status"],"ferdig")
+        hvis mode == 0 eller mode == 1 {
+            la a = c la b = s hvis mode == 1 { a = s b = c }
+            la notice = tls.close_notify(a) blocked(a)
+            assert_eq(lengde(tls.close_notify(a)),0)
+            la result = tls.motta_app(b,notice) assert_eq(result["status"],"lukka")
+            assert_eq(result["meldingar"][0]["type"],21) assert_eq(result["meldingar"][0]["plaintext"][1],0)
+            assert_eq(b["fase"],"etablert") assert_eq(tls.motta_app(b,[])["status"],"lukka")
+            // Halvlukka avsendar kan framleis lese den andre retninga.
+            assert_eq(tls.motta_app(a,tls.krypter_app(b,[65]))["meldingar"][0]["plaintext"][0],65)
+            assert_eq(tls.motta_app(a,tls.close_notify(b))["status"],"lukka")
+            assert_eq(a["fase"],"avslutta") assert_eq(b["fase"],"avslutta")
+            assert(a["peer_verified"]) assert(b["peer_verified"])
+            assert(tls.transport_slutt(a)) assert(tls.transport_slutt(b))
+        } ellers hvis mode == 2 {
+            la data = tls.krypter_app(c,[65,0,255]) la close = tls.close_notify(c)
+            la result = tls.motta_app(s,tls._saman(data,close))
+            assert_eq(result["status"],"lukka") assert_eq(lengde(result["meldingar"]),2)
+            assert_eq(result["meldingar"][0]["plaintext"][2],255)
+            assert(tls.transport_slutt(s))
+        } ellers hvis mode == 3 {
+            la close = tls.close_notify(c)
+            assert_eq(tls.motta_app(s,tls._slice(close,0,2))["status"],"ventande")
+            assert_eq(tls.motta_app(s,tls._slice(close,2,lengde(close)))["status"],"lukka")
+            assert(tls.transport_slutt(s))
+        } ellers hvis mode == 7 {
+            la cancel = rec.krypter_post(c["ck_ap"]["key"],c["ck_ap"]["iv"],0,21,[1,90])
+            assert_eq(tls.motta_app(s,cancel)["status"],"ok") assert(ikkje tls._flagg(s,"read_closed"))
+            c["seq_w"] = 1
+            assert_eq(tls.motta_app(s,tls.close_notify(c))["status"],"lukka") assert(tls.transport_slutt(s))
+        } ellers hvis mode == 8 {
+            assert(ikkje tls.transport_slutt(s)) assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+            assert_eq(tls.motta_app(s,[])["status"],"feil")
+        } ellers {
+            la bytes: liste_heiltall = []
+            hvis mode == 4 { bytes = rec.krypter_post(c["ck_ap"]["key"],c["ck_ap"]["iv"],0,21,[2,40]) }
+            hvis mode == 5 { bytes = rec.krypter_post(c["ck_ap"]["key"],c["ck_ap"]["iv"],0,21,[1,40]) }
+            hvis mode == 6 { bytes = rec.krypter_post(c["ck_ap"]["key"],c["ck_ap"]["iv"],0,21,[1,0,0]) }
+            hvis mode == 9 {
+                bytes = tls.close_notify(c)
+                bytes = tls._saman(bytes,rec.krypter_post(c["ck_ap"]["key"],c["ck_ap"]["iv"],1,23,[1]))
+            }
+            hvis mode == 10 { bytes = tls.close_notify(c) bytes[lengde(bytes)-1] = bytes[lengde(bytes)-1] ^ 1 }
+            la result = tls.motta_app(s,bytes)
+            assert_eq(result["status"],"feil") assert_eq(lengde(result["meldingar"]),0)
+            assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+            assert_eq(tls.motta_app(s,[])["status"],"feil") blocked(s)
+        }
+    }
+    skriv("M2 TLS authenticated close lifecycle OK\n")
+    returner 0
+}

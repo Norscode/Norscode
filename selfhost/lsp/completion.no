@@ -1,0 +1,241 @@
+// Dokumentbasert fullføring med toleranse for uferdig kode og begge scope-former.
+// Posisjonar er LSP UTF-16; tokenposisjonar er UTF-8-byteoffset.
+funksjon _char(s,p) -> tekst { returner builtin.slice(s,p,p+1) }
+funksjon _id(c: tekst) -> bool {
+    hvis c == "" { returner usann }
+    la n = builtin.char_code(c)
+    returner (n>=65 og n<=90) eller (n>=97 og n<=122) eller (n>=48 og n<=57) eller n==95 eller n>=128
+}
+funksjon _width(s,p) -> heiltall {
+    la n = builtin.char_code(_char(s,p))
+    hvis n>=240 { returner 4 } hvis n>=224 { returner 3 } hvis n>=192 { returner 2 } returner 1
+}
+funksjon _units(s,a,b) -> heiltall {
+    la n=0 la i=a mens i<b { la w=_width(s,i) hvis w==4 { n=n+2 } ellers { n=n+1 } i=i+w } returner n
+}
+funksjon offset(s: tekst,line: heiltall,column: heiltall) -> heiltall {
+    hvis line<0 eller column<0 { returner -1 }
+    la i=0 la row=0
+    mens i<lengde(s) og row<line {
+        la c=_char(s,i) i=i+1
+        hvis c=="\r" { hvis _char(s,i)=="\n" { i=i+1 } row=row+1 }
+        ellers hvis c=="\n" { row=row+1 }
+    }
+    hvis row!=line { returner -1 }
+    la units=0
+    mens i<lengde(s) og units<column og _char(s,i)!="\r" og _char(s,i)!="\n" {
+        la w=_width(s,i) la step=1 hvis w==4 { step=2 }
+        hvis units+step>column { returner -1 }
+        units=units+step i=i+w
+    }
+    hvis units!=column { returner -1 }
+    returner i
+}
+// AppKit sine absolutte UTF-16-offset til LSP-posisjon. Avviser delte par/CRLF.
+funksjon posisjon(s: tekst,absolute: heiltall) {
+    hvis absolute<0 { returner null }
+    la i=0 la used=0 la line=0 la column=0
+    mens i<lengde(s) og used<absolute {
+        la c=_char(s,i) la width=_width(s,i) la step=1
+        hvis width==4 { step=2 }
+        hvis c=="\r" og _char(s,i+1)=="\n" { width=2 step=2 }
+        hvis used+step>absolute { returner null }
+        i=i+width used=used+step
+        hvis c=="\r" eller c=="\n" { line=line+1 column=0 }
+        ellers { column=column+step }
+    }
+    hvis used!=absolute { returner null }
+    returner {"line":line,"character":column}
+}
+funksjon _tokens(s: tekst,stop: heiltall) {
+    la out=[] la i=0 la blocked=usann
+    mens i<stop {
+        la c=_char(s,i) la next=_char(s,i+1)
+        hvis c=="#" eller (c=="/" og next=="/") {
+            mens i<stop og _char(s,i)!="\n" og _char(s,i)!="\r" { i=i+1 }
+            hvis i==stop { blocked=sann }
+        } ellers hvis c=="/" og next=="*" {
+            la depth=1 i=i+2
+            mens i<stop og depth>0 {
+                hvis builtin.slice(s,i,i+2)=="/*" { depth=depth+1 i=i+2 }
+                ellers hvis builtin.slice(s,i,i+2)=="*/" { depth=depth-1 i=i+2 }
+                ellers { i=i+1 }
+            }
+            hvis depth>0 { blocked=sann }
+        } ellers hvis c=="\"" eller c=="'" eller c=="`" {
+            la quote=c la closed=usann i=i+1
+            mens i<stop og ikkje closed {
+                hvis _char(s,i)=="\\" { i=i+2 }
+                ellers hvis _char(s,i)==quote { i=i+1 closed=sann }
+                ellers { i=i+1 }
+            }
+            hvis ikkje closed { blocked=sann }
+        } ellers hvis _id(c) {
+            la begin=i i=i+1 mens i<stop og _id(_char(s,i)) { i=i+1 }
+            legg_til(out,{"text":builtin.slice(s,begin,i),"start":begin,"end":i})
+        } ellers {
+            hvis c!=" " og c!="\t" og c!="\n" og c!="\r" { legg_til(out,{"text":c,"start":i,"end":i+1}) }
+            i=i+1
+        }
+    }
+    returner {"tokens":out,"blocked":blocked}
+}
+funksjon _t(tokens,i) -> tekst { hvis i<0 eller i>=lengde(tokens) { returner "" } returner tokens[i]["text"] }
+funksjon _entry(name: tekst,kind: heiltall,detail: tekst,type_name: tekst) {
+    returner {"label":name,"kind":kind,"detail":detail,"type":type_name}
+}
+funksjon _line_end(source: tekst,pos: heiltall) -> heiltall {
+    la i=pos mens i<lengde(source) og _char(source,i)!="\r" og _char(source,i)!="\n" { i=i+1 } returner i
+}
+funksjon _legacy_block(source: tekst,tokens,index: heiltall) -> bool {
+    la begin=index
+    hvis _t(tokens,index)=="funksjon" {
+        mens begin<lengde(tokens) og _t(tokens,begin)!="(" og _t(tokens,begin)!="{" { begin=begin+1 }
+        hvis _t(tokens,begin)!="(" { returner usann }
+        la depth=1 begin=begin+1
+        mens begin<lengde(tokens) og depth>0 {
+            hvis _t(tokens,begin)=="(" { depth=depth+1 }
+            hvis _t(tokens,begin)==")" { depth=depth-1 }
+            hvis depth>0 { begin=begin+1 }
+        }
+        hvis depth!=0 { returner usann }
+    }
+    la end=_line_end(source,tokens[begin]["end"])
+    la i=begin+1
+    mens i<lengde(tokens) og tokens[i]["start"]<end {
+        hvis _t(tokens,i)=="{" { returner usann } i=i+1
+    }
+    // Ein brace på neste linje høyrer framleis til same header.
+    returner _t(tokens,i)!="{"
+}
+funksjon _block(t: tekst) -> bool {
+    returner t=="funksjon" eller t=="struktur" eller t=="klasse" eller t=="hvis" eller t=="mens" eller t=="for" eller t=="prøv"
+}
+funksjon _statement_start(source: tekst,pos: heiltall) -> bool {
+    la i=pos-1
+    mens i>=0 og _char(source,i)!="\n" og _char(source,i)!="\r" {
+        hvis _char(source,i)!=" " og _char(source,i)!="\t" { returner usann } i=i-1
+    }
+    returner sann
+}
+funksjon keywords(prefix: tekst) {
+    la out=[]
+    for word i ["funksjon","la","hvis","ellers","mens","for","returner","struktur","klasse","bruk","prøv","fang","kast","sann","usann","null","bryt","fortsett"] {
+        hvis builtin.starts_with(word,prefix) { legg_til(out,{"label":word,"kind":14,"detail":"Norscode-nøkkelord","insertText":word}) }
+    }
+    returner out
+}
+funksjon _members(tokens,start) {
+    la out={} la depth=0 la parens=0 la i=start
+    mens i<lengde(tokens) {
+        la t=_t(tokens,i)
+        hvis t=="{" { depth=depth+1 }
+        hvis t=="}" { depth=depth-1 hvis depth==0 { returner out } }
+        hvis t=="(" { parens=parens+1 } hvis t==")" { parens=parens-1 }
+        hvis depth==1 og t=="funksjon" og _id(_t(tokens,i+1)) {
+            la name=_t(tokens,i+1) out[name]=_entry(name,2,"metode","")
+        }
+        hvis depth==1 og parens==0 og _id(t) og _t(tokens,i+1)==":" {
+            out[t]=_entry(t,5,"felt: "+_t(tokens,i+2),_t(tokens,i+2))
+        }
+        i=i+1
+    }
+    returner out
+}
+funksjon forslag(source: tekst,line: heiltall,column: heiltall) {
+    la pos=offset(source,line,column) hvis pos<0 { returner [] }
+    la lex=_tokens(source,pos) hvis lex["blocked"] { returner [] }
+    la start=pos mens start>0 og _id(_char(source,start-1)) { start=start-1 }
+    la end=pos mens end<lengde(source) og _id(_char(source,end)) { end=end+1 }
+    la prefix=builtin.slice(source,start,pos)
+    la prior=_tokens(source,start)["tokens"]
+    la all=_tokens(source,lengde(source))["tokens"]
+    la globals={} la types={} la blocks=[] la i=0
+    mens i<lengde(all) {
+        la t=_t(all,i) la name=_t(all,i+1)
+        hvis lengde(blocks)==0 og (t=="funksjon" eller t=="struktur" eller t=="klasse") og _id(name) {
+            la kind=3 hvis t!="funksjon" { kind=22 }
+            globals[name]=_entry(name,kind,t,"")
+            hvis kind==22 og ikkje _legacy_block(source,all,i) {
+                la j=i+2 mens j<lengde(all) og _t(all,j)!="{" og _t(all,j)!="}" { j=j+1 }
+                hvis _t(all,j)=="{" { types[name]=_members(all,j) }
+            }
+        }
+        hvis _block(t) og ikkje (t=="hvis" og _t(all,i-1)=="ellers") og _legacy_block(source,all,i) { legg_til(blocks,t) }
+        hvis t=="{" { legg_til(blocks,"{") }
+        hvis lengde(blocks)>0 {
+            la kind=blocks[lengde(blocks)-1]
+            hvis (t=="}" og kind=="{") eller (t=="slutt" og kind!="{") { fjern_siste(blocks) }
+        }
+        i=i+1
+    }
+    la scopes=[globals] la kinds=["root"] la pending={} i=0
+    mens i<lengde(prior) {
+        la t=_t(prior,i)
+        hvis t=="funksjon" {
+            pending={}
+            la j=i+1 mens j<lengde(prior) og _t(prior,j)!="(" og _t(prior,j)!="{" { j=j+1 }
+            j=j+1
+            mens j<lengde(prior) og _t(prior,j)!=")" og _t(prior,j)!="{" {
+                hvis _id(_t(prior,j)) og (_t(prior,j-1)=="(" eller _t(prior,j-1)==",") {
+                    la name=_t(prior,j) la ty=""
+                    hvis _t(prior,j+1)==":" { ty=_t(prior,j+2) }
+                    pending[name]=_entry(name,6,"parameter: "+ty,ty)
+                }
+                j=j+1
+            }
+        }
+        hvis t=="for" og _id(_t(prior,i+1)) {
+            la name=_t(prior,i+1) pending[name]=_entry(name,6,"løkkevariabel","")
+        }
+        hvis _block(t) og ikkje (t=="hvis" og _t(prior,i-1)=="ellers") og _legacy_block(source,prior,i) {
+            legg_til(scopes,pending) legg_til(kinds,t) pending={}
+        }
+        hvis (t=="ellers" eller t=="fang") og lengde(kinds)>1 {
+            la top=kinds[lengde(kinds)-1]
+            hvis top=="hvis" eller top=="prøv" { scopes[lengde(scopes)-1]={} }
+        }
+        hvis t=="{" { legg_til(scopes,pending) legg_til(kinds,"{") pending={} }
+        hvis lengde(scopes)>1 {
+            la top=kinds[lengde(kinds)-1]
+            hvis (t=="}" og top=="{") eller (t=="slutt" og top!="{") { fjern_siste(scopes) fjern_siste(kinds) }
+        }
+        hvis (t=="la" eller t=="var" eller t=="konstant") og _id(_t(prior,i+1)) {
+            la name=_t(prior,i+1) la ty=""
+            hvis _t(prior,i+2)==":" { ty=_t(prior,i+3) }
+            ellers hvis _t(prior,i+2)=="=" og _t(prior,i+4)=="(" og finnes_nøkkel(types,_t(prior,i+3)) { ty=_t(prior,i+3) }
+            scopes[lengde(scopes)-1][name]=_entry(name,6,"variabel: "+ty,ty)
+        }
+        hvis lengde(scopes)>1 og kinds[lengde(kinds)-1]!="{" og _id(t) og _t(prior,i+1)=="=" og _t(prior,i+2)!="=" og _statement_start(source,prior[i]["start"]) {
+            la found=usann for scope i scopes { hvis finnes_nøkkel(scope,t) { found=sann } }
+            hvis ikkje found { scopes[lengde(scopes)-1][t]=_entry(t,6,"lokal variabel","") }
+        }
+        i=i+1
+    }
+    la visible={}
+    for scope i scopes { for name i nøkler(scope) { visible[name]=scope[name] } }
+    la candidates=visible la members=usann
+    hvis _t(prior,lengde(prior)-1)=="." {
+        members=sann candidates={}
+        la receiver=_t(prior,lengde(prior)-2)
+        hvis finnes_nøkkel(visible,receiver) {
+            la ty=visible[receiver]["type"] hvis finnes_nøkkel(types,ty) { candidates=types[ty] }
+        }
+    }
+    la out=[]
+    hvis ikkje members {
+        for item i keywords(prefix) { legg_til(out,item) }
+    }
+    la line_start=start mens line_start>0 og _char(source,line_start-1)!="\n" og _char(source,line_start-1)!="\r" { line_start=line_start-1 }
+    for name i nøkler(candidates) {
+        hvis builtin.starts_with(name,prefix) {
+            la entry=candidates[name]
+            la item={"label":name,"kind":entry["kind"],"detail":entry["detail"],"insertText":name}
+            legg_til(out,item)
+        }
+    }
+    for item i out {
+        item["textEdit"]={"range":{"start":{"line":line,"character":_units(source,line_start,start)},"end":{"line":line,"character":_units(source,line_start,end)}},"newText":item["label"]}
+    }
+    returner out
+}

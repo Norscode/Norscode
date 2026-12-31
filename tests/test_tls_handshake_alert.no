@@ -1,0 +1,80 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.ed25519 som ed
+bruk tests.test_tls_record_rules som fixture
+bruk tests.test_tls_after_finished som flow
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+
+funksjon decoded(keys,seq,wire,description) {
+    la result = rec.dekrypter_post(keys["key"],keys["iv"],seq,wire)
+    assert_eq(result["status"],"ok") assert_eq(result["type"],21)
+    assert_eq(result["plaintext"][0],2) assert_eq(result["plaintext"][1],description)
+    assert_eq(lengde(result["plaintext"]),2)
+}
+funksjon start() -> heiltall {
+    la keys = {"key":fixture.key(32),"iv":fixture.key(12)}
+    for role i ["klient","tenar"] {
+        for description i [42,46,50,51,116] {
+            la phase = hvis role == "klient" da "vent_flight" ellers "vent_cfin"
+            la s = {"rolle":role,"fase":phase,"ck_hs":keys,"sk_ap":keys,"seq_w_hs":7,"seq_w":9}
+            la seq = hvis role == "klient" da 7 ellers 9
+            decoded(keys,seq,tls._handshake_alert(s,description),description)
+            hvis role == "klient" { assert_eq(s["seq_w_hs"],8) assert_eq(s["seq_w"],9) }
+            ellers { assert_eq(s["seq_w"],10) assert_eq(s["seq_w_hs"],7) }
+        }
+    }
+    for s i [{"rolle":"klient","fase":"vent_sh","ck_hs":keys},{"rolle":"tenar","fase":"start","sk_ap":keys},{"rolle":"klient","fase":"vent_flight"},{"rolle":"klient","fase":"vent_flight","ck_hs":keys,"write_closed":sann}] {
+        assert_eq(lengde(tls._handshake_alert(s,42)),0)
+    }
+    skriv("M2 TLS fatal handshake alert key phase rules OK\n")
+    returner 0
+}
+funksjon failed(s,result,description) {
+    assert_eq(result["status"],"feil") assert_eq(result["alert_description"],description)
+    assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+    assert(s["read_closed"]) assert(s["write_closed"])
+    assert_eq(lengde(s["inbuf"]),0)
+    assert_eq(lengde(tls.motta(s,[])["ut"]),0)
+}
+funksjon live() -> heiltall {
+    la rootseed = fixture.key(32) la ss = fixture.key(32) ss[0] = 70
+    la cs = fixture.key(32) cs[0] = 80
+    la root = ca.cert("Root","Root",[],[],ed.public_key(rootseed),rootseed)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),rootseed)
+    la wrongseed = fixture.key(32) wrongseed[0] = 99
+    la wrongroot = ca.cert("Other","Other",[],[],ed.public_key(wrongseed),wrongseed)
+    for mode i [0,1,2] {
+        la anchor = hvis mode == 1 da wrongroot ellers root
+        la ctx = flow.setup(anchor,cert,ss,cs) la c = ctx["c"] la s = ctx["s"]
+        hvis mode != 1 { c["hostname"] = "wrong.test" }
+        la input = ctx["flight"]
+        hvis mode == 2 {
+            la records = tls._split_records(input)["records"]
+            assert_eq(tls.motta(c,records[0])["status"],"ventande")
+            c["seq_w_hs"] = rec.MAKS_SEKVENS()+1
+            input = [] la i = 1
+            mens i < lengde(records) { input = tls._saman(input,records[i]) i = i+1 }
+        }
+        la result = tls.motta(c,input)
+        la description = hvis mode == 1 da 46 ellers 42
+        failed(c,result,description)
+        hvis mode == 2 { assert_eq(lengde(result["ut"]),0) }
+        ellers {
+            decoded(c["ck_hs"],0,result["ut"],description)
+            # Ein mottatt fatal-alert skal ikkje gi ein ny alert-loekkje.
+            la peer = tls.motta(s,result["ut"])
+            assert_eq(peer["status"],"feil") assert_eq(lengde(peer["ut"]),0)
+        }
+    }
+    la c = tls.ny_klient({"priv":cs,"hostname":"example.test","ca_der":root})
+    la s = tls.ny_tenar({"priv":ss,"cert_der":cert,"priv_seed":ss,"require_client_cert":sann,"client_ca_der":root})
+    la sr = tls.motta(s,tls.start(c))
+    la cr = tls.motta(c,sr["ut"]) assert_eq(cr["status"],"ferdig")
+    la result = tls.motta(s,cr["ut"])
+    failed(s,result,116) decoded(s["sk_ap"],0,result["ut"],116)
+    assert_eq(tls.motta_app(c,result["ut"])["status"],"feil")
+    assert_eq(c["fase"],"feil")
+    skriv("M2 TLS authenticated fatal handshake alerts OK\n")
+    returner 0
+}

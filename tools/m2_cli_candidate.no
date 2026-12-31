@@ -1,0 +1,68 @@
+// Fersk, isolert CLI-kandidat. Ingen gjenbruk eller promotering av seed/codegen.
+bruk std.runtime_filesystem som fs
+bruk tools.process_runner som process
+bruk selfhost.native_execution.native_report_gate som report_gate
+bruk selfhost.native_execution.codegen_prebuilt som codegen
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la temp = fs.native_tempområde(root+"/build/m2","cli-candidate-")
+    hvis temp["status"] != "created" { kast "CLI candidate: fresh directory required" }
+    la out = root+"/build/m2/"+temp["relative"]
+    skriv("CLI-kandidat: "+out+"\n")
+    la ncb = out+"/cli.ncb.json" la binary = out+"/nc"
+    la host = miljo_hent("NC_CLI_BOOTSTRAP_HOST") la host_kind = "installed-seed"
+    hvis host == "" { host = root+"/bin/nc" } ellers {
+        hvis ikkje builtin.starts_with(host,"/") eller ikkje fil_finnes(host) { kast "NC_CLI_BOOTSTRAP_HOST requires an existing absolute path" }
+        host_kind = "explicit-candidate"
+    }
+    fil_skriv(out+"/bootstrap-host.tsv","kind\t"+host_kind+"\npath\t"+host+"\nsha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(host))+"\n")
+    fil_skriv(out+"/status.tsv","stage\tstatus\nprepare\trunning\n")
+    // Normal stage-0 compile, med den faktiske Norscode-VM-en i bunten.
+    la compiled = process.køyr(host,["compile","selfhost/nc_main.no","-o",ncb],root,{
+        "NORSCODE_VM_HOSTED":"0","NORSCODE_NCB_BINARY":"0"
+    },300000)
+    fil_skriv(out+"/prepare.stdout",tekst(compiled["stdout"])) fil_skriv(out+"/prepare.stderr",tekst(compiled["stderr"]))
+    hvis ikkje process.ok(compiled) { process.skriv_resultat(compiled) returner 1 }
+    // Ikkje materialiser heile NCB-objektet i orkestratoren i tillegg til emitteren.
+    // Dette er ein tekstleg førehandssjekk; emitterens parser/plan eig full validering.
+    la data = fil_les(ncb)
+    hvis ikkje builtin.contains(data,"\"entry\":\"__main__.start\"") { kast "CLI candidate: wrong entry" }
+    for name i ["selfhost.vm.køyr_ncb","selfhost.vm.køyr_funksjon","selfhost.vm.__module_init__","selfhost.native_execution.worker_pool_discovery.inspect"] {
+        hvis ikkje builtin.contains(data,"\""+name+"\":{") { kast "CLI candidate: missing fullhost function: "+name }
+    }
+    fil_skriv(out+"/input-sha256.txt",builtin.sha256_bytes(builtin.fil_les_binær(ncb))+"  cli.ncb.json\n")
+    fil_append(out+"/status.tsv","prepare\tok\nemit\trunning\n")
+    // Full CLI-emisjon er ein bootstrap-jobb; normalgrensa på 4 GiB er for låg.
+    la emitter = host la emit_args = ["run","selfhost/native_execution/macho_arm64_codegen.no"]
+    la manifest = miljo_hent("NORSCODE_CODEGEN_MANIFEST")
+    la bootstrap_codegen = miljo_hent("NC_CLI_BOOTSTRAP_CODEGEN")
+    hvis bootstrap_codegen != "" {
+        assert_eq(manifest,"")
+        assert(builtin.starts_with(bootstrap_codegen,"/") og fil_finnes(bootstrap_codegen))
+        emitter = bootstrap_codegen emit_args = []
+        fil_skriv(out+"/codegen-selection.json",builtin.json_stringify({"route":"explicit-unqualified-bootstrap",
+            "binary":emitter,"sha256":builtin.sha256_bytes(builtin.fil_les_binær(emitter)),"qualified":usann}))
+    }
+    hvis manifest != "" {
+        la selected = codegen.vel_kandidat(root,manifest,"macos-arm64",codegen.vert_plattform())
+        assert_eq(selected["status"],"ok")
+        emitter = selected["sti"] emit_args = []
+        fil_skriv(out+"/codegen-selection.json",builtin.json_stringify(selected))
+        fil_skriv(out+"/codegen-manifest.json",fil_les(manifest))
+    }
+    la r = process.køyr_med_grenser(emitter,emit_args,root,{
+        "NC_INPUT":ncb,"NC_OUTPUT":binary,"NC_TARGET":"macos-arm64",
+        "NORSCODE_ROOT":root,"NORSCODE_GC_ALLOC":"1","NORSCODE_VM_FAST":"1",
+        "NC_BUILTIN_REPORT":"1","NC_BUILTIN_KVITLISTE":""
+    },5400000,12884901888,64)
+    fil_skriv(out+"/emit.stdout",tekst(r["stdout"])) fil_skriv(out+"/emit.stderr",tekst(r["stderr"]))
+    fil_append(out+"/status.tsv","emit\t"+tekst(r["status"])+":"+tekst(r["exit_code"])+"\n")
+    hvis ikkje process.ok(r) { process.skriv_resultat(r) returner 1 }
+    fil_skriv(out+"/candidate-sha256.txt",builtin.sha256_bytes(builtin.fil_les_binær(binary))+"  nc\n")
+    la gate = report_gate.inspect(tekst(r["stdout"]))
+    fil_skriv(out+"/report-gate.json",builtin.json_stringify(gate))
+    fil_append(out+"/status.tsv","report_gate\t"+gate["status"]+":"+gate["reason"]+"\n")
+    hvis gate["status"] != "ok" { skriv("CLI candidate rejected: "+gate["reason"]+"\n") returner 3 }
+    // Framleis berre ein bygd kandidat; smoke-/CLI-portane kjem etter emitteren.
+    returner 0
+}

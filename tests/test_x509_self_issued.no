@@ -1,0 +1,89 @@
+bruk std.x509_chain som chain
+bruk std.x509 som x509
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_name_constraints som names
+bruk tests.test_tls_server_chain som flight
+funksjon tbs(issuer, subject, version: boolsk) -> liste_heiltall {
+    la data: liste_heiltall = []
+    hvis version { chain._legg(data,[160,3,2,1,2]) }
+    chain._legg(data,[2,1,1,48,0]) chain._legg(data,issuer)
+    chain._legg(data,[48,0]) chain._legg(data,subject)
+    returner data
+}
+funksjon utf8_name() -> liste_heiltall {
+    la name = chain._cn_name("Mid") la i = 0
+    mens i < lengde(name) { hvis name[i] == 19 { name[i] = 12 returner name } i = i+1 }
+    kast "test name tag missing"
+}
+funksjon start() -> heiltall {
+    for version i [usann,sann] {
+        la data = tbs(chain._cn_name("Mid"),chain._cn_name("Mid"),version)
+        assert(chain._self_issued(data,0,lengde(data)))
+        data = tbs(chain._cn_name("Mid"),chain._cn_name("Other"),version)
+        assert(ikkje chain._self_issued(data,0,lengde(data)))
+        data = tbs(chain._cn_name("Mid"),utf8_name(),version)
+        assert(ikkje chain._self_issued(data,0,lengde(data)))
+    }
+    for data i [[],[48,0],[160,1],tbs([48,0],[48,0],usann),tbs(chain._cn_name("Mid"),[2,1,1],usann)] {
+        assert(ikkje chain._self_issued(data,0,lengde(data)))
+    }
+    skriv("M2 X509 self-issued DER identity OK\n")
+    returner 0
+}
+# Endre berre subject sin strengtag og signer TBS på nytt med rett utstedarnøkkel.
+funksjon retag_subject(cert, signer) -> liste_heiltall {
+    la outer = chain._walk(cert,0,lengde(cert))
+    la node = chain._walk(cert,outer["start"],outer["end"])
+    la body: liste_heiltall = [] la p = node["start"] la count = 0
+    mens p < node["end"] {
+        la field = chain._walk(cert,p,node["end"])
+        hvis field["tag"] != 160 { count = count+1 }
+        hvis count == 5 { chain._legg(body,utf8_name()) }
+        ellers { la i = p mens i < field["next"] { legg_til(body,cert[i]) i = i+1 } }
+        p = field["next"]
+    }
+    la signed = chain._tlv(48,body)
+    la result: liste_heiltall = [] chain._legg(result,signed)
+    chain._legg(result,chain._tlv(48,chain._tlv(6,chain._oid_ed25519())))
+    chain._legg(result,chain._bit_string(ed.sign(signer,signed)))
+    returner chain._tlv(48,result)
+}
+funksjon live() -> heiltall {
+    la root_seed: liste_heiltall = [] la old: liste_heiltall = [] la fresh: liste_heiltall = [] la leaf_seed: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(root_seed,i+1) legg_til(old,i+33) legg_til(fresh,i+65) legg_til(leaf_seed,i+97) i = i+1 }
+    la root = ca.cert("Root","Root",[],[],ed.public_key(root_seed),root_seed)
+    la ext = ca.ca(0,sann) chain._legg(ext,names.nc([names.dns("example.test")],[]))
+    la mid = ca.cert("Mid","Root",ext,[],ed.public_key(old),root_seed)
+    la rollover = ca.cert("Mid","Mid",ca.ca(0,sann),["outside.test"],ed.public_key(fresh),old)
+    assert(chain.hent_felt(rollover)["self_issued"])
+    la leaf = ca.cert("example.test","Mid",[],["example.test"],ed.public_key(leaf_seed),fresh)
+    flight.flight([leaf,rollover,mid],root,leaf_seed,sann)
+    // Lik tekst, ulik DER: ikkje nok til eit unntak i denne profilen.
+    la different_der = retag_subject(rollover,old)
+    assert_eq(x509.les_der(different_der)["subject"],x509.les_der(different_der)["issuer"])
+    assert(ikkje chain.hent_felt(different_der)["self_issued"])
+    flight.flight([leaf,different_der,mid],root,leaf_seed,usann)
+    la inside = ca.cert("Mid","Mid",ca.ca(0,sann),["example.test"],ed.public_key(fresh),old)
+    inside = retag_subject(inside,old)
+    flight.flight([leaf,inside,mid],root,leaf_seed,usann)
+    la wide_ext = ca.ca(1,sann) chain._legg(wide_ext,names.nc([names.dns("example.test")],[]))
+    la wide = ca.cert("Mid","Root",wide_ext,[],ed.public_key(old),root_seed)
+    flight.flight([leaf,inside,wide],root,leaf_seed,sann)
+    la bad_signature = ca.cert("Mid","Mid",ca.ca(0,sann),["outside.test"],ed.public_key(fresh),leaf_seed)
+    flight.flight([leaf,bad_signature,mid],root,leaf_seed,usann)
+    la nonca = ca.cert("Mid","Mid",[],["outside.test"],ed.public_key(fresh),old)
+    flight.flight([leaf,nonca,mid],root,leaf_seed,usann)
+    la no_sign = ca.cert("Mid","Mid",ca.ca(0,usann),["outside.test"],ed.public_key(fresh),old)
+    flight.flight([leaf,no_sign,mid],root,leaf_seed,usann)
+    la endpoint = ca.cert("Mid","Mid",[],["evil.test"],ed.public_key(leaf_seed),fresh)
+    assert(chain.hent_felt(endpoint)["self_issued"])
+    flight.flight_host([endpoint,rollover,mid],root,leaf_seed,"evil.test",usann)
+    ext = ca.ca(0,sann) chain._legg(ext,names.nc([names.dns("allowed.example.test")],[]))
+    la restricted = ca.cert("Mid","Mid",ext,["outside.test"],ed.public_key(fresh),old)
+    flight.flight([leaf,restricted,mid],root,leaf_seed,usann)
+    la allowed = ca.cert("allowed.example.test","Mid",[],["allowed.example.test"],ed.public_key(leaf_seed),fresh)
+    flight.flight_host([allowed,restricted,mid],root,leaf_seed,"allowed.example.test",sann)
+    skriv("M2 X509 signed self-issued rollover OK\n")
+    returner 0
+}

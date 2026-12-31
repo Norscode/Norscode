@@ -6,6 +6,44 @@ bruk std.aes_gcm som aesgcm
 bruk std.tls13_keyschedule som ks
 bruk std.bytes som bytes
 
+funksjon _oktettar(data) -> boolsk {
+    for b i _liste(data) {
+        hvis builtin.type(b) != "heltall" eller b < 0 eller b > 255 { returner usann }
+    }
+    returner sann
+}
+
+funksjon _gyldig_type(t: heiltall) -> boolsk { returner t == 21 eller t == 22 eller t == 23 }
+# Konservativ profil for signert 64-bit-teljar. Neste verdi er ein ubrukt
+# sentinel som kan lagrast utan overflow; full uint64-sekvens er ikkje støtta.
+funksjon MAKS_SEKVENS() -> heiltall { returner (2147483647 << 32) | 4294967294 }
+# AES-GCM: konservativt 2^24 records per nøkkel, under RFC 8446 §5.5.
+# Sekvensen startar på 0; siste tillatne nummer er difor 2^24-1.
+funksjon MAKS_SEKVENS_AESGCM() -> heiltall { returner 16777215 }
+funksjon _gyldig_sekvens(seq) -> boolsk {
+    returner builtin.type(seq) == "heltall" og seq >= 0 og seq <= MAKS_SEKVENS()
+}
+funksjon _gyldig_innhald(t: heiltall, n: heiltall) -> boolsk {
+    returner _gyldig_type(t) og n >= 0 og n <= 16384 og (t == 23 eller n > 0)
+}
+
+funksjon _krev_input(key, iv, seq: heiltall, content_type: heiltall, data, key_bytes: heiltall) {
+    hvis lengde(key) != key_bytes eller lengde(iv) != 12 eller ikkje _gyldig_sekvens(seq) eller ikkje _oktettar(key) eller ikkje _oktettar(iv) {
+        kast "TLS: ugyldig nokkel, IV eller sekvens"
+    }
+    hvis key_bytes == 16 og seq > MAKS_SEKVENS_AESGCM() { kast "TLS: AES-GCM nokkelbruksgrense" }
+    hvis ikkje _gyldig_innhald(content_type,lengde(data)) eller ikkje _oktettar(data) { kast "TLS: ugyldig plaintext" }
+}
+
+funksjon _post_feil(r) -> tekst {
+    hvis ikkje _oktettar(r) { returner "ugyldig record-byte" }
+    hvis lengde(r) < 5 { returner "for kort post" }
+    hvis r[0] != 23 eller r[1] != 3 eller r[2] != 3 { returner "ugyldig record-header" }
+    la n = (r[3] << 8) | r[4]
+    hvis n < 17 eller n > 16640 eller lengde(r) != n + 5 { returner "ugyldig postlengde" }
+    returner ""
+}
+
 funksjon _liste(v) -> liste_heiltall {
     hvis bytes.er_bytes(v) { returner bytes.til_liste(v) }
     returner v
@@ -42,6 +80,7 @@ funksjon _nonce(iv: liste_heiltall, seq: heiltall) -> liste_heiltall {
 # Krypter til ein komplett post: header(5) || ciphertext || tag(16).
 funksjon krypter_post(key: liste_heiltall, iv: liste_heiltall, seq: heiltall, content_type: heiltall, plaintext: liste_heiltall) -> liste_heiltall {
     la inner = _liste(plaintext)
+    _krev_input(key, iv, seq, content_type, inner, 32)
     la inner2: liste_heiltall = []
     la i = 0
     mens i < lengde(inner) { legg_til(inner2, inner[i]) i = i + 1 }
@@ -65,6 +104,11 @@ funksjon krypter_post(key: liste_heiltall, iv: liste_heiltall, seq: heiltall, co
 # Dekrypter ein komplett post. Returnerer {status, type, plaintext, error}.
 funksjon dekrypter_post(key: liste_heiltall, iv: liste_heiltall, seq: heiltall, post: liste_heiltall) -> ordbok {
     la r = _liste(post)
+    la feil = _post_feil(r)
+    hvis feil != "" eller lengde(key) != 32 eller lengde(iv) != 12 eller ikkje _gyldig_sekvens(seq) eller ikkje _oktettar(key) eller ikkje _oktettar(iv) {
+        la code = hvis feil != "" da 50 ellers 80
+        returner {"status": "feil", "error": "TLS: ugyldig record eller nokkel", "type": 0, "plaintext": [],"alert_description":code}
+    }
     hvis lengde(r) < 5 { returner {"status": "feil", "error": "for kort post", "type": 0, "plaintext": []} }
     la len = (r[3] << 8) | r[4]
     hvis lengde(r) != 5 + len eller len < 16 { returner {"status": "feil", "error": "ugyldig postlengde", "type": 0, "plaintext": []} }
@@ -77,13 +121,15 @@ funksjon dekrypter_post(key: liste_heiltall, iv: liste_heiltall, seq: heiltall, 
     mens i < 5 + len { legg_til(tag, r[i]) i = i + 1 }
     la nonce = _nonce(iv, seq)
     la res = chacha.dekrypter(key, nonce, ct, header, tag)
-    hvis res["status"] != "ok" { returner {"status": "feil", "error": res["error"], "type": 0, "plaintext": []} }
+    hvis res["status"] != "ok" { returner {"status": "feil", "error": res["error"], "type": 0, "plaintext": [],"alert_description":20} }
     la inner = _liste(res["plaintext"])
+    hvis lengde(inner) > 16385 { returner {"status":"feil","error":"TLS: inner plaintext overflow","type":0,"plaintext":[],"alert_description":22} }
     # Fjern trailing null-padding, siste ikkje-null byte er content_type.
     la p = lengde(inner) - 1
     mens p >= 0 og inner[p] == 0 { p = p - 1 }
-    hvis p < 0 { returner {"status": "feil", "error": "tom inner plaintext", "type": 0, "plaintext": []} }
+    hvis p < 0 { returner {"status": "feil", "error": "tom inner plaintext", "type": 0, "plaintext": [],"alert_description":10} }
     la ct_type = inner[p]
+    hvis ikkje _gyldig_innhald(ct_type,p) { returner {"status": "feil", "error": "ugyldig inner plaintext", "type": 0, "plaintext": [],"alert_description":10} }
     la data: liste_heiltall = []
     i = 0
     mens i < p { legg_til(data, inner[i]) i = i + 1 }
@@ -103,6 +149,7 @@ funksjon traffic_keys_aesgcm(secret: liste_heiltall) -> ordbok {
 
 funksjon krypter_post_aesgcm(key: liste_heiltall, iv: liste_heiltall, seq: heiltall, content_type: heiltall, plaintext: liste_heiltall) -> liste_heiltall {
     la inner = _liste(plaintext)
+    _krev_input(key, iv, seq, content_type, inner, 16)
     la inner2: liste_heiltall = []
     la i = 0
     mens i < lengde(inner) { legg_til(inner2, inner[i]) i = i + 1 }
@@ -125,6 +172,11 @@ funksjon krypter_post_aesgcm(key: liste_heiltall, iv: liste_heiltall, seq: heilt
 
 funksjon dekrypter_post_aesgcm(key: liste_heiltall, iv: liste_heiltall, seq: heiltall, post: liste_heiltall) -> ordbok {
     la r = _liste(post)
+    la feil = _post_feil(r)
+    hvis feil != "" eller lengde(key) != 16 eller lengde(iv) != 12 eller ikkje _gyldig_sekvens(seq) eller seq > MAKS_SEKVENS_AESGCM() eller ikkje _oktettar(key) eller ikkje _oktettar(iv) {
+        la code = hvis feil != "" da 50 ellers 80
+        returner {"status": "feil", "error": "TLS: ugyldig record eller nokkel", "type": 0, "plaintext": [],"alert_description":code}
+    }
     hvis lengde(r) < 5 { returner {"status": "feil", "error": "for kort post", "type": 0, "plaintext": []} }
     la len = (r[3] << 8) | r[4]
     hvis lengde(r) != 5 + len eller len < 16 { returner {"status": "feil", "error": "ugyldig postlengde", "type": 0, "plaintext": []} }
@@ -137,12 +189,14 @@ funksjon dekrypter_post_aesgcm(key: liste_heiltall, iv: liste_heiltall, seq: hei
     mens i < 5 + len { legg_til(tag, r[i]) i = i + 1 }
     la nonce = _nonce(iv, seq)
     la res = aesgcm.aes128_gcm_open(key, nonce, header, ct, tag)
-    hvis ikkje res["ok"] { returner {"status": "feil", "error": "aead-verifisering feila", "type": 0, "plaintext": []} }
+    hvis ikkje res["ok"] { returner {"status": "feil", "error": "aead-verifisering feila", "type": 0, "plaintext": [],"alert_description":20} }
     la inner = _liste(res["plaintext"])
+    hvis lengde(inner) > 16385 { returner {"status":"feil","error":"TLS: inner plaintext overflow","type":0,"plaintext":[],"alert_description":22} }
     la p = lengde(inner) - 1
     mens p >= 0 og inner[p] == 0 { p = p - 1 }
-    hvis p < 0 { returner {"status": "feil", "error": "tom inner plaintext", "type": 0, "plaintext": []} }
+    hvis p < 0 { returner {"status": "feil", "error": "tom inner plaintext", "type": 0, "plaintext": [],"alert_description":10} }
     la ct_type = inner[p]
+    hvis ikkje _gyldig_innhald(ct_type,p) { returner {"status": "feil", "error": "ugyldig inner plaintext", "type": 0, "plaintext": [],"alert_description":10} }
     la data: liste_heiltall = []
     i = 0
     mens i < p { legg_til(data, inner[i]) i = i + 1 }

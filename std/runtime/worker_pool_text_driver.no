@@ -1,0 +1,124 @@
+// NCPV over NCWB v3, med same state-eigde claim/lease/cancel-reglar som int-driveren.
+// Lukka AOT-binding: 1..8 registrerte tekstcallbackar, to arbeidarar, éin koordinator.
+bruk std.runtime.worker_pool_driver som base
+bruk std.runtime.worker_pool_state som state
+bruk std.runtime.worker_pool_os som os
+bruk std.runtime.worker_pool_values som wire
+funksjon ny(config: heiltall, scope: tekst, callbacks) {
+    la d = base.ny(config,scope,callbacks)
+    d["text_tasks"] = {}
+    d["text_dispatch"] = lengde(callbacks) > 1
+    returner d
+}
+funksjon now(d) -> heiltall { returner base.now(d) }
+funksjon recover_startup(d) { returner base.recover_startup(d) }
+funksjon _view(d, r) {
+    hvis finnes_nøkkel(r,"task_handle") og finnes_nøkkel(d["text_tasks"],r["task_handle"]) {
+        la t = d["text_tasks"][r["task_handle"]]
+        r["value"] = hvis r["status"] == "finished" da t["value"] ellers ""
+        hvis r["status"] == "error" og t["error"] != null { r["error"] = t["error"] }
+    }
+    returner r
+}
+funksjon submit(d, callback, args, deadline: heiltall) {
+    la packet = wire.encode_args(args)
+    // State eig berre kø/livssyklus. [1] er intern metadata, ikkje brukarverdien.
+    la r = base.submit(d,callback,[1],deadline)
+    hvis finnes_nøkkel(r,"task_handle") {
+        d["text_tasks"][r["task_handle"]] = {"request":packet,"value":"","error":null}
+    }
+    returner _view(d,r)
+}
+funksjon _put64(d, w: heiltall, offset: heiltall, value: heiltall) {
+    la i = 0
+    mens i < 8 { os.put(d["config"],w,offset+i,(value >> (i*8)) & 255) i = i+1 }
+}
+funksjon _get64(d, w: heiltall, offset: heiltall) -> heiltall {
+    la value = 0 la i = 0
+    mens i < 8 {
+        la byte = os.get(d["config"],w,offset+i)
+        hvis builtin.type(byte) != "heltall" eller byte < 0 eller byte > 255 { kast "text pool: invalid completion byte" }
+        value = value | (byte << (i*8)) i = i+1
+    }
+    returner value
+}
+funksjon pump(d) -> heiltall {
+    hvis d["closed"] eller d["drained"] { returner 0 }
+    la failure = ""
+    la progress = 0 la w = 0
+    mens w < 2 {
+        prøv {
+            base.stage_dispatch(d,w)
+            progress = progress+base.flush_dispatch(d,w)
+            la c = d["claims"][w]
+            hvis c != null og os.done(d["config"],w) == d["sequence"][w] {
+                hvis _get64(d,w,65568) != 0x4e435742 eller _get64(d,w,65576) != 3 { kast "text pool: invalid completion header" }
+                la n = _get64(d,w,65584) la code = _get64(d,w,65592)
+                hvis n < 12 eller n > 65536 eller (code != 1 og code != 2) { kast "text pool: invalid completion size/status" }
+                la packet = [] la i = 0
+                mens i < n { legg_til(packet,os.get(d["config"],w,65600+i)) i = i+1 }
+                la value = wire.decode_result(packet)
+                la message = hvis code == 1 da "" ellers "worker text callback failed"
+                la r = state.complete(d["runtime"],d["pool_handle"],c["task_handle"],w,c["lease"],[1],message,now(d))
+                hvis ikkje finnes_nøkkel(r,"task_handle") { kast "text pool: rejected completion lease" }
+                la t = d["text_tasks"][c["task_handle"]]
+                hvis r["status"] == "finished" { t["value"] = value }
+                hvis r["status"] == "error" { t["error"] = value }
+                d["claims"][w] = null d["completed"] = d["completed"]+1 progress = progress+1
+            }
+        } fang (error) { failure = base.pump_error(failure,error) }
+        w = w+1
+    }
+    w = 0
+    mens w < 2 {
+        prøv {
+            hvis d["claims"][w] == null {
+                la c = state.claim(d["runtime"],d["pool_handle"],w,now(d))
+                hvis c["status"] == "running" {
+                    la packet = d["text_tasks"][c["task_handle"]]["request"]
+                    la request_status = hvis d["text_dispatch"] da 1+c["selector"]*256 ellers 1
+                    d["sequence"][w] = d["sequence"][w]+1 d["claims"][w] = c
+                    d["dispatch_staging"][w] = {"bytes":packet,"text":sann,"status":request_status}
+                    base.stage_dispatch(d,w)
+                    progress = progress+base.flush_dispatch(d,w)
+                } ellers hvis c["status"] != "idle" { kast "text pool: worker claim failed" }
+            }
+        } fang (error) { failure = base.pump_error(failure,error) }
+        w = w+1
+    }
+    hvis failure != "" { kast failure }
+    returner progress
+}
+funksjon status(d, task) { returner _view(d,base.status(d,task)) }
+funksjon cancel(d, task) { returner _view(d,base.cancel(d,task)) }
+funksjon release(d, task) {
+    la r = base.release(d,task)
+    hvis r["status"] == "finished" {
+        la kept = {}
+        for key i nøkler(d["text_tasks"]) { hvis key != task { kept[key] = d["text_tasks"][key] } }
+        d["text_tasks"] = kept
+    }
+    returner r
+}
+funksjon wait(d, task, timeout: heiltall) {
+    la waiter = state.begin_wait(d["runtime"],d["pool_handle"],task,timeout,now(d))
+    hvis waiter["status"] != "waiting" { returner _view(d,waiter) }
+    mens sann {
+        pump(d)
+        la r = state.poll_wait(d["runtime"],waiter,now(d))
+        hvis r["status"] != "pending" { returner _view(d,r) }
+    }
+}
+funksjon shutdown(d, cancel_pending: boolsk) {
+    hvis d["closed"] { returner {"status":"closed"} }
+    hvis d["drained"] { returner base.shutdown(d,cancel_pending) }
+    state.shutdown(d["runtime"],d["pool_handle"],cancel_pending,now(d))
+    mens sann {
+        pump(d)
+        hvis d["claims"][0] == null og d["claims"][1] == null { bryt }
+    }
+    // No er køen drenert/kansellert. Base.shutdown treng ingen int-dispatch.
+    d["drained"] = sann
+    returner base.shutdown(d,cancel_pending)
+}
+funksjon destroy(d) { returner base.destroy(d) }

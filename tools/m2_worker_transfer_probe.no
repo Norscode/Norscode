@@ -1,0 +1,72 @@
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.arm64_worker_callback som worker
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk tools.m2_pthread_probe som pthread
+bruk tools.process_runner som prosess
+bruk std.runtime_filesystem som fs
+
+funksjon compile_callback(ncb, name: tekst) {
+    la compiled = codegen.ncval_compile_worker(ncb, "__main__."+name)
+    hvis compiled["ok"] != "sann" { kast tekst(compiled["error"]) }
+    returner compiled
+}
+funksjon start() -> heiltall {
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { skriv("worker transfer krev macOS ARM64\n") returner 2 }
+    hvis miljo_hent("NORSCODE_GC_ALLOC") != "1" { skriv("worker transfer krev NORSCODE_GC_ALLOC=1\n") returner 2 }
+    la root = tekst(info["cwd"])
+    fs.native_lag_mappe(root, "build/m2")
+    la temp = fs.native_tempområde(root+"/build/m2", "worker-transfer-")
+    hvis temp["status"] != "created" { returner 2 }
+    la ut = root+"/build/m2/"+tekst(temp["relative"])
+    skriv("worker-transfer-bevis: "+ut+"\n")
+    la src = "tools/fixtures/m2_worker_transfer.no"
+    la c = prosess.køyr(root+"/bin/nc", ["compile", src, "-o", ut+"/callback.ncb.json"], root, {"NORSCODE_NCB_BINARY":"0"}, 30000)
+    fil_skriv(ut+"/compile.stdout", tekst(c["stdout"])) fil_skriv(ut+"/compile.stderr", tekst(c["stderr"]))
+    hvis ikkje prosess.ok(c) { prosess.skriv_resultat(c) returner 1 }
+    la ncb = builtin.json_parse_raw(fil_les(ut+"/callback.ncb.json"))
+    la compiled = compile_callback(ncb, "worker")
+    fil_skriv(ut+"/manifest.tsv", "schema\tnorscode-worker-transfer-v1\ntarget\tmacos-arm64\nwire\tNCWV v1; 1..8 signed int64; 128-byte packets\ncycles\t8\nworkers_per_cycle\t2\ninput\tcaller-owned packet; decoded into private NcVal list\noutput\tcaller-owned packet; committed after GC cleanup and munmap\ncallback_sha256\t"+builtin.sha256_bytes(compiled["image"])+"\nstatus\tisolated candidate; no general pool dispatch\n")
+    fil_skriv(ut+"/hashes.tsv", "path\tsha256\n")
+    for fil i ["dist/norscode_native", "selfhost/native_execution/arm64_gc.no", "selfhost/native_execution/arm64_worker_context.no", "selfhost/native_execution/arm64_worker_callback.no", "selfhost/native_execution/arm64_worker_transfer.no", "selfhost/native_execution/macho_arm64_codegen.no", "selfhost/native_execution/macho_arm64_imports.no", "selfhost/native_execution/macho_arm64_emitter.no", "tools/m2_pthread_probe.no", "tools/m2_worker_transfer_main.no", "tools/m2_worker_transfer_probe.no", src] {
+        fil_append(ut+"/hashes.tsv", fil+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(root+"/"+fil))+"\n")
+    }
+    la first = worker.program_transfer(828928688128, compiled)
+    la second = worker.program_transfer(833223655424, compiled)
+    skriv("[worker transfer] callback bytes="+tekst(lengde(compiled["image"]))+" workers="+tekst(lengde(first))+","+tekst(lengde(second))+"\n")
+    fil_skriv(ut+"/results.tsv", "case\tstatus\texit\texpected\taccepted\n")
+    la failures = 0
+    for kind i ["transfer", "transfer-eight", "transfer-single", "transfer-bad-version", "transfer-overflow", "transfer-empty", "transfer-bad-type", "transfer-bad-output-count"] {
+        skriv("[worker transfer] build "+kind+"\n")
+        la left = first
+        la right = second
+        hvis kind == "transfer-single" {
+            la one = compile_callback(ncb, "single")
+            left = worker.program_transfer(828928688128, one)
+            right = worker.program_transfer(833223655424, one)
+        }
+        hvis kind == "transfer-bad-type" eller kind == "transfer-bad-output-count" {
+            la name = "bad_type"
+            hvis kind == "transfer-bad-output-count" { name = "bad_count" }
+            la invalid = compile_callback(ncb, name)
+            left = worker.program_transfer(828928688128, invalid)
+            right = worker.program_transfer(833223655424, invalid)
+        }
+        la bin = ut+"/"+kind
+        macho.skriv_program(bin, pthread.lag_kode_med_workers(kind, left, right), ["_pthread_create", "_pthread_join", "_pthread_self"])
+        fil_append(ut+"/hashes.tsv", bin+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(bin))+"\n")
+        la r = prosess.køyr(bin, [], root, {}, 15000)
+        fil_skriv(bin+".stdout", tekst(r["stdout"])) fil_skriv(bin+".stderr", tekst(r["stderr"]))
+        la expected = 189
+        la positive = kind == "transfer" eller kind == "transfer-eight" eller kind == "transfer-single"
+        hvis positive { expected = 42 }
+        la ok = r["status"] == "ferdig" og tekst(r["exit_code"]) == tekst(expected)
+        hvis positive { ok = ok og tekst(r["stdout"]) == "M2 pthread OS threads OK\n" og tekst(r["stderr"]) == "" }
+        ellers { ok = ok og tekst(r["stdout"]) == "" og builtin.contains(tekst(r["stderr"]), "invalid int64-vector message") }
+        fil_append(ut+"/results.tsv", kind+"\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(expected)+"\t"+tekst(ok)+"\n")
+        skriv("[worker transfer] "+kind+" exit="+tekst(r["exit_code"])+" accepted="+tekst(ok)+"\n")
+        hvis ikkje ok { failures = failures+1 prosess.skriv_resultat(r) }
+    }
+    hvis failures > 0 { returner 1 }
+    returner 0
+}

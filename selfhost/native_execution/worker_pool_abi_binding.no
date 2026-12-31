@@ -1,0 +1,51 @@
+// Eksplisitt NCB-binding av eigarkonteksten i AOT-poolbygg.
+funksjon MODULE() -> tekst { returner "std.runtime.worker_pool_adapter" }
+funksjon SLOT() -> tekst { returner "__aot_pool_context__" }
+funksjon BUILTIN() -> tekst { returner "__worker_pool_builtin__.call" }
+funksjon _copy_fn(fn, code) {
+    la out = {} for key i nøkler(fn) { out[key] = fn[key] } out["code"] = code returner out
+}
+funksjon bind(ncb) {
+    hvis ncb["module_initializers"] != null og lengde(ncb["module_initializers"]) != 0 { kast "pool ABI: module initializers not qualified" }
+    la functions = ncb["functions"]
+    la required = {"std.tråd._pool_kall":1,"std.runtime.worker_pool_adapter.current":0,"std.runtime.worker_pool_adapter.install":1,"std.runtime.worker_pool_adapter.request":2,"std.runtime.worker_pool_adapter.validate_install":2}
+    for name i nøkler(required) {
+        hvis functions == null eller ikkje finnes_nøkkel(functions,name) eller lengde(functions[name]["params"]) != required[name] { kast "pool ABI: missing function or wrong arity" }
+    }
+    for name i nøkler(functions) {
+        for ins i functions[name]["code"] {
+            hvis lengde(ins) >= 2 og (ins[0] == "LOAD_GLOBAL" eller ins[0] == "STORE_GLOBAL") og ins[1] == SLOT() { kast "pool ABI: reserved context slot" }
+        }
+    }
+    la copied = {} for name i nøkler(functions) { copied[name] = functions[name] }
+    la current = MODULE()+".current" la install = MODULE()+".install"
+    copied[current] = _copy_fn(functions[current],[["LOAD_GLOBAL",SLOT(),MODULE()],["RETURN"]])
+    copied[install] = _copy_fn(functions[install],[["CALL",current,0],["LOAD_NAME",functions[install]["params"][0]],["CALL",MODULE()+".validate_install",2],["STORE_GLOBAL",SLOT(),MODULE()],["PUSH_CONST",null],["RETURN"]])
+    la target = "std.tråd._pool_kall"
+    copied[target] = _copy_fn(functions[target],[["CALL",current,0],["LOAD_NAME",functions[target]["params"][0]],["CALL",MODULE()+".request",2],["RETURN"]])
+    returner {"functions":copied,"entry":ncb["entry"],"module_initializers":[],"pool_abi_bound":sann}
+}
+// Direkte builtin-kall og den ordinære std.tråd-wrapperen deler same adapter.
+// Dette blir berre brukt for koordinatoren; worker-heapane har ingen pool-eigar.
+funksjon bind_builtin(ncb) {
+    for name i nøkler(ncb["functions"]) {
+        hvis builtin.starts_with(name,"__worker_pool_builtin__.") { kast "pool ABI: reserved builtin binding name" }
+    }
+    la bound = bind(ncb)
+    la functions = {} la calls = 0
+    for name i nøkler(bound["functions"]) {
+        la fn = bound["functions"][name]
+        hvis name == "std.tråd._pool_kall" { fn = ncb["functions"][name] }
+        la code = []
+        for ins i fn["code"] {
+            hvis lengde(ins) >= 2 og ins[0] == "CALL" og (ins[1] == "builtin.thread_pool" eller (ins[1] == "thread_pool" og ikkje finnes_nøkkel(ncb["functions"],"thread_pool"))) {
+                hvis lengde(ins) != 3 eller ins[2] != 1 { kast "pool ABI: thread_pool requires one argument" }
+                legg_til(code,["CALL",BUILTIN(),1]) calls = calls+1
+            } ellers { legg_til(code,ins) }
+        }
+        functions[name] = _copy_fn(fn,code)
+    }
+    functions[BUILTIN()] = {"name":"call","module":"__worker_pool_builtin__","params":["req"],"is_async":usann,"string_encoding":"decoded-v1","code":[["CALL",MODULE()+".current",0],["LOAD_NAME","req"],["CALL",MODULE()+".request",2],["RETURN"]]}
+    bound["functions"] = functions bound["pool_builtin_bound"] = sann bound["pool_builtin_calls"] = calls
+    returner bound
+}

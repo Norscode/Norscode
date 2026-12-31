@@ -15,6 +15,7 @@ funksjon json_ny(s: tekst) {
     la t = {}
     t["s"] = s
     t["p"] = "0"
+    t["djup"] = 0
     returner t
 }
 
@@ -62,45 +63,115 @@ funksjon json_ws(t) {
 
 // ─── Strengparsering ─────────────────────────────────────────────────────────
 
+funksjon json_hex4(t) -> heltall {
+    la kode = 0
+    la i = 0
+    mens i < 4 {
+        la c = json_les_ch(t)
+        hvis c == "" { kast "JSON: avkutta Unicode-escape" }
+        la v = builtin.index_of("0123456789abcdef", builtin.lower(c))
+        hvis v < 0 { kast "JSON: ugyldig Unicode-escape" }
+        kode = kode * 16 + v
+        i = i + 1
+    }
+    returner kode
+}
+
+// chr gir rå byte i runtime-ABI-en; Unicode må kodast eksplisitt som UTF-8.
+funksjon json_utf8(k: heltall) -> tekst {
+    hvis k < 128 { returner builtin.chr(k) }
+    hvis k < 2048 { returner builtin.chr(192 + k / 64) + builtin.chr(128 + k % 64) }
+    hvis k < 65536 {
+        returner builtin.chr(224 + k / 4096) + builtin.chr(128 + (k / 64) % 64) + builtin.chr(128 + k % 64)
+    }
+    returner builtin.chr(240 + k / 262144) + builtin.chr(128 + (k / 4096) % 64) +
+        builtin.chr(128 + (k / 64) % 64) + builtin.chr(128 + k % 64)
+}
+
+funksjon json_raa_utf8(t, c: tekst) -> tekst {
+    la b = builtin.char_code(c)
+    hvis b < 128 { returner c }
+    la n = 0
+    hvis b >= 194 og b <= 223 { n = 1 }
+    ellers hvis b >= 224 og b <= 239 { n = 2 }
+    ellers hvis b >= 240 og b <= 244 { n = 3 }
+    ellers { kast "JSON: ugyldig UTF-8-startbyte" }
+    la ut = c
+    la i = 0
+    mens i < n {
+        la d = json_les_ch(t)
+        hvis d == "" { kast "JSON: avkutta UTF-8" }
+        la v = builtin.char_code(d)
+        hvis v < 128 eller v > 191 { kast "JSON: ugyldig UTF-8-fortsetting" }
+        hvis i == 0 {
+            hvis (b == 224 og v < 160) eller (b == 237 og v > 159) eller
+                 (b == 240 og v < 144) eller (b == 244 og v > 143) {
+                kast "JSON: ugyldig Unicode-kodepunkt"
+            }
+        }
+        ut = ut + d
+        i = i + 1
+    }
+    returner ut
+}
+
 funksjon json_streng(t) -> tekst {
-    json_les_ch(t)  // opnings-"
-    la r: tekst = ""
+    hvis json_les_ch(t) != "\"" { kast "JSON: venta streng" }
+    la delar = []
     la ch = json_les_ch(t)
     mens ch != "" og ch != "\"" {
         hvis ch == "\\" {
             la n = json_les_ch(t)
-            hvis n == "\"" { r = r + "\"" }
-            ellers hvis n == "\\" { r = r + "\\" }
-            ellers hvis n == "/" { r = r + "/" }
-            ellers hvis n == "n" { r = r + "\n" }
-            ellers hvis n == "r" { r = r + "\r" }
-            ellers hvis n == "t" { r = r + "\t" }
+            hvis n == "\"" { legg_til(delar, "\"") }
+            ellers hvis n == "\\" { legg_til(delar, "\\") }
+            ellers hvis n == "/" { legg_til(delar, "/") }
+            ellers hvis n == "n" { legg_til(delar, "\n") }
+            ellers hvis n == "r" { legg_til(delar, "\r") }
+            ellers hvis n == "t" { legg_til(delar, "\t") }
+            ellers hvis n == "b" { legg_til(delar, builtin.chr(8)) }
+            ellers hvis n == "f" { legg_til(delar, builtin.chr(12)) }
             ellers hvis n == "u" {
-                // Hopp over 4 hex-teikn, bruk ? som plasshaldrar
-                json_les_ch(t)
-                json_les_ch(t)
-                json_les_ch(t)
-                json_les_ch(t)
-                r = r + "?"
+                la kode = json_hex4(t)
+                hvis kode >= 55296 og kode <= 56319 {
+                    hvis json_les_ch(t) != "\\" { kast "JSON: manglar laagt surrogat" }
+                    hvis json_les_ch(t) != "u" { kast "JSON: manglar laagt surrogat" }
+                    la lav = json_hex4(t)
+                    hvis lav < 56320 eller lav > 57343 { kast "JSON: ugyldig surrogatpar" }
+                    kode = 65536 + (kode - 55296) * 1024 + lav - 56320
+                } ellers hvis kode >= 56320 og kode <= 57343 {
+                    kast "JSON: einsleg laagt surrogat"
+                }
+                legg_til(delar, json_utf8(kode))
             } ellers {
-                r = r + "\\" + n
+                kast "JSON: ugyldig escape"
             }
         } ellers {
-            r = r + ch
+            hvis builtin.char_code(ch) < 32 { kast "JSON: uescapa kontrollteikn" }
+            legg_til(delar, json_raa_utf8(t, ch))
         }
         ch = json_les_ch(t)
     }
     hvis ch == "" { kast "JSON: uavslutta streng" }
-    returner r
+    returner builtin.join(delar, "")
 }
 
 // ─── Talparsering ────────────────────────────────────────────────────────────
 
-funksjon json_tal(t) -> tekst {
+funksjon json_siffer(c: tekst) -> boolsk {
+    returner c != "" og c >= "0" og c <= "9"
+}
+
+funksjon json_tal(t) {
     la s: tekst = ""
     hvis json_peek(t) == "-" { s = s + json_les_ch(t) }
     la ch = json_peek(t)
-    mens ch >= "0" og ch <= "9" {
+    hvis ikkje json_siffer(ch) { kast "JSON: venta siffer" }
+    hvis ch == "0" {
+        s = s + json_les_ch(t)
+        ch = json_peek(t)
+        hvis json_siffer(ch) { kast "JSON: leiande null" }
+    }
+    mens json_siffer(ch) {
         s = s + json_les_ch(t)
         ch = json_peek(t)
     }
@@ -109,7 +180,8 @@ funksjon json_tal(t) -> tekst {
         er_desimal = sann
         s = s + json_les_ch(t)
         ch = json_peek(t)
-        mens ch >= "0" og ch <= "9" {
+        hvis ikkje json_siffer(ch) { kast "JSON: manglar broeksiffer" }
+        mens json_siffer(ch) {
             s = s + json_les_ch(t)
             ch = json_peek(t)
         }
@@ -121,7 +193,8 @@ funksjon json_tal(t) -> tekst {
         la sg = json_peek(t)
         hvis sg == "+" eller sg == "-" { s = s + json_les_ch(t) }
         ch = json_peek(t)
-        mens ch >= "0" og ch <= "9" {
+        hvis ikkje json_siffer(ch) { kast "JSON: manglar eksponentsiffer" }
+        mens json_siffer(ch) {
             s = s + json_les_ch(t)
             ch = json_peek(t)
         }
@@ -133,6 +206,14 @@ funksjon json_tal(t) -> tekst {
 // ─── Rekursiv parser ─────────────────────────────────────────────────────────
 
 funksjon json_verdi(t) {
+    hvis t["djup"] >= 256 { kast "JSON: maksimal noesting er 256" }
+    t["djup"] = t["djup"] + 1
+    la v = json_verdi_inn(t)
+    t["djup"] = t["djup"] - 1
+    returner v
+}
+
+funksjon json_verdi_inn(t) {
     json_ws(t)
     la ch = json_peek(t)
 
@@ -144,10 +225,11 @@ funksjon json_verdi(t) {
         json_ws(t)
         la c = json_peek(t)
         // Brukar direkte betingelse i stad for going-flagg
-        mens c != "}" og c != "" {
+        mens c != "}" {
+            hvis c != "\"" { kast "JSON: venta strengnoekkel" }
             la k = json_streng(t)
             json_ws(t)
-            json_les_ch(t)  // :
+            hvis json_les_ch(t) != ":" { kast "JSON: venta kolon" }
             json_ws(t)
             la v = json_verdi(t)
             obj[k] = v
@@ -157,6 +239,9 @@ funksjon json_verdi(t) {
                 json_les_ch(t)
                 json_ws(t)
                 c = json_peek(t)
+                hvis c == "}" { kast "JSON: hengande komma" }
+            } ellers hvis c != "}" {
+                kast "JSON: venta komma eller objektsslutt"
             }
         }
         hvis c == "}" { json_les_ch(t) }
@@ -169,7 +254,7 @@ funksjon json_verdi(t) {
         json_ws(t)
         la c = json_peek(t)
         // Brukar direkte betingelse i stad for going-flagg
-        mens c != "]" og c != "" {
+        mens c != "]" {
             la v = json_verdi(t)
             legg_til(lst, v)
             json_ws(t)
@@ -178,6 +263,9 @@ funksjon json_verdi(t) {
                 json_les_ch(t)
                 json_ws(t)
                 c = json_peek(t)
+                hvis c == "]" { kast "JSON: hengande komma" }
+            } ellers hvis c != "]" {
+                kast "JSON: venta komma eller listeslutt"
             }
         }
         hvis c == "]" { json_les_ch(t) }
@@ -211,8 +299,12 @@ funksjon json_verdi(t) {
 // ─── Offentleg API ───────────────────────────────────────────────────────────
 
 funksjon json_les(input: tekst) {
+    hvis builtin.type(input) != "tekst" { kast "JSON: input maa vere tekst" }
     la t = json_ny(input)
-    returner json_verdi(t)
+    la v = json_verdi(t)
+    json_ws(t)
+    hvis json_p(t) != lengde(input) { kast "JSON: soeppel etter verdi" }
+    returner v
 }
 
 funksjon json_escape_skriv(v: tekst) -> tekst {
@@ -225,6 +317,12 @@ funksjon json_escape_skriv(v: tekst) -> tekst {
         ellers hvis c == "\n" { legg_til(delar, "\\n") }
         ellers hvis c == "\r" { legg_til(delar, "\\r") }
         ellers hvis c == "\t" { legg_til(delar, "\\t") }
+        ellers hvis builtin.char_code(c) < 32 {
+            la kode = builtin.char_code(c)
+            la hex = "0123456789abcdef"
+            legg_til(delar, "\\u00" + builtin.slice(hex, kode / 16, kode / 16 + 1) +
+                builtin.slice(hex, kode % 16, kode % 16 + 1))
+        }
         ellers { legg_til(delar, c) }
         i = i + 1
     }

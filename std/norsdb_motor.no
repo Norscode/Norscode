@@ -1657,6 +1657,9 @@ funksjon db_rename_tabell(db, gammal: tekst, ny: tekst) {
 // endringane i transaksjonen — ikkje med databasestorleiken (før: heile
 // databasen vart serialisert ved kvar begin).
 funksjon db_tx_start(db) {
+    // B/K rammar inn WAL-postane. Recovery brukar dei berre etter komplett K.
+    hvis finnes_nøkkel(db, "_undo") { kast "NorsDB: transaksjon allereie aktiv" }
+    _wal(db, "B")
     db["_undo"] = []
 }
 
@@ -1665,7 +1668,11 @@ funksjon db_tx_aktiv(db) -> boolsk {
 }
 
 funksjon db_tx_slutt(db) {
-    hvis finnes_nøkkel(db, "_undo") { fjern_nokkel(db, "_undo") }
+    hvis finnes_nøkkel(db, "_undo") {
+        // Behald angre-loggen om skriving av commit-markøren kastar.
+        _wal(db, "K")
+        fjern_nokkel(db, "_undo")
+    }
 }
 
 funksjon _angre_legg(db, post) {
@@ -1938,12 +1945,58 @@ funksjon _cp_gyldig(t: tekst) -> boolsk {
     returner builtin.index_of(t, builtin.chr(30) + "Z" + builtin.chr(31)) >= 0
 }
 
+// Berre para S/Z med same, stigande epoke tel ved val av checkpoint.
+// Ei avbroten hale i .cp er tillaten; .cp2 må vere heilt ferdig før publisering.
+funksjon _cp_epoke(t: tekst, krev_heil: boolsk) -> heltall {
+    la rs = builtin.chr(30)
+    hvis lengde(t) < 8 eller builtin.slice(t, 0, 8) != _cp_hovud() + rs { returner -1 }
+    la poster = builtin.split(t, rs)
+    la siste = -1
+    la aktiv = -1
+    la heil = usann
+    la i = 1
+    mens i < lengde(poster) - 1 {
+        la p = poster[i]
+        la op = builtin.slice(p, 0, 1)
+        hvis op == "S" eller op == "Z" {
+            la f = _felt(p)
+            hvis lengde(f) != 2 { hvis krev_heil { returner -1 } returner siste }
+            la e = -1
+            prøv { e = builtin.heltall_fra_tekst(f[1]) }
+            fang (feil) { hvis krev_heil { returner -1 } returner siste }
+            hvis e < 0 eller tekst_fra_heltall(e) != f[1] { hvis krev_heil { returner -1 } returner siste }
+            hvis op == "S" {
+                hvis aktiv >= 0 eller e <= siste { hvis krev_heil { returner -1 } returner siste }
+                aktiv = e
+                heil = usann
+            } ellers {
+                hvis aktiv < 0 eller e != aktiv { hvis krev_heil { returner -1 } returner siste }
+                siste = e
+                aktiv = -1
+                heil = sann
+            }
+        } ellers hvis aktiv < 0 {
+            hvis krev_heil { returner -1 }
+            returner siste
+        }
+        i = i + 1
+    }
+    hvis krev_heil og (ikkje heil eller aktiv >= 0 eller poster[lengde(poster) - 1] != "") { returner -1 }
+    returner siste
+}
+
 // Les NORSDB2-checkpoint inn i db. Ufullstendig siste segment (krasj) ignorerast.
 funksjon _les_cp_tekst(db, t: tekst) {
     la poster = builtin.split(t, builtin.chr(30))
-    // Siste komplette segment-slutt.
-    la siste_z = lengde(poster) - 1
-    mens siste_z > 0 og builtin.slice(poster[siste_z], 0, 1) != "Z" { siste_z = siste_z - 1 }
+    // Bruk same validerte prefiks ved replay som ved val av ventande fil.
+    la epoke = _cp_epoke(t, usann)
+    hvis epoke < 0 { kast "NorsDB: checkpoint utan gyldig komplett segment" }
+    la siste_z = 0
+    la j = 1
+    mens j < lengde(poster) - 1 og siste_z == 0 {
+        hvis poster[j] == "Z" + builtin.chr(31) + tekst_fra_heltall(epoke) { siste_z = j }
+        j = j + 1
+    }
     la base = 0
     la delta = 0
     la i_base = sann
@@ -1979,10 +2032,14 @@ funksjon db_fil_finst(sti: tekst) -> boolsk {
 funksjon db_åpne(sti: tekst) -> ordbok_tekst {
     la db = db_ny(sti)
     la legacy = usann
-    // Fullfør ei avbroten kompaktering.
+    // Fullfør berre ei nyare, komplett kompaktering. Ein attverande gammal
+    // .cp2 må aldri rulle tilbake eit checkpoint som alt har nyare delta.
     hvis builtin.fil_finnes(sti + ".cp2") {
         la t2 = builtin.fil_les(sti + ".cp2")
-        hvis _cp_gyldig(t2) { builtin.fil_skriv(sti + ".cp", t2) }
+        la epoke2 = _cp_epoke(t2, sann)
+        la epoke = -1
+        hvis builtin.fil_finnes(sti + ".cp") { epoke = _cp_epoke(builtin.fil_les(sti + ".cp"), usann) }
+        hvis epoke2 >= 0 og epoke2 > epoke { builtin.fil_skriv(sti + ".cp", t2) }
         builtin.fil_slett(sti + ".cp2")
     }
     hvis builtin.fil_finnes(sti + ".cp") {
@@ -2022,17 +2079,32 @@ funksjon db_åpne(sti: tekst) -> ordbok_tekst {
                 builtin.fil_slett(sti + ".wal")
             } ellers {
                 la i = start
+                la tx_start = -1
+                la tx_poster = []
                 mens i < n - 1 {
-                    hvis poster[i] != "" { _bruk_post(db, _felt(poster[i])) }
+                    la post = poster[i]
+                    hvis post == "B" {
+                        tx_start = i
+                        tx_poster = []
+                    } ellers hvis post == "K" og tx_start >= 0 {
+                        for tx_post i tx_poster { _bruk_post(db, _felt(tx_post)) }
+                        tx_start = -1
+                        tx_poster = []
+                    } ellers hvis post != "" og post != "K" {
+                        hvis tx_start >= 0 { legg_til(tx_poster, post) }
+                        ellers { _bruk_post(db, _felt(post)) }
+                    }
                     i = i + 1
                 }
                 hvis epoke >= 0 { db["_epoke"] = epoke }
                 db["_wal_hovud"] = sann
                 db["_wal_bytes"] = lengde(w)
-                hvis hale {
-                    // Skriv WAL-en om utan den trunkerte halen, så nye postar ikkje
-                    // blir limte til eit halvt skrive post.
-                    la gyldig = builtin.slice(poster, 0, n - 1)
+                hvis hale eller tx_start >= 0 {
+                    // Fjern òg ein komplett, men ikkje-committa transaksjon.
+                    // Nye postar må ikkje hamne inne i den avbrotne ramma.
+                    la slutt = n - 1
+                    hvis tx_start >= 0 { slutt = tx_start }
+                    la gyldig = builtin.slice(poster, 0, slutt)
                     la ny = builtin.join(gyldig, builtin.chr(30)) + builtin.chr(30)
                     builtin.fil_skriv(sti + ".wal", ny)
                     db["_wal_bytes"] = lengde(ny)
@@ -2049,6 +2121,7 @@ funksjon db_åpne(sti: tekst) -> ordbok_tekst {
 // checkpoint-fila som eit delta-segment, og WAL-en sletta. Når delta-segmenta
 // til saman blir større enn basen, blir fila kompaktert (full omskriving).
 funksjon db_checkpoint(db) {
+    hvis db_tx_aktiv(db) { kast "NorsDB: checkpoint under aktiv transaksjon" }
     hvis db["sti"] == "" { returner 0 }
     la sti = db["sti"]
     hvis (ikke builtin.fil_finnes(sti + ".cp")) eller db["_cp_delta"] + db["_wal_bytes"] > db["_cp_base"] {
@@ -2081,6 +2154,7 @@ funksjon db_checkpoint(db) {
 // Full checkpoint (kompaktering): skriv heile databasen som eitt base-segment.
 // Skriv først <sti>.cp2 ferdig, så <sti>.cp, så slett .cp2 og WAL.
 funksjon db_checkpoint_full(db) {
+    hvis db_tx_aktiv(db) { kast "NorsDB: checkpoint under aktiv transaksjon" }
     hvis db["sti"] == "" { returner 0 }
     la sti = db["sti"]
     la us = builtin.chr(31)

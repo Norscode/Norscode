@@ -1,22 +1,73 @@
-// std/runtime_filesystem_native.no — rein-Norscode-implementasjon av den native
-// filsystem-ABI-en (norscode-native-filesystem-v1) for self-hosta AOT-runtimes.
-//
-// Native x86-64-codegen (native_codegen_v2) rutar builtin.filesystem_read_operation
-// og builtin.filesystem_write_operation hit (gap_ruter.gap_rute) og emitterer dei små
-// primitiva builtin.native_fs_dirents / native_fs_stat / native_fs_unlink /
-// native_fs_rmdir / native_fs_chmod / native_fs_rename / native_fs_symlink som
-// rå syscall-innpakkingar. På VM-/C-runtimes med eigen ABI blir denne modulen
-// aldri kalla (berre bundla). Svar-forma speglar nc_filesystem_result i den gamle
-// C-runtimen: {abi, status, handle, data, value, error, event_backend}.
+// Norscode-eigd POSIX filsystem-ABI for AOT-runtimes. VM-gjester brukar
+// hostens ABI; denne backenden bruker sys6 og descriptorar på macOS/Linux.
+// Plattformnummer og struct-layout kjem frå std.native_sys.
 
 funksjon abi_versjon() -> tekst { returner "norscode-native-filesystem-v1" }
 
-// Filhandtak (open/read/write/flush/close) for opne_native, native_les, native_skriv,
-// native_lukk og dermed native_kopier_fil/native_flytt_fil. Var «unsupported in native
-// seed». Handtaka lever i ein modulglobal tabell; skriving går rett til fila med
-// fil_append (flush er difor ein no-op), lesing hentar fila éin gong og deler ut bitar.
+bruk std.native_gap som fdos
+bruk std.native_sys som fdsys
+
+// Kvar handle eig éin open descriptor. Ingen seinare operasjon slår opp stien
+// på nytt: rename/unlink kan ikkje omdirigere write, stat eller fsync.
 la _fh_tabell = {}
 la _fh_neste: heiltall = 1
+
+funksjon fh_stat_fd(fd: heiltall) -> liste_heiltall {
+    la b = fdos._sys_mmap_rw(4096)
+    hvis b < 0 { returner [-1, -1] }
+    la rc = builtin.sys6(fdsys._nr("fstat"), fd, b, 0, 0, 0, 0)
+    hvis rc < 0 { fdos._sys_munmap(b,4096) returner [-1,-1] }
+    la mode = fdos._fsg_felt(b,"mode")
+    la size = builtin.raw_load64(b+fdsys._layout("stat","size"))
+    fdos._sys_munmap(b,4096)
+    returner [mode,size]
+}
+
+// Opne kvar underkatalog relativt til ein pinna root-fd. O_NOFOLLOW på
+// kvart ledd lukkar lstat/open-kappløpet. Root sjølv er eksplisitt gitt av
+// kallaren (kan t.d. vere macOS /tmp-aliasen); han blir pinna før vandringa.
+funksjon fh_opne_fd(root: tekst, rel: tekst, mode: tekst) -> heiltall {
+    hvis ikkje fdos._fsg_sti_ok(root) eller ikkje fdos._fsg_sti_ok(rel) { returner -1 }
+    la b = fdos._sys_mmap_rw(4096)
+    hvis b < 0 { returner b }
+    la dirflags = fdsys._flagg("O_DIRECTORY") | fdsys._flagg("O_CLOEXEC")
+    fdos._pg_cstr(b,root)
+    la parent = builtin.sys6(fdsys._nr("openat"),fdsys._flagg("AT_FDCWD"),b,dirflags,0,0,0)
+    hvis parent < 0 { fdos._sys_munmap(b,4096) returner parent }
+    la parts = builtin.split(rel,"/")
+    la i = 0
+    mens i < lengde(parts)-1 {
+        la part = parts[i]
+        hvis part != "" og part != "." {
+            fdos._pg_cstr(b,part)
+            la next = builtin.sys6(fdsys._nr("openat"),parent,b,dirflags | fdsys._flagg("O_NOFOLLOW"),0,0,0)
+            fdos._sys_lukk(parent)
+            hvis next < 0 { fdos._sys_munmap(b,4096) returner next }
+            parent = next
+        }
+        i = i+1
+    }
+    la flags = fdsys._flagg("O_NOFOLLOW") | fdsys._flagg("O_CLOEXEC") | fdsys._flagg("O_NONBLOCK")
+    hvis mode == "write" eller mode == "append" { flags = flags | fdsys._flagg("O_WRONLY") | fdsys._flagg("O_CREAT") }
+    hvis mode == "readwrite" { flags = flags | fdsys._flagg("O_RDWR") }
+    fdos._pg_cstr(b,parts[lengde(parts)-1])
+    la fd = builtin.sys6(fdsys._nr("openat"),parent,b,flags,420,0,0)
+    fdos._sys_lukk(parent)
+    fdos._sys_munmap(b,4096)
+    hvis fd < 0 { returner fd }
+    la st = fh_stat_fd(fd)
+    hvis st[0] < 0 eller (st[0] & 61440) != 32768 { fdos._sys_lukk(fd) returner -1 }
+    // Trunkering først etter regular-file-sjekken; FIFO/device skal ikkje endrast.
+    hvis mode == "write" {
+        la rc = builtin.sys6(fdsys._nr("ftruncate"),fd,0,0,0,0,0)
+        hvis rc < 0 { fdos._sys_lukk(fd) returner rc }
+    }
+    hvis mode == "append" {
+        la rc = builtin.sys6(fdsys._nr("lseek"),fd,0,2,0,0,0)
+        hvis rc < 0 { fdos._sys_lukk(fd) returner rc }
+    }
+    returner fd
+}
 
 // Confinement mot symlenke-flukt: filesystem-ABI-en bind stien til rota og skal
 // avvise både traversal (trygg_relativ over) OG symlenker som kan peike ut av rota.
@@ -47,52 +98,18 @@ funksjon sti_gjennom_symlenke(root: tekst, rel: tekst) -> boolsk {
 
 funksjon fh_opne(req, skriv: bool) -> ordbok_tekst {
     la sti = full_sti(req)
-    hvis sti == "" eller felt(req, "relative") == "" { returner feilsvar("invalid path") }
-    hvis sti_gjennom_symlenke(felt(req, "root"), felt(req, "relative")) {
-        returner feilsvar("sti går gjennom symlenke (confinement)")
-    }
-    la mode = felt(req, "mode")
-    // Handhev at operasjonsklassen matchar modusen: read_operation (skriv=usann) kan
-    // ikkje opne i skrive-/append-modus, og write_operation (skriv=sann) kan ikkje opne
-    // i lesemodus. Utan dette gav filesystem_read_operation(open, mode=write) "open" i
-    // staden for "feil" (test_native_filesystem_handles).
-    hvis ikkje skriv og (mode == "write" eller mode == "append") {
-        returner feilsvar("read_operation kan ikkje opne i modus " + mode)
-    }
-    hvis skriv og mode == "read" {
-        returner feilsvar("write_operation kan ikkje opne i modus read")
-    }
-    la innhald = ""
-    la startpos: heiltall = 0
-    hvis ikkje skriv {
-        hvis ikkje builtin.fil_finnes(sti) { returner feilsvar("open feila: " + sti) }
-        // Katalogar blir avviste eksplisitt der stat-primitivet finst (native); elles er
-        // fil_les sjølv barrieren (fil_les_safe har S_IFDIR-sjekk).
-        la er_katalog = usann
-        prøv {
-            la st = stat_svar(sti, sann)
-            hvis st["status"] == "ok" og st["kind"] == "directory" { er_katalog = sann }
-        } fang (e) {}
-        hvis er_katalog { returner feilsvar("ikkje ei vanleg fil: " + sti) }
-        // Les innhaldet ved open, so handtaket berre kan opnast for ei lesbar fil.
-        prøv { innhald = builtin.fil_les(sti) } fang (e) { returner feilsvar("ikkje ei lesbar fil: " + sti) }
-    } ellers hvis mode == "append" {
-        // Append: last eksisterande innhald i bufferen og sett posisjonen til slutten
-        // slik at seek/skriv arbeider mot heile fila (positioned write).
-        prøv { hvis builtin.fil_finnes(sti) { innhald = builtin.fil_les(sti) } } fang (e) { innhald = "" }
-        startpos = lengde(innhald)
-    } ellers {
-        // Trunkér: skrivebufferen er autoritativ og blir persistert ved kvar skriv.
-        prøv { builtin.fil_skriv(sti, "") } fang (e) { returner feilsvar("open feila: " + sti) }
-        innhald = ""
-    }
+    la rel = felt(req,"relative")
+    hvis sti == "" eller rel == "" { returner feilsvar("invalid path") }
+    la mode = felt(req,"mode")
+    hvis mode != "read" og mode != "write" og mode != "append" og mode != "readwrite" { returner feilsvar("invalid mode") }
+    hvis (ikkje skriv og mode != "read") eller (skriv og mode == "read") { returner feilsvar("operation/mode mismatch") }
+    la root = felt(req,"root") hvis root == "" { root = "." }
+    la fd = fh_opne_fd(root,rel,mode)
+    hvis fd < 0 { returner feilsvar("open feila ("+tekst(fd)+"): "+sti) }
     la id = "fh-" + tekst_fra_heltall(_fh_neste)
-    _fh_neste = _fh_neste + 1
-    // lasta=sann: innhald er den autoritative bufferen (lese-handtak lasta ved open,
-    // skrive-handtak held bufferen som blir skriven til fila ved kvar skriv).
-    _fh_tabell[id] = {"sti": sti, "skriv": skriv, "pos": startpos, "lasta": sann, "innhald": innhald}
-    la r = svar("open", "", 0, "")
-    r["handle"] = id
+    _fh_neste = _fh_neste+1
+    _fh_tabell[id] = {"fd":fd,"skriv":skriv,"les":mode == "read" eller mode == "readwrite"}
+    la r = svar("open","",0,"") r["handle"] = id
     returner r
 }
 
@@ -107,22 +124,20 @@ funksjon fh_hent(req) {
 funksjon fh_les(req) -> ordbok_tekst {
     la h = fh_hent(req)
     hvis h == null { returner feilsvar("ukjent filhandtak") }
-    hvis h["skriv"] { returner feilsvar("handtaket er ope for skriving") }
-    hvis ikkje h["lasta"] {
-        prøv { h["innhald"] = builtin.fil_les(h["sti"]) } fang (e) { returner feilsvar("read feila: " + h["sti"]) }
-        h["lasta"] = sann
-    }
-    la maks = heiltall_felt(req, "max", 65536)
-    hvis maks < 1 { maks = 65536 }
-    la innhald: tekst = h["innhald"]
-    la pos: heiltall = h["pos"]
-    la slutt: heiltall = pos + maks
-    hvis slutt > lengde(innhald) { slutt = lengde(innhald) }
+    hvis ikkje h["les"] { returner feilsvar("handtaket er ope for skriving") }
+    la maks = heiltall_felt(req,"max",65536) hvis maks < 1 { maks = 65536 }
     la data = ""
-    hvis slutt > pos { data = builtin.slice(innhald, pos, slutt) }
-    h["pos"] = slutt
-    la r = svar("ok", data, slutt - pos, "")
-    r["handle"] = felt(req, "handle")
+    prøv { data = fdos.fd_les(h["fd"],maks) } fang (e) { returner feilsvar(tekst(e)) }
+    la r = svar("ok",data,lengde(data),"") r["handle"] = felt(req,"handle")
+    returner r
+}
+
+funksjon fh_les_binær(req) -> ordbok_tekst {
+    la r = fh_les(req)
+    hvis r["status"] != "ok" { returner r }
+    la data = r["data"] la bytes: liste_heiltall = [] la i = 0
+    mens i < lengde(data) { legg_til(bytes,builtin.char_code(builtin.slice(data,i,i+1))) i = i+1 }
+    r["data"] = "" r["data_bytes"] = builtin.bytes_from_list(bytes)
     returner r
 }
 
@@ -130,41 +145,36 @@ funksjon fh_skriv(req) -> ordbok_tekst {
     la h = fh_hent(req)
     hvis h == null { returner feilsvar("ukjent filhandtak") }
     hvis ikkje h["skriv"] { returner feilsvar("handtaket er ope for lesing") }
-    la data = felt(req, "data")
-    // Posisjonert skriving: skriv `data` inn i bufferen ved pos (overskriv/utvid) i
-    // staden for rein append, so seek + skriv gjev same semantikk som lseek+write.
-    la buf: tekst = h["innhald"]
-    la pos: heiltall = h["pos"]
-    la buflen: heiltall = lengde(buf)
-    la prefiks = ""
-    hvis pos < buflen { prefiks = builtin.slice(buf, 0, pos) }
-    ellers { prefiks = buf pos = buflen }
-    la etter_start: heiltall = pos + lengde(data)
-    la suffiks = ""
-    hvis etter_start < buflen { suffiks = builtin.slice(buf, etter_start, buflen) }
-    la nybuf = prefiks + data + suffiks
-    prøv { builtin.fil_skriv(h["sti"], nybuf) } fang (e) { returner feilsvar("write feila: " + h["sti"]) }
-    h["innhald"] = nybuf
-    h["pos"] = pos + lengde(data)
-    la r = svar("ok", "", lengde(data), "")
-    r["handle"] = felt(req, "handle")
+    la data = felt(req,"data")
+    la n = fdos.fd_skriv(h["fd"],data)
+    hvis n < 0 { returner feilsvar("write feila ("+tekst(n)+")") }
+    hvis n != lengde(data) { returner feilsvar("short write ("+tekst(n)+")") }
+    la r = svar("ok","",n,"") r["handle"] = felt(req,"handle")
     returner r
 }
 
-// Felles seek/ready/handtak-stat for både lese- og skrive-operasjonar. Native seed
-// har ikkje eit eige seek-primitiv; posisjonen lever i handtaket sin buffer.
 funksjon fh_seek(req) -> ordbok_tekst {
     la h = fh_hent(req)
     hvis h == null { returner feilsvar("ukjent filhandtak") }
-    la posisjon = heiltall_felt(req, "position", 0 - 1)
+    la posisjon = heiltall_felt(req,"position",-1)
     hvis posisjon < 0 { returner feilsvar("ugyldig seek-posisjon") }
-    h["pos"] = posisjon
-    la r = svar("ok", "", posisjon, "")
-    r["handle"] = felt(req, "handle")
+    la n = builtin.sys6(fdsys._nr("lseek"),h["fd"],posisjon,0,0,0,0)
+    hvis n < 0 { returner feilsvar("seek feila ("+tekst(n)+")") }
+    la r = svar("ok","",n,"") r["handle"] = felt(req,"handle")
     returner r
 }
 
-// Readiness for kooperativ I/O: eit ope buffer-handtak er alltid klart (value=1);
+funksjon fh_flush(req) -> ordbok_tekst {
+    la h = fh_hent(req)
+    hvis h == null { returner feilsvar("ukjent filhandtak") }
+    la rc = builtin.sys6(fdsys._nr("fsync"),h["fd"],0,0,0,0,0)
+    mens rc == 0-fdsys._errno("EINTR") { rc = builtin.sys6(fdsys._nr("fsync"),h["fd"],0,0,0,0,0) }
+    hvis rc < 0 { returner feilsvar("fsync feila ("+tekst(rc)+")") }
+    la r = svar("ok","",0,"") r["handle"] = felt(req,"handle")
+    returner r
+}
+
+// Readiness for kooperativ I/O: ei open vanleg fil er alltid klar (value=1);
 // eit ukjent/lukka handtak gjev "feil" so future-en feilar deterministisk.
 funksjon fh_ready(req) -> ordbok_tekst {
     la h = fh_hent(req)
@@ -177,19 +187,21 @@ funksjon fh_ready(req) -> ordbok_tekst {
 funksjon fh_stat(req) -> ordbok_tekst {
     la h = fh_hent(req)
     hvis h == null { returner feilsvar("ukjent filhandtak") }
-    la r = svar("ok", "", lengde(tekst(h["innhald"])), "")
-    r["handle"] = felt(req, "handle")
+    la st = fh_stat_fd(h["fd"])
+    hvis st[0] < 0 { returner feilsvar("fstat feila") }
+    la r = svar("ok","",st[1],"") r["handle"] = felt(req,"handle")
     returner r
 }
 
 funksjon fh_lukk(req) -> ordbok_tekst {
-    la id = felt(req, "handle")
-    hvis fh_hent(req) == null { returner feilsvar("ukjent filhandtak") }
-    // Nullstill i staden for å fjerne nøkkelen: «fjern» er liste-indeks-fjerning i
-    // native codegen og skal ikkje brukast på ordbøker.
+    la id = felt(req,"handle") la h = fh_hent(req)
+    hvis h == null { returner feilsvar("ukjent filhandtak") }
+    // Invalider før close, også ved feil. EINTR skal ikkje retryast: descriptoren
+    // kan vere frigitt og gjenbrukt; eit nytt close kunne treffe ei anna fil.
     _fh_tabell[id] = null
-    la r = svar("closed", "", 0, "")
-    r["handle"] = id
+    la rc = fdos._sys_lukk(h["fd"])
+    hvis rc < 0 { returner feilsvar("close feila ("+tekst(rc)+")") }
+    la r = svar("closed","",0,"") r["handle"] = id
     returner r
 }
 
@@ -428,17 +440,18 @@ funksjon read_operation(req) -> ordbok_tekst {
     hvis op == "walk_files" { returner walk_svar(req) }
     hvis op == "open" { returner fh_opne(req, usann) }
     hvis op == "read" { returner fh_les(req) }
+    hvis op == "read_binary" { returner fh_les_binær(req) }
     hvis op == "close" { returner fh_lukk(req) }
     hvis op == "seek" { returner fh_seek(req) }
     hvis op == "ready" { returner fh_ready(req) }
-    // Handtak-basert stat (native_stat på eit ope handtak): returner buffer-lengda.
+    // Handtak-basert stat les storleiken frå den opne descriptoren.
     hvis op == "stat" og felt(req, "handle") != "" { returner fh_stat(req) }
     hvis op == "stat" eller op == "path_stat" {
         la sti = full_sti(req)
         hvis sti == "" { returner feilsvar("invalid path") }
         returner stat_svar(sti, op == "stat")
     }
-    hvis op == "read_binary" eller op == "read_async" eller op == "wait_async" eller op == "cancel_async" {
+    hvis op == "read_async" eller op == "wait_async" eller op == "cancel_async" {
         returner feilsvar("operation " + op + " unsupported in native seed")
     }
     returner feilsvar("operation requires disk.write")
@@ -452,10 +465,7 @@ funksjon write_operation(req) -> ordbok_tekst {
     hvis op == "write" { returner fh_skriv(req) }
     hvis op == "seek" { returner fh_seek(req) }
     hvis op == "ready" { returner fh_ready(req) }
-    hvis op == "flush" {
-        hvis fh_hent(req) == null { returner feilsvar("ukjent filhandtak") }
-        returner svar("ok", "", 0, "")
-    }
+    hvis op == "flush" { returner fh_flush(req) }
     hvis op == "close" { returner fh_lukk(req) }
     hvis op == "mkdir_p" {
         la sti = full_sti(req)

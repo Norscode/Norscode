@@ -1,0 +1,72 @@
+// Isolert codegen-kandidat. Ingen endring av bootstrap-binærar eller hashpinnar.
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+bruk selfhost.native_execution.codegen_prebuilt som provenance
+bruk selfhost.native_execution.native_report_gate som report
+
+funksjon record(dir: tekst, name: tekst, r, ok: boolsk) {
+    fil_skriv(dir+"/"+name+".stdout",tekst(r["stdout"]))
+    fil_skriv(dir+"/"+name+".stderr",tekst(r["stderr"]))
+    fil_append(dir+"/results.tsv",name+"\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(ok)+"\n")
+    hvis ikkje ok { process.skriv_resultat(r) kast "codegen qualification failed: "+name }
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la host = miljo_hent("NC_CLI_CANDIDATE")
+    assert(builtin.starts_with(host,"/") og fil_finnes(host))
+    la temp = fs.native_tempområde(root+"/build/m2","codegen-candidate-")
+    assert_eq(temp["status"],"created")
+    la dir = root+"/build/m2/"+tekst(temp["relative"])
+    skriv("codegen-candidate: "+dir+"\n")
+    la source_hash = provenance.srchash(root,"macos-arm64")
+    la dependency_hash = provenance.depshash(root,"macos-arm64")
+    la host_hash = provenance.kandidat_host_hash(root)
+    assert(host_hash != "")
+    fil_skriv(dir+"/results.tsv","case\tstatus\texit\taccepted\n")
+    fil_skriv(dir+"/build-input.tsv","host\t"+host+"\nhost_sha256\t"+provenance.sha256_fil(host)+"\nsource_hash\t"+source_hash+"\ndependency_hash\t"+dependency_hash+"\n")
+    la env = {"NORSCODE_ROOT":root,"NORSCODE_VM_HOSTED":"0","NORSCODE_VM_FAST":"1","NORSCODE_GC_ALLOC":"1","NORSCODE_NCB_BINARY":"0","NC_BUILTIN_REPORT":"1","NC_BUILTIN_KVITLISTE":""}
+    la ncb = dir+"/codegen.ncb.json"
+    la r = process.køyr(host,["compile","tools/fixtures/m2_codegen_host.no","-o",ncb],root,env,300000)
+    record(dir,"prepare",r,process.ok(r) og r["stderr"] == "" og fil_finnes(ncb))
+    env["NC_INPUT"] = ncb env["NC_OUTPUT"] = dir+"/codegen" env["NC_TARGET"] = "macos-arm64"
+    la emitter = host la emit_args = ["run","selfhost/native_execution/macho_arm64_codegen.no"]
+    la emit_route = "host-interpreted-codegen"
+    la bootstrap = miljo_hent("NC_CODEGEN_BOOTSTRAP")
+    hvis bootstrap != "" {
+        assert(builtin.starts_with(bootstrap,"/") og fil_finnes(bootstrap))
+        emitter = bootstrap emit_args = [] emit_route = "explicit-native-bootstrap"
+    }
+    // Ei eldre native seed er berre byggvert. Dagens lukking må framleis
+    // sjølvbyggje byte-likt og bestå alle kontraktane før qualified.json.
+    fil_skriv(dir+"/bootstrap-emitter.tsv","path\t"+emitter+"\nsha256\t"+provenance.sha256_fil(emitter)+"\nroute\t"+emit_route+"\n")
+    r = process.køyr_med_grenser(emitter,emit_args,root,env,1800000,12884901888,128)
+    record(dir,"emit",r,process.ok(r) og r["stderr"] == "" og report.inspect(tekst(r["stdout"]))["status"] == "ok" og fil_finnes(dir+"/codegen"))
+    assert(builtin.fil_sett_kjorbar(dir+"/codegen"))
+    env["NC_OUTPUT"] = dir+"/codegen-generation2"
+    r = process.køyr(dir+"/codegen",[],root,env,300000)
+    record(dir,"self-build",r,process.ok(r) og r["stderr"] == "" og report.inspect(tekst(r["stdout"]))["status"] == "ok" og fil_finnes(env["NC_OUTPUT"]))
+    assert_eq(provenance.sha256_fil(dir+"/codegen"),provenance.sha256_fil(env["NC_OUTPUT"]))
+    la cases = [
+        ["finally","tests/fixtures/aot_unntak_endeleg.no","42",""],
+        ["lambda","tools/fixtures/m2_cli_lambda_signatures.no","0","M2 CLI lambda signatures OK\n"],
+        ["guards","tools/fixtures/m2_closure_guards.no","0","M2 closure guards OK\n"],
+        ["sha","tools/fixtures/m2_codegen_sha.no","0","M2 codegen SHA bytes OK\n"]
+    ]
+    for item i cases {
+        la id = item[0] la input = dir+"/"+id+".ncb.json"
+        r = process.køyr(host,["compile",item[1],"-o",input],root,env,300000)
+        record(dir,id+"-prepare",r,process.ok(r) og r["stderr"] == "" og fil_finnes(input))
+        env["NC_INPUT"] = input env["NC_OUTPUT"] = dir+"/"+id
+        r = process.køyr(dir+"/codegen",[],root,env,300000)
+        record(dir,id+"-emit",r,process.ok(r) og r["stderr"] == "" og report.inspect(tekst(r["stdout"]))["status"] == "ok" og fil_finnes(env["NC_OUTPUT"]))
+        assert(builtin.fil_sett_kjorbar(env["NC_OUTPUT"]))
+        r = process.køyr(env["NC_OUTPUT"],[],root,env,120000)
+        record(dir,id+"-run",r,r["status"] == "ferdig" og tekst(r["exit_code"]) == item[2] og r["stdout"] == item[3] og r["stderr"] == "")
+    }
+    assert_eq(provenance.srchash(root,"macos-arm64"),source_hash)
+    assert_eq(provenance.depshash(root,"macos-arm64"),dependency_hash)
+    assert_eq(provenance.kandidat_host_hash(root),host_hash)
+    fil_skriv(dir+"/qualified.json",builtin.json_stringify({"schema":"norscode-m2-codegen-v1","target":"macos-arm64","binary":dir+"/codegen","sha256":provenance.sha256_fil(dir+"/codegen"),"source_hash":source_hash,"dependency_hash":dependency_hash,"host_hash":host_hash,"input_sha256":provenance.sha256_fil(ncb),"self_build_equal":sann,"scope":"self-build-and-four-fixtures"}))
+    skriv("M2 codegen candidate OK\n")
+    returner 0
+}

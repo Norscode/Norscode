@@ -28,6 +28,8 @@ bruk std.bigint som bn
 // F3.1 (X0.3): systemkallnummer, flagg, errno og struct-layout kjem BERRE frå std.native_sys
 // (tabell per mål, vald ved køyring via builtin.native_target()). Ingen rå tal i sys6-kall her.
 bruk std.native_sys som nsys
+bruk selfhost.json som streng_json
+bruk std.runtime.pthread_contract som pthread_contract
 
 funksjon json_parse(t: tekst) {
     hvis builtin.type(t) != "tekst" { returner "null" }
@@ -348,196 +350,11 @@ funksjon _jp_tal(st) -> tekst {
     returner fortegn + ut
 }
 
-// ─── STRENG, TYPA JSON-parser (Fase 2.2): json_parse_raw_streng ──────────────
-// Native hardning av DoS-holet (Fase 0.3 la pre-validatoren i web.request_json;
-// her hardnar vi sjølve parsaren). Medan builtin.json_parse_raw (RT_JSON_PARSE)
-// og json_parse ovanfor er LEMPELEGE (ugyldig → "null"/tom/delvis verdi), KASTAR
-// denne parseren ein FANGBAR feil ved: ufullstendig input («{…» utan lukking),
-// hengande komma, søppel etter toppnivå-verdi, uavslutta strengar og ugyldige
-// escapes.
-//
-// ABSOLUTT KRAV: for GYLDIG (maskingenerert) NCB er output-STRUKTUREN identisk med
-// RT_JSON_PARSE: objekt → ordbok, array → liste, heiltal → heiltall,
-// desimal/eksponent → desimaltall, true/false → boolsk, null → null-verdi,
-// streng → tekst med UTF-8-dekoda \u (inkl. surrogatpar) og dekoda n/t/r/b/f/"/\//.
-//
-// AKTIVERING: medvite IKKJE kalla json_parse_raw (ville kollidere med
-// selfhost.vm.json_parse_raw i nc_main-lukkinga sin uqualifiserte namneromsresolusjon).
-// Gap-rutast for builtin.json_parse_raw ved å leggje til ein gap-FYRST-blokk i
-// BEGGE codegen-backendane (native_codegen_v2.no ~l.11057 + macho_arm64_codegen.no)
-// som rutar til QUALIFISERT nøkkel std.native_gap.json_parse_raw_streng — same
-// mønster som json_parse. Utan den codegen-endringa er parseren inert (RT-atomet
-// vinn via builtin_va før gap_rute). Sjå SELFHOST_HANDLINGSPLAN / fase2b-rapport.
-
-funksjon _jpr_siffer(s: tekst, p: heiltall) -> boolsk {
-    hvis p >= lengde(s) { returner usann }
-    la c = builtin.slice(s, p, p + 1)
-    returner c >= "0" og c <= "9"
-}
-
-// Streng strengparser: typa tekst ut, kastar ved uavslutta streng / ugyldig escape.
-funksjon _jpr_streng(st) -> tekst {
-    la s: tekst = st["s"]
-    la p: heiltall = st["p"] + 1   // hopp over opnings-"
-    la n: heiltall = lengde(s)
-    la ut = ""
-    mens p < n {
-        la c = builtin.slice(s, p, p + 1)
-        hvis c == "\"" { st["p"] = p + 1 returner ut }
-        hvis c == "\\" {
-            hvis p + 1 >= n { kast "json_parse_raw_streng: uavslutta escape i streng" }
-            la e = builtin.slice(s, p + 1, p + 2)
-            p = p + 2
-            hvis e == "n" { ut = ut + "\n" }
-            ellers hvis e == "t" { ut = ut + "\t" }
-            ellers hvis e == "r" { ut = ut + "\r" }
-            ellers hvis e == "b" { ut = ut + builtin.chr(8) }
-            ellers hvis e == "f" { ut = ut + builtin.chr(12) }
-            ellers hvis e == "\"" { ut = ut + "\"" }
-            ellers hvis e == "\\" { ut = ut + "\\" }
-            ellers hvis e == "/" { ut = ut + "/" }
-            ellers hvis e == "u" {
-                hvis p + 4 > n { kast "json_parse_raw_streng: avkutta \\u-escape" }
-                la kode = _jp_hex4(s, p)
-                hvis kode < 0 { kast "json_parse_raw_streng: ugyldige hex-siffer i \\u-escape" }
-                p = p + 4
-                // Surrogatpar (U+10000+): same som _jp_streng.
-                hvis kode >= 55296 og kode <= 56319 og p + 6 <= n og
-                   builtin.slice(s, p, p + 2) == "\\u" {
-                    la lav = _jp_hex4(s, p + 2)
-                    hvis lav >= 56320 og lav <= 57343 {
-                        kode = 65536 + (kode - 55296) * 1024 + (lav - 56320)
-                        p = p + 6
-                    }
-                }
-                ut = ut + _jp_utf8(kode)
-            }
-            ellers { kast "json_parse_raw_streng: ugyldig escape" }
-            fortsett
-        }
-        ut = ut + c
-        p = p + 1
-    }
-    kast "json_parse_raw_streng: uavslutta streng"
-}
-
-// Streng talparser: typa heiltall/desimaltall ut. Kastar ved leiande null,
-// manglande siffer etter . eller eksponent, eller teikn som ikkje endar på
-// ei token-grense. Typen matchar RT_JSON_PARSE (desimal/eksponent → desimaltall).
-funksjon _jpr_tal(st) {
-    la s: tekst = st["s"]
-    la p: heiltall = st["p"]
-    la n: heiltall = lengde(s)
-    la start: heiltall = p
-    hvis builtin.slice(s, p, p + 1) == "-" { p = p + 1 }
-    hvis ikkje _jpr_siffer(s, p) { kast "json_parse_raw_streng: forventa siffer i tal" }
-    hvis builtin.slice(s, p, p + 1) == "0" {
-        p = p + 1
-        hvis _jpr_siffer(s, p) { kast "json_parse_raw_streng: leiande null i tal" }
-    } ellers {
-        mens _jpr_siffer(s, p) { p = p + 1 }
-    }
-    la er_desimal = usann
-    hvis p < n og builtin.slice(s, p, p + 1) == "." {
-        er_desimal = sann
-        p = p + 1
-        hvis ikkje _jpr_siffer(s, p) { kast "json_parse_raw_streng: manglar siffer etter '.'" }
-        mens _jpr_siffer(s, p) { p = p + 1 }
-    }
-    hvis p < n og (builtin.slice(s, p, p + 1) == "e" eller builtin.slice(s, p, p + 1) == "E") {
-        er_desimal = sann
-        p = p + 1
-        hvis p < n og (builtin.slice(s, p, p + 1) == "+" eller builtin.slice(s, p, p + 1) == "-") { p = p + 1 }
-        hvis ikkje _jpr_siffer(s, p) { kast "json_parse_raw_streng: manglar siffer i eksponent" }
-        mens _jpr_siffer(s, p) { p = p + 1 }
-    }
-    hvis ikkje _jp_grense(builtin.slice(s, p, p + 1)) { kast "json_parse_raw_streng: ugyldig teikn i tal" }
-    la tok = builtin.slice(s, start, p)
-    st["p"] = p
-    hvis er_desimal { returner builtin.desimaltall(tok) }
-    returner heltall(tok)
-}
-
-funksjon _jpr_verdi(st) {
-    _jp_ws(st)
-    la c = _jp_peek(st)
-    hvis c == "{" { returner _jpr_objekt(st) }
-    hvis c == "[" { returner _jpr_liste(st) }
-    hvis c == "\"" { returner _jpr_streng(st) }
-    hvis c == "t" {
-        hvis builtin.slice(st["s"], st["p"], st["p"] + 4) == "true" { st["p"] = st["p"] + 4 returner sann }
-        kast "json_parse_raw_streng: ugyldig token (venta 'true')"
-    }
-    hvis c == "f" {
-        hvis builtin.slice(st["s"], st["p"], st["p"] + 5) == "false" { st["p"] = st["p"] + 5 returner usann }
-        kast "json_parse_raw_streng: ugyldig token (venta 'false')"
-    }
-    hvis c == "n" {
-        hvis builtin.slice(st["s"], st["p"], st["p"] + 4) == "null" { st["p"] = st["p"] + 4 returner _jpr_null() }
-        kast "json_parse_raw_streng: ugyldig token (venta 'null')"
-    }
-    hvis c == "-" eller (c >= "0" og c <= "9") { returner _jpr_tal(st) }
-    hvis c == "" { kast "json_parse_raw_streng: uventa slutt på input" }
-    kast "json_parse_raw_streng: uventa teikn: " + c
-}
-
-// null-verdi med type «ingenting», same trappe som selfhost.json.json_null_verdi
-// (unngår avhengnad av NULL-lexertokenet på eldre stage0-generasjonar).
-funksjon _jpr_null() {
-    la tom = {}
-    returner tom["__json_null__"]
-}
-
-funksjon _jpr_objekt(st) {
-    st["p"] = st["p"] + 1   // {
-    la ut = {}
-    _jp_ws(st)
-    hvis _jp_peek(st) == "}" { st["p"] = st["p"] + 1 returner ut }
-    mens sann {
-        _jp_ws(st)
-        hvis _jp_peek(st) != "\"" { kast "json_parse_raw_streng: forventa strengnøkkel i objekt" }
-        la k = _jpr_streng(st)
-        _jp_ws(st)
-        hvis _jp_peek(st) != ":" { kast "json_parse_raw_streng: forventa ':' etter nøkkel" }
-        st["p"] = st["p"] + 1
-        la v = _jpr_verdi(st)
-        ut[k] = v
-        _jp_ws(st)
-        la c = _jp_peek(st)
-        hvis c == "," { st["p"] = st["p"] + 1 fortsett }   // ingen hengande komma: ny nøkkel krevst
-        hvis c == "}" { st["p"] = st["p"] + 1 returner ut }
-        kast "json_parse_raw_streng: forventa ',' eller '}' i objekt"
-    }
-    returner ut
-}
-
-funksjon _jpr_liste(st) {
-    st["p"] = st["p"] + 1   // [
-    la ut: liste = []
-    _jp_ws(st)
-    hvis _jp_peek(st) == "]" { st["p"] = st["p"] + 1 returner ut }
-    mens sann {
-        la v = _jpr_verdi(st)
-        legg_til(ut, v)
-        _jp_ws(st)
-        la c = _jp_peek(st)
-        hvis c == "," { st["p"] = st["p"] + 1 fortsett }   // ingen hengande komma: ny verdi krevst
-        hvis c == "]" { st["p"] = st["p"] + 1 returner ut }
-        kast "json_parse_raw_streng: forventa ',' eller ']' i liste"
-    }
-    returner ut
-}
-
-// Offentleg inngang. Kastar fangbar feil ved all ugyldig JSON.
+// Streng, typebevarande JSON har éin Norscode-eigar. Same parser i VM-fallback
+// og native gap-ruting; kompatibilitets-API-en json_parse ovanfor er uendra.
 funksjon json_parse_raw_streng(t: tekst) {
-    hvis builtin.type(t) != "tekst" { kast "json_parse_raw_streng: input må vere tekst" }
-    la st = {"s": t, "p": 0}
-    la v = _jpr_verdi(st)
-    _jp_ws(st)
-    hvis st["p"] != lengde(t) { kast "json_parse_raw_streng: søppel etter JSON-verdi ved posisjon " + tekst(st["p"]) }
-    returner v
+    returner streng_json.json_les(t)
 }
-
 funksjon bytes_new(storleik: heiltall, fyll: heiltall) -> liste_heiltall {
     la ut: liste_heiltall = []
     la i: heiltall = 0
@@ -2492,7 +2309,9 @@ funksjon network_operation(req) {
     }
     hvis op == "write" eller op == "write_hex" eller op == "sendto" {
         la data: liste_heiltall = []
-        hvis op == "write" { data = _nw_tekst_til_liste(_nw_tekst(req, "data", "")) }
+        // OS-kallet sender høgst 32 KiB. Konverter berre denne delen, ikkje
+        // heile resten av ein stor async-payload for kvart delvise skrivekall.
+        hvis op == "write" { data = _nw_tekst_til_liste(builtin.slice(_nw_tekst(req, "data", ""), 0, 32768)) }
         ellers { data = _nw_hex_dekod(_nw_tekst(req, "data_hex", "")) }
         hvis lengde(data) == 0 { returner _nw_feil(handle, "invalid payload") }
         la b = _sk_buf()
@@ -4152,6 +3971,7 @@ funksjon fs_gap_dirents(sti) -> tekst {
 // treng VM og er ikkje støtta enno.
 la _th_tabell = {}
 la _th_neste = 0
+la _pthread_ledige_desc = []
 la _mx_tabell = {}
 la _mx_neste = 0
 
@@ -4262,12 +4082,88 @@ funksjon thread_join(req) {
     returner {"abi": "norscode-native-thread-v1", "status": "finished", "handle": h, "value": rv, "thread_id": tekst_fra_heltall(rtid)}
 }
 
+// macOS-ruta er separat frå clone-vegen; berre Mach-O-emitteren senkar
+// dei private pthread-hookane. Eigartråden held alle NcVal-/tabelloperasjonar.
+funksjon _pthread_desc() -> heiltall {
+    hvis lengde(_pthread_ledige_desc) > 0 {
+        la desc = _pthread_ledige_desc[lengde(_pthread_ledige_desc)-1]
+        fjern_siste(_pthread_ledige_desc)
+        returner desc
+    }
+    returner _arena_alloc(64)
+}
+
+funksjon thread_spawn_pthread(req) {
+    la invalid = pthread_contract.spawn_error(req)
+    hvis invalid != "" { returner _th_feil("error",invalid) }
+    la fn = req["fn"] la args = req["args"]
+    la op = 0 la addr = 0 la count = 0 la value = ""
+    hvis fn == "thread.atomic_increment" {
+        la h = args["handle"]
+        hvis ikkje finnes_nøkkel(_at_tabell,h) { returner _th_feil("error","ukjent atomvariabel") }
+        op = 1 addr = _at_tabell[h]["addr"] count = pthread_contract.natural(args["iterations"],2147483647)
+    }
+    hvis fn == "thread.condition_signal" {
+        la h = args["condition_handle"]
+        hvis ikkje finnes_nøkkel(_mx_tabell,h) { returner _th_feil("error","ukjent condition") }
+        op = 2 addr = _mx_tabell[h] count = pthread_contract.natural(args["delay_ms"],86400000) value = "signalled"
+    }
+    la desc = _pthread_desc()
+    hvis desc == 0 { returner _th_feil("error","arena full") }
+    la offset = 0 mens offset < 64 { builtin.raw_store64(desc+offset,0) offset = offset+8 }
+    builtin.raw_store64(desc,op) builtin.raw_store64(desc+24,addr) builtin.raw_store64(desc+32,count)
+    la stack = pthread_contract.natural(req["stack_bytes"],1073741824)
+    stack = ((stack+16383)/16384)*16384
+    la tid = builtin.pthread_spawn_native(desc,stack)
+    hvis tid <= 0 {
+        legg_til(_pthread_ledige_desc,desc)
+        returner _th_feil("error","pthread_create failed: "+tekst(tid))
+    }
+    _th_neste = _th_neste+1
+    la handle = "pthread-"+tekst(_th_neste)
+    _th_tabell[handle] = {"desc":desc,"tid":tid,"value":value,"backend":"pthread"}
+    returner {"abi":"norscode-native-thread-v1","status":"started","handle":handle,"thread_id":tekst(tid),"value":"","backend":"pthread"}
+}
+
+funksjon thread_join_pthread(req) {
+    la invalid = pthread_contract.join_error(req)
+    hvis invalid != "" { returner _th_feil("error",invalid) }
+    la h = req["handle"]
+    hvis ikkje finnes_nøkkel(_th_tabell,h) { returner _th_feil("error","ukjent tråd") }
+    la entry = _th_tabell[h]
+    hvis entry["backend"] != "pthread" eller tekst(entry["tid"]) != req["thread_id"] { returner _th_feil("error","thread identity mismatch") }
+    la desc = entry["desc"] la timeout = pthread_contract.timeout(req["timeout_ms"])
+    la started = builtin.pthread_now_ms()
+    // CAS(0,0) gjev acquire-lesing av done. Ulock kan vakne tidleg;
+    // vurder den monotone fristen på nytt, ikkje konsumer handtak ved timeout.
+    mens builtin.atomic_cas(desc+8,0,0) == 0 {
+        hvis timeout == 0 { returner {"abi":"norscode-native-thread-v1","status":"timeout","handle":h,"thread_id":req["thread_id"],"value":"","backend":"pthread"} }
+        la remaining = -1
+        hvis timeout > 0 {
+            la elapsed = builtin.pthread_now_ms()-started
+            hvis elapsed >= timeout { returner {"abi":"norscode-native-thread-v1","status":"timeout","handle":h,"thread_id":req["thread_id"],"value":"","backend":"pthread"} }
+            remaining = timeout-elapsed
+        }
+        _futex_wait(desc+8,0,remaining)
+    }
+    la joined = builtin.pthread_join_native(entry["tid"])
+    hvis joined != 0 { returner _th_feil("error","pthread_join failed: "+tekst(joined)) }
+    la worker_error = builtin.raw_load64(desc+48)
+    fjern_nokkel(_th_tabell,h)
+    legg_til(_pthread_ledige_desc,desc)
+    hvis worker_error != 0 { returner _th_feil("error","pthread callback failed: "+tekst(worker_error)) }
+    returner {"abi":"norscode-native-thread-v1","status":"finished","handle":h,"thread_id":req["thread_id"],"value":entry["value"],"backend":"pthread"}
+}
+
 funksjon thread_sync(req) {
     la op = _jit_tekst_felt(req, "operation", "")
     hvis op == "cancel" {
         la h = _jit_tekst_felt(req, "handle", "")
         hvis h == "" eller ikkje finnes_nøkkel(_th_tabell, h) { returner _th_feil("error", "ukjent tråd") }
-        builtin.raw_store64(_th_tabell[h]["desc"] + 16, 1)
+        hvis _th_tabell[h]["backend"] == "pthread" {
+            hvis tekst(_th_tabell[h]["tid"]) != req["thread_id"] { returner _th_feil("error","thread identity mismatch") }
+            builtin.atomic_cas(_th_tabell[h]["desc"]+16,0,1)
+        } ellers { builtin.raw_store64(_th_tabell[h]["desc"] + 16, 1) }
         returner {"abi": "norscode-native-thread-v1", "status": "cancelled"}
     }
     hvis op == "mutex_create" eller op == "condition_create" {
@@ -4409,7 +4305,9 @@ funksjon _tls_fd_skriv(fd: heiltall, data: liste_heiltall) -> heiltall {
     la total = lengde(data)
     la sendt: heiltall = 0
     la stall: heiltall = 0
+    la start_ms = builtin.tid_ms()
     mens sendt < total {
+        hvis builtin.tid_ms() - start_ms >= 20000 { returner -1 }
         la b = _sk_buf()
         la buf: heiltall = b + 4096
         la bit = total - sendt
@@ -4427,7 +4325,7 @@ funksjon _tls_fd_skriv(fd: heiltall, data: liste_heiltall) -> heiltall {
             hvis pr <= 0 og stall > 3 { returner -1 }
             fortsett
         }
-        hvis n < 0 { returner -1 }
+        hvis n <= 0 { returner -1 }
         stall = 0
         sendt = sendt + n
     }
@@ -4438,16 +4336,10 @@ funksjon _tls_connect(req: ordbok) -> ordbok {
     la port = _nw_heiltal(req, "port", 0)
     la hostname = _nw_tekst(req, "hostname", host)
     hvis port < 1 eller port > 65535 { returner _nw_feil("", "invalid address") }
-    la fd = _sk_ny(nsys._flagg("AF_INET"), nsys._flagg("SOCK_STREAM"))
-    hvis fd < 0 { returner _nw_feil("", "socket failed") }
-    la r = 0
-    prøv { r = socket_connect(fd, host, port) } fang (e) { _sys_lukk(fd) returner _nw_feil("", "invalid address") }
-    hvis r < 0 { _sys_lukk(fd) returner _nw_feil("", "connect failed") }
-    _pg_nonblock(fd)
-    la h = _nw_ny_slot(fd, "tls")
     la ca_file = _nw_tekst(req, "ca_file", "")
     la ca_der: liste_heiltall = []
     hvis ca_file != "" { prøv { ca_der = x509.pem_til_der(builtin.fil_les(ca_file)) } fang (e) { ca_der = [] } }
+    hvis lengde(ca_der) == 0 { returner _nw_feil("", "TLS: explicit readable trust anchor required") }
     la cc_file = _nw_tekst(req, "client_cert_file", "")
     la ck_file = _nw_tekst(req, "client_key_file", "")
     la cc_der: liste_heiltall = []
@@ -4455,20 +4347,23 @@ funksjon _tls_connect(req: ordbok) -> ordbok {
     hvis cc_file != "" { prøv { cc_der = x509.pem_til_der(builtin.fil_les(cc_file)) } fang (e) { cc_der = [] } }
     hvis ck_file != "" { prøv { la _ck = x509.ed25519_privat_frå_pem(builtin.fil_les(ck_file)) hvis _ck["status"] == "ok" { ck_seed = _ck["seed"] } } fang (e) { ck_seed = [] } }
     la krev_ocsp = _nw_tekst(req, "require_ocsp", "") == "1"
+    hvis krev_ocsp { returner _nw_feil("", "OCSP cryptographic verification unavailable") }
+    hvis (cc_file != "" eller ck_file != "") og (lengde(cc_der) == 0 eller lengde(ck_seed) != 32) { returner _nw_feil("", "TLS client certificate/key unavailable or unsupported") }
     la sess = tls13.ny_klient({"priv": _tls_random32(), "hostname": hostname, "ca_der": ca_der, "client_cert_der": cc_der, "client_priv_seed": ck_seed, "require_ocsp": krev_ocsp})
+    la fd = _sk_ny(nsys._flagg("AF_INET"), nsys._flagg("SOCK_STREAM"))
+    hvis fd < 0 { returner _nw_feil("", "socket failed") }
+    la r = 0
+    prøv { r = socket_connect(fd, host, port) } fang (e) { _sys_lukk(fd) returner _nw_feil("", "invalid address") }
+    hvis r < 0 { _sys_lukk(fd) returner _nw_feil("", "connect failed") }
+    _pg_nonblock(fd)
+    la h = _nw_ny_slot(fd, "tls")
     _tls_sess[h] = {"fd": fd, "sess": sess, "rolle": "klient", "ch_sendt": usann, "etablert": usann, "appbuf": []}
     returner _nw_res("connected", h, "", 0, _nw_lokal_port(fd), "")
 }
 funksjon _tls_listen(req: ordbok) -> ordbok {
     la host = _nw_tekst(req, "host", "127.0.0.1")
     la port = _nw_heiltal(req, "port", 0)
-    la fd = _sk_ny(nsys._flagg("AF_INET"), nsys._flagg("SOCK_STREAM"))
-    hvis fd < 0 { returner _nw_feil("", "socket failed") }
-    prøv { hvis socket_bind(fd, host, port) < 0 { _sys_lukk(fd) returner _nw_feil("", "bind failed") } } fang (e) { _sys_lukk(fd) returner _nw_feil("", "invalid address") }
-    la backlog = _nw_heiltal(req, "backlog", 128)
-    hvis builtin.sys6(nsys._nr("listen"), fd, backlog, 0, 0, 0, 0) < 0 { _sys_lukk(fd) returner _nw_feil("", "listen failed") }
-    _pg_nonblock(fd)
-    la h = _nw_ny_slot(fd, "tls-lyttar")
+    hvis port < 0 eller port > 65535 { returner _nw_feil("", "invalid address") }
     la id_seed = _nw_hex_dekod(_nw_tekst(req, "tls_id_hex", ""))
     la cert_file = _nw_tekst(req, "cert_file", "")
     la key_file = _nw_tekst(req, "key_file", "")
@@ -4476,24 +4371,36 @@ funksjon _tls_listen(req: ordbok) -> ordbok {
     la priv_seed: liste_heiltall = []
     hvis cert_file != "" { prøv { cert_der = x509.pem_til_der(builtin.fil_les(cert_file)) } fang (e) { cert_der = [] } }
     hvis key_file != "" { prøv { la _pk = x509.ed25519_privat_frå_pem(builtin.fil_les(key_file)) hvis _pk["status"] == "ok" { priv_seed = _pk["seed"] } } fang (e) { priv_seed = [] } }
-    // Fail-closed på manglande/uleselege filer (C-kontrakten, test_tls_http): ein
-    // lyttar utan sertifikatet han vart beden om skal ikkje starte og svare med
-    // ein tilfeldig identitet. Nøkkeltypen blir ikkje sjekka her (RSA-nøklar vert
-    // framleis handterte av handshake-laget).
-    hvis cert_file != "" og lengde(cert_der) == 0 { _sys_lukk(fd) fjern_nokkel(_nw_slots, h) returner _nw_feil("", "TLS certificate unavailable: " + cert_file) }
-    hvis key_file != "" og ikkje builtin.fil_finnes(key_file) { _sys_lukk(fd) fjern_nokkel(_nw_slots, h) returner _nw_feil("", "TLS key unavailable: " + key_file) }
+    // Konfigurasjonen blir validert før socketen blir opna. Tenarsigneringa
+    // støttar Ed25519; andre nøkkeltypar skal aldri godkjennast som klare.
+    hvis cert_file != "" og lengde(cert_der) == 0 { returner _nw_feil("", "TLS certificate unavailable: " + cert_file) }
+    hvis cert_file != "" eller key_file != "" {
+        hvis lengde(cert_der) == 0 eller lengde(priv_seed) != 32 { returner _nw_feil("", "TLS certificate/key unavailable or unsupported") }
+    } ellers hvis lengde(id_seed) != 32 { returner _nw_feil("", "TLS identity required") }
     la cca_file = _nw_tekst(req, "client_ca_file", "")
     la cca_der: liste_heiltall = []
     hvis cca_file != "" { prøv { cca_der = x509.pem_til_der(builtin.fil_les(cca_file)) } fang (e) { cca_der = [] } }
     la krev = _nw_tekst(req, "require_client_cert", "") == "1"
+    hvis krev og lengde(cca_der) == 0 { returner _nw_feil("", "TLS client trust anchor required") }
     la crl_file = _nw_tekst(req, "client_crl_file", "")
     la crl_der: liste_heiltall = []
     hvis crl_file != "" { prøv { crl_der = x509.crl_pem_til_der(builtin.fil_les(crl_file)) } fang (e) { crl_der = [] } }
+    hvis crl_file != "" og lengde(crl_der) == 0 { returner _nw_feil("", "TLS CRL unavailable") }
     la ocsp_file = _nw_tekst(req, "ocsp_response_file", "")
     la ocsp_der: liste_heiltall = []
     hvis ocsp_file != "" { prøv { ocsp_der = builtin.fil_les_binær(ocsp_file) } fang (e) { ocsp_der = [] } }
+    hvis ocsp_file != "" og lengde(ocsp_der) == 0 { returner _nw_feil("", "TLS OCSP response unavailable") }
+    la fd = _sk_ny(nsys._flagg("AF_INET"), nsys._flagg("SOCK_STREAM"))
+    hvis fd < 0 { returner _nw_feil("", "socket failed") }
+    prøv { hvis socket_bind(fd, host, port) < 0 { _sys_lukk(fd) returner _nw_feil("", "bind failed") } } fang (e) { _sys_lukk(fd) returner _nw_feil("", "invalid address") }
+    la backlog = _nw_heiltal(req, "backlog", 128)
+    hvis builtin.sys6(nsys._nr("listen"), fd, backlog, 0, 0, 0, 0) < 0 { _sys_lukk(fd) returner _nw_feil("", "listen failed") }
+    _pg_nonblock(fd)
+    la h = _nw_ny_slot(fd, "tls-lyttar")
     _tls_sess[h] = {"fd": fd, "rolle": "lyttar", "id_seed": id_seed, "cert_der": cert_der, "priv_seed": priv_seed, "client_ca_der": cca_der, "krev_klient": krev, "crl_der": crl_der, "ocsp_der": ocsp_der}
-    returner _nw_res("listening", h, "", 0, _nw_lokal_port(fd), "")
+    la svar = _nw_res("listening", h, "", 0, _nw_lokal_port(fd), "")
+    svar["tls_backend"] = "norscode-tls13-session-v1"
+    returner svar
 }
 funksjon _tls_accept(lh: tekst) -> ordbok {
     la lyttar = _tls_sess[lh]
@@ -4505,12 +4412,15 @@ funksjon _tls_accept(lh: tekst) -> ordbok {
     hvis ny < 0 { returner _nw_feil(lh, "accept failed") }
     _pg_nonblock(ny)
     la h = _nw_ny_slot(ny, "tls")
-    la sess = tls13.ny_tenar({"priv": _tls_random32(), "id_seed": lyttar["id_seed"], "cert_der": lyttar["cert_der"], "priv_seed": lyttar["priv_seed"], "require_client_cert": lyttar["krev_klient"], "client_ca_der": lyttar["client_ca_der"], "crl_der": lyttar["crl_der"], "ocsp_der": lyttar["ocsp_der"]})
+    la sess = {}
+    prøv { sess = tls13.ny_tenar({"priv": _tls_random32(), "id_seed": lyttar["id_seed"], "cert_der": lyttar["cert_der"], "priv_seed": lyttar["priv_seed"], "require_client_cert": lyttar["krev_klient"], "client_ca_der": lyttar["client_ca_der"], "crl_der": lyttar["crl_der"], "ocsp_der": lyttar["ocsp_der"]}) }
+    fang (e) { _sys_lukk(ny) fjern_nokkel(_nw_slots, h) returner _nw_feil("", "TLS session creation failed: " + tekst(e)) }
     _tls_sess[h] = {"fd": ny, "sess": sess, "rolle": "tenar", "ch_sendt": usann, "etablert": usann, "appbuf": []}
     returner _nw_res("connected", h, "", 0, 0, "")
 }
 funksjon _tls_etablert_res(h: tekst, sess: ordbok) -> ordbok {
     la ut = _nw_res("connected", h, "", 0, 0, "")
+    ut["tls_backend"] = "norscode-tls13-session-v1"
     ut["tls_version"] = sess["tls_version"]
     ut["cipher"] = sess["cipher"]
     ut["peer_verified"] = sess["peer_verified"]
@@ -4538,6 +4448,10 @@ funksjon _tls_handshake(req: ordbok) -> ordbok {
     hvis lengde(r["data"]) == 0 { returner _nw_res("ventende", h, "", 0, 0, "") }
     la res = tls13.motta(sess, r["data"])
     hvis res["status"] == "feil" {
+        # Sesjonen er terminal, men ferdig kryptert fatal-alert maa sendast foer shutdown.
+        hvis lengde(res["ut"]) > 0 {
+            prøv { _tls_fd_skriv(fd,res["ut"]) } fang (e) { }
+        }
         # shutdown(SHUT_RDWR), IKKJE close: motparten får EOF og resolverer til feil
         # med ein gong (i staden for å vente på handshake-timeouten), medan fd-en
         # framleis er eigd av handle-en til native_lukk. close-on-fail (4ec1394)
@@ -4550,55 +4464,112 @@ funksjon _tls_handshake(req: ordbok) -> ordbok {
     hvis res["status"] == "ferdig" { st["etablert"] = sann returner _tls_etablert_res(h, sess) }
     returner _nw_res("ventende", h, "", 0, 0, "")
 }
-funksjon _tls_les(req: ordbok, h: tekst, op: tekst) -> ordbok {
-    la st = _tls_sess[h]
+funksjon _tls_ta_plain(st: ordbok, h: tekst, op: tekst, data: liste_heiltall, maks: heiltall) -> ordbok {
+    hvis maks <= 0 { returner _nw_feil(h, "invalid read limit") }
+    la n = lengde(data)
+    hvis n > maks { n = maks }
+    la l: liste_heiltall = []
+    la rest: liste_heiltall = []
+    la i = 0
+    mens i < lengde(data) {
+        hvis i < n { legg_til(l, data[i]) } ellers { legg_til(rest, data[i]) }
+        i = i + 1
+    }
+    st["plainbuf"] = rest
+    hvis op == "read" { returner _nw_res("ok", h, _nw_liste_til_tekst(l), n, 0, "") }
+    la ut = _nw_res("ok", h, "", n, 0, "")
+    ut["data_hex"] = _nw_hex_kod(l)
+    returner ut
+}
+
+// Ferdig kryptert feil-output blir sendt før shutdown; handle eig framleis fd.
+funksjon _tls_app_feil(st: ordbok, h: tekst, melding: tekst, wire: liste_heiltall) -> ordbok {
+    tls13._avbryt(st["sess"])
+    hvis lengde(wire) > 0 {
+        prøv { _tls_fd_skriv(st["fd"],wire) } fang (e) { }
+    }
+    st["appbuf"] = [] st["plainbuf"] = [] st["etablert"] = usann
+    builtin.sys6(nsys._nr("shutdown"),st["fd"],nsys._flagg("SHUT_RDWR"),0,0,0,0)
+    returner _nw_feil(h,melding)
+}
+
+// Éin transportbatch går gjennom same framing-/post-handshake-logikk som direkte API.
+funksjon _tls_app_batch(st: ordbok, data: liste_heiltall) -> ordbok {
+    la inn: liste_heiltall = st["appbuf"]
+    st["appbuf"] = []
+    for b i data { legg_til(inn,b) }
+    la result = tls13.motta_app(st["sess"],inn)
+    st["plainbuf"] = []
+    hvis result["status"] != "feil" {
+        la plain: liste_heiltall = []
+        for message i result["meldingar"] {
+            hvis message["type"] == 23 {
+                for b i message["plaintext"] { legg_til(plain,b) }
+            }
+        }
+        st["plainbuf"] = plain
+    }
+    returner result
+}
+// Separat frå fd-lesing slik at EOF, batch og sendefeil kan prøvast deterministisk.
+funksjon _tls_motta(st: ordbok, h: tekst, op: tekst, maks: heiltall, read_result: ordbok) -> ordbok {
     la sess = st["sess"]
-    la r = _tls_fd_les(st["fd"])
-    hvis r["status"] == "feil" { returner _nw_feil(h, "tls read failed") }
-    hvis r["status"] == "lukka" og lengde(st["appbuf"]) == 0 { returner _nw_res("closed", h, "", 0, 0, "") }
-    hvis lengde(r["data"]) > 0 {
-        la nb: liste_heiltall = st["appbuf"]
-        la i: heiltall = 0
-        mens i < lengde(r["data"]) { legg_til(nb, r["data"][i]) i = i + 1 }
-        st["appbuf"] = nb
+    hvis read_result["status"] == "feil" { returner _tls_app_feil(st,h,"tls read failed",[]) }
+    la result = _tls_app_batch(st,read_result["data"])
+    hvis result["status"] == "feil" { returner _tls_app_feil(st,h,result["feil"],result["ut"]) }
+    hvis read_result["status"] == "lukka" {
+        hvis ikkje tls13.transport_slutt(sess) { returner _tls_app_feil(st,h,"TLS EOF without complete close_notify",[]) }
     }
-    # Prosesser komplette records. Post-handshake sender ekte TLS 1.3-tenarar
-    # NewSessionTicket (inner type 22) og evt KeyUpdate før/mellom app-data (23);
-    # hopp over alt som ikkje er app-data, elles ville HTTP-laget fått ticket-bytes.
-    mens sann {
-        la buf: liste_heiltall = st["appbuf"]
-        hvis lengde(buf) < 5 { returner _nw_res("ventende", h, "", 0, 0, "") }
-        la len = (buf[3] << 8) | buf[4]
-        hvis lengde(buf) < 5 + len { returner _nw_res("ventende", h, "", 0, 0, "") }
-        la post: liste_heiltall = []
-        la j: heiltall = 0
-        mens j < 5 + len { legg_til(post, buf[j]) j = j + 1 }
-        la rest: liste_heiltall = []
-        j = 5 + len
-        mens j < lengde(buf) { legg_til(rest, buf[j]) j = j + 1 }
-        st["appbuf"] = rest
-        la dec = tls13.dekrypter_app(sess, post)
-        hvis dec["status"] != "ok" { returner _nw_feil(h, "tls decrypt failed") }
-        la itype = dec["type"]
-        hvis itype == 21 { returner _nw_res("closed", h, "", 0, 0, "") }   # alert (close_notify)
-        hvis itype != 23 { fortsett }   # 22=NewSessionTicket/KeyUpdate osv. → hopp over
-        la l: liste_heiltall = dec["plaintext"]
-        hvis op == "read" { returner _nw_res("ok", h, _nw_liste_til_tekst(l), lengde(l), 0, "") }
-        la ut = _nw_res("ok", h, "", lengde(l), 0, "")
-        ut["data_hex"] = _nw_hex_kod(l)
-        returner ut
+    hvis tls13._flagg(sess,"key_update_pending") {
+        la reply: liste_heiltall = [] la sent = -1
+        prøv {
+            reply = tls13.key_update(sess,usann)
+            sent = _tls_fd_skriv(st["fd"],reply)
+        } fang (e) { sent = -1 }
+        hvis sent != lengde(reply) eller lengde(reply) == 0 { returner _tls_app_feil(st,h,"TLS KeyUpdate response write failed",[]) }
     }
-    returner _nw_res("ventende", h, "", 0, 0, "")
+    hvis lengde(st["plainbuf"]) > 0 { returner _tls_ta_plain(st,h,op,st["plainbuf"],maks) }
+    hvis tls13._flagg(sess,"read_closed") { returner _nw_res("closed",h,"",0,0,"") }
+    returner _nw_res("ventende",h,"",0,0,"")
+}
+funksjon _tls_les(req: ordbok, h: tekst, op: tekst) -> ordbok {
+    returner _tls_les_st(_tls_sess[h],h,op,_nw_heiltal(req,"max",32768))
+}
+funksjon _tls_les_st(st: ordbok, h: tekst, op: tekst, maks: heiltall) -> ordbok {
+    hvis ikkje st["etablert"] { returner _nw_feil(h,"TLS session not established") }
+    la sess = st["sess"]
+    hvis sess["fase"] == "feil" { returner _tls_app_feil(st,h,"TLS session failed",[]) }
+    hvis maks <= 0 { returner _nw_feil(h,"invalid read limit") }
+    hvis finnes_nøkkel(st,"plainbuf") og lengde(st["plainbuf"]) > 0 {
+        returner _tls_ta_plain(st,h,op,st["plainbuf"],maks)
+    }
+    hvis tls13._flagg(sess,"read_closed") { returner _nw_res("closed",h,"",0,0,"") }
+    // Finished kan ha bevart komplette eller delvise app-records i sess.inbuf.
+    la buffered = _tls_motta(st,h,op,maks,{"status":"ventende","data":[]})
+    hvis buffered["status"] != "ventende" { returner buffered }
+    returner _tls_motta(st,h,op,maks,_tls_fd_les(st["fd"]))
 }
 funksjon _tls_skriv(req: ordbok, h: tekst, op: tekst) -> ordbok {
     la st = _tls_sess[h]
-    la sess = st["sess"]
+    hvis ikkje st["etablert"] { returner _nw_feil(h, "TLS session not established") }
     la data: liste_heiltall = []
     hvis op == "write" { data = _nw_tekst_til_liste(_nw_tekst(req, "data", "")) }
     ellers { data = _nw_hex_dekod(_nw_tekst(req, "data_hex", "")) }
     hvis lengde(data) == 0 { returner _nw_feil(h, "invalid payload") }
-    la post = tls13.krypter_app(sess, data)
-    hvis _tls_fd_skriv(st["fd"], post) < 0 { returner _nw_feil(h, "tls write failed") }
+    hvis lengde(data) > 16384 { returner _nw_feil(h, "TLS write exceeds 16384 byte record limit") }
+    returner _tls_send_app(st,h,data)
+}
+funksjon _tls_send_app(st: ordbok, h: tekst, data: liste_heiltall) -> ordbok {
+    la sess = st["sess"]
+    la post: liste_heiltall = []
+    prøv { post = tls13.krypter_app_med_oppdatering(sess,data) }
+    fang (e) { tls13._avbryt(sess) returner _nw_feil(h,"TLS encrypt failed: "+tekst(e)) }
+    la sent = -1
+    prøv { sent = _tls_fd_skriv(st["fd"],post) } fang (e) { sent = -1 }
+    hvis sent != lengde(post) {
+        tls13._avbryt(sess)
+        returner _nw_feil(h, "tls write failed")
+    }
     returner _nw_res("ok", h, "", lengde(data), 0, "")
 }
 funksjon _tls_lukk(h: tekst) -> ordbok {

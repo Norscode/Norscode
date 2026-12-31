@@ -1,0 +1,19 @@
+# M2 – native fil-/prosessport
+
+Nyaste pakke 2026-10-31: [descriptor-backenden](M2_FILESYSTEM_DESCRIPTORS.md) erstattar sti-/bufferhandtak med faktisk open descriptor og fsync. Berørt native-port er utvida til 8/8 og består; begge tidlegare flush-feil er lukka på macOS ARM64. [Sluttbevis](attestations/m2-filesystem-descriptors-2026-10-31/README.md). Avsnitta under er tidlegare kvalifisering.
+
+2026-10-30: `tools/m2_native_gate.no` har nå eksplisitt kandidatvalg og syv fil-/prosesskontrakter. Standard er fortsatt installert seed. Hver kjøring får ny mappe, CLI-identitet/hash, kilder, bygge-/kjørelogger, prosessstatus og binærhasher. De nye kontraktene krever korrekt suksessmarkør, tom stderr, exit 0 og på macOS en ren ARM64-rapport uten stubber. Binærleseprøvens eksplisitte live-flagg settes av porten; hopp eller tom output kan ikke godkjennes.
+
+Utvalget omfatter direkte filhåndtak/seek/flush/stale-håndtak og traversal, filoperasjoner via scheduler, symlink-bytte og fluktavvisning, binær strømlesing, literal argv/stdin/cwd/timeout/output-grense, asynkrone prosesser med signal/timeout/release, samt 1 MiB røyr-mottrykk, tidlig stdin-close og lukket barnemiljø. Dette er et avgrenset macOS ARM64-utvalg; det er ingen attestasjon av alle fil-/prosessoperasjoner på alle mål.
+
+Den første kandidaten avdekket en vanlig byggefeil: ARM64-varianten av `bygg-native` la ikke automatisk til `std.native_gap` når innpakningsmoduler kalte OS-builtins. Filsystem-/async-prosessprogrammer kunne derfor bygges med stubber og feile ved kjøring. `nc_aot_treng_native_gap` oppdager nå ARM64-kall til filsystem, prosess, nettverk, tråd/atomics, JIT og fd-operasjoner. Importlisten dedupliserer modulen; en streng som tilfeldigvis inneholder et implementasjonsnavn kan ikke slå av oppdagelsen. Andre mål beholder tidligere valg. Enheten tester dette for begge ARM64-mål; Linux OS-kjøring er ikke utført her.
+
+`NORSCODE_M2_CLI` velger en eksisterende absolutt CLI-sti. `NORSCODE_M2_NATIVE_AREA=filesystem-process` velger hele det nye utvalget, eller bruk ett kontraktnavn. `NORSCODE_M2_BUILD_FRONT=source-cli` er en separat, tydelig merket kjøring av `tools/build_native.no` gjennom valgt CLI; standard `embedded-cli` bruker kandidatens innebygde byggefront. Resultater fra de to frontene blandes ikke.
+
+CLI-kandidatbyggeren støtter nå `NC_CLI_BOOTSTRAP_HOST` som eksplisitt bootstrap-vert med registrert sti/hash. Uten flagget brukes installert seed som før. Ingen bootstrap-binær, prebuilt-hash eller dist-seed endres automatisk.
+
+Den nye porten avdekket også at `std.runtime_filesystem_native.read_operation` eksplisitt avviste `read_binary`. Den ruten er nå implementert i Norscode: rå byte hentes fra håndtakets allerede innleste snapshot, deles ut som `data_bytes`, og deler posisjon med tekstlesing/seek. Ingen ny filåpning eller tekstdekoding utføres. EOF gir tom bytebuffer, også etter seek forbi slutten; lukket eller skrivende håndtak avvises. Dette er samme bufferbaserte modell som eksisterende teksthåndtak, ikke en ny OS-stream-/mmap-implementasjon.
+
+Den første samlede kjøringen etter importrettingen var 5/7; binærlesingen ble deretter rettet og kvalifisert separat. Etter [navngitt callback-dispatch på ARM64](M2_NAMED_CALLBACKS.md) består nå en ny samlet kjøring med **7/7 godkjente kontrakter**. De siste runtime-/codegenrettingene finnes i kilden og de ferske AOT-filene, men er ikke bakt inn i den tidligere bygde CLI-kandidaten. Denne kandidaten brukes som bygger av aktuelle stdlib-/codegenkilder; ingen ny full CLI-generasjon etter disse rettingene hevdes.
+
+[Den første attestasjonen](attestations/m2-filesystem-process-2026-10-30/README.md) bevarer feilene og de separate rettingene. [Callback-attestasjonen](attestations/m2-named-callbacks-2026-10-30/README.md) dokumenterer den nye samlede 7/7-kjøringen, inkludert den opprinnelige scheduler-/filprøven. Generell closure-dispatch og øvrige M2-sluttporter gjenstår.

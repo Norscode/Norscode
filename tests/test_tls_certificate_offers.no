@@ -1,0 +1,83 @@
+bruk std.tls13_handshake som hs
+bruk std.tls13_session som tls
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+bruk tests.test_tls_server_chain_send som sent
+funksjon key(n: heiltall) -> liste_heiltall { la out: liste_heiltall = [] la i = 0 mens i < n { legg_til(out,i) i = i+1 } returner out }
+funksjon certificate(cert, extra) -> liste_heiltall {
+    la entry = hs._u24(lengde(cert)) hs._legg(entry,cert) hs._legg(entry,hs._vec16(extra))
+    la body: liste_heiltall = [0] hs._legg(body,hs._u24(lengde(entry))) hs._legg(body,entry)
+    returner hs.encode_handshake(11,body)
+}
+funksjon parsed(message) -> ordbok { returner hs.parse_certificate(message,4,lengde(message)) }
+funksjon without_status(ch) -> liste_heiltall {
+    la obj = hs.parse_client_hello(ch,4,lengde(ch))
+    la ext: liste_heiltall = [] la p = obj["ext_start"]
+    mens p < obj["ext_end"] {
+        la n = hs._les16(ch,p+2)
+        hvis hs._les16(ch,p) != 5 { hs._legg(ext,hs._skjer(ch,p,p+4+n)) }
+        p = p+4+n
+    }
+    la body = hs._skjer(ch,4,obj["ext_start"]-2) hs._legg(body,hs._vec16(ext))
+    returner hs.encode_handshake(1,body)
+}
+funksjon start() -> heiltall {
+    la k = key(32)
+    la ch = hs.build_client_hello({"random":k,"session_id":[],"key_share_pub":k,"server_name":"example.test"})
+    assert(hs.parse_client_hello(ch,4,lengde(ch))["ocsp_requested"])
+    la plain = without_status(ch) assert(ikkje hs.parse_client_hello(plain,4,lengde(plain))["ocsp_requested"])
+    for request i [[],[2,0,0,0,0],[1,0,1,0,0],[1,0,0,0,1]] { assert(ikkje hs._ocsp_request_ok(request)) }
+    assert(hs._ocsp_request_ok([1,0,0,0,0]))
+    assert(hs._ocsp_request_ok([1,0,3,0,1,7,0,0]))
+    la stapled = parsed(hs.build_certificate_chain_stapled([[7]],[48,0]))
+    assert(hs.certificate_offers_ok(stapled,sann)) assert(ikkje hs.certificate_offers_ok(stapled,usann))
+    la unknown = parsed(certificate([7],hs._ext(4660,[1])))
+    assert(unknown["ok"]) assert(ikkje hs.certificate_offers_ok(unknown,sann))
+    assert(hs.certificate_offers_ok(parsed(hs.build_certificate([7])),usann))
+    skriv("M2 TLS Certificate extension offer rules OK\n") returner 0
+}
+funksjon live() -> heiltall {
+    la r = key(32) la ss = key(32) ss[0] = 70 la cs = key(32) cs[0] = 80
+    la root = ca.cert("Root","Root",[],[],ed.public_key(r),r)
+    la server = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la client = ca.cert("Alice","Root",purpose.leaf_extensions(2,sann),[],ed.public_key(cs),r)
+    for mode i [0,1,2,3,4,5,6,7,8] {
+        la mutual = mode >= 6
+        la opts = {"priv":cs,"hostname":"example.test","ca_der":root,"require_ocsp":mode == 3}
+        hvis mutual { opts["client_cert_der"] = client opts["client_priv_seed"] = cs }
+        la c = tls.ny_klient(opts)
+        la socsp = [48,0] hvis mode == 2 { socsp = [] }
+        la s = tls.ny_tenar({"priv":ss,"cert_der":server,"priv_seed":ss,"ocsp_der":socsp,"require_client_cert":mutual,"client_ca_der":root})
+        la wire = tls.start(c)
+        hvis mode == 1 eller mode == 4 {
+            la ch = without_status(tls._rec_body(wire))
+            c["transcript"] = ch c["ocsp_offered"] = usann wire = tls._rec_plain(22,ch)
+        }
+        hvis mode == 4 { s["tenar_identity"]["plain_message"] = s["tenar_identity"]["message"] }
+        hvis mode == 5 { s["tenar_identity"]["message"] = certificate(server,hs._ext(4660,[1])) }
+        hvis mode == 6 { c["klient_identity"]["message"] = hs.build_certificate_chain_stapled([client],[48,0]) }
+        hvis mode == 7 { c["klient_identity"]["message"] = certificate(client,hs._ext(4660,[1])) }
+        la sr = tls.motta(s,wire) assert_eq(sr["status"],"ventande")
+        la observed = sent.sent(sr,s)
+        hvis mode == 1 eller mode == 2 { assert_eq(lengde(observed["ocsp"]),0) }
+        la cr = tls.motta(c,sr["ut"])
+        hvis mode == 3 eller mode == 4 eller mode == 5 {
+            assert_eq(cr["status"],"feil") assert_eq(c["fase"],"feil") assert(ikkje c["peer_verified"])
+            hvis mode == 3 { assert(builtin.starts_with(cr["feil"],"OCSP:")) }
+            ellers { assert(builtin.starts_with(cr["feil"],"ikkje-forespurd tenar")) }
+            fortsett
+        }
+        assert_eq(cr["status"],"ferdig")
+        la finish = tls.motta(s,cr["ut"])
+        hvis mode == 6 eller mode == 7 {
+            assert_eq(finish["status"],"feil") assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+            assert(builtin.starts_with(finish["feil"],"ikkje-forespurd klient")) fortsett
+        }
+        assert_eq(finish["status"],"ferdig")
+        assert_eq(c["ocsp_stapled"],mode != 1 og mode != 2)
+        assert_eq(tls.motta_app(s,tls.krypter_app(c,[1]))["meldingar"][0]["plaintext"][0],1)
+        assert_eq(tls.motta_app(c,tls.krypter_app(s,[2]))["meldingar"][0]["plaintext"][0],2)
+    }
+    skriv("M2 TLS Certificate extension negotiated lifecycle OK\n") returner 0
+}

@@ -1,0 +1,76 @@
+bruk selfhost.native_execution.arm64_worker_queue som queue
+bruk tools.m2_worker_queue_main som queue_main
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.worker_dispatch_binding som binding
+bruk selfhost.native_execution.arm64_worker_callback som worker
+bruk selfhost.native_execution.arm64_worker_task som task_wire
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk tools.m2_pthread_probe som pthread
+bruk tools.process_runner som prosess
+bruk std.runtime_filesystem som fs
+
+funksjon compile_task(ncb, template, name: tekst) {
+    la before = builtin.sha256(builtin.json_stringify(ncb))
+    la template_before = builtin.sha256(builtin.json_stringify(template))
+    la bound = binding.bind(ncb, template, ["__main__.alpha", "__main__.beta"])
+    assert_eq(builtin.sha256(builtin.json_stringify(ncb)), before)
+    assert_eq(builtin.sha256(builtin.json_stringify(template)), template_before)
+    la compiled = codegen.ncval_compile_worker(bound, binding.BOUNDARY())
+    hvis compiled["ok"] != "sann" { kast tekst(compiled["error"]) }
+    compiled["task_boundary"] = task_wire.BOUNDARY_ABI()
+    returner compiled
+}
+funksjon rejected(ncb, template, name: tekst) -> boolsk {
+    prøv { binding.bind(ncb, template, name) } fang (e) { returner sann }
+    returner usann
+}
+funksjon start() -> heiltall {
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { skriv("worker task krev macOS ARM64\n") returner 2 }
+    hvis miljo_hent("NORSCODE_GC_ALLOC") != "1" { skriv("worker task krev NORSCODE_GC_ALLOC=1\n") returner 2 }
+    la root = tekst(info["cwd"])
+    fs.native_lag_mappe(root, "build/m2")
+    la temp = fs.native_tempområde(root+"/build/m2", "worker-queue-")
+    hvis temp["status"] != "created" { returner 2 }
+    la ut = root+"/build/m2/"+tekst(temp["relative"])
+    skriv("worker-queue-bevis: "+ut+"\n")
+    for name i ["m2_worker_dispatch", "m2_worker_dispatch_boundary"] {
+        la c = prosess.køyr(root+"/bin/nc", ["compile", "tools/fixtures/"+name+".no", "-o", ut+"/"+name+".ncb.json"], root, {"NORSCODE_NCB_BINARY":"0"}, 30000)
+        fil_skriv(ut+"/"+name+".compile.stdout", tekst(c["stdout"])) fil_skriv(ut+"/"+name+".compile.stderr", tekst(c["stderr"]))
+        hvis ikkje prosess.ok(c) { prosess.skriv_resultat(c) returner 1 }
+    }
+    la ncb = builtin.json_parse_raw(fil_les(ut+"/m2_worker_dispatch.ncb.json"))
+    la template = builtin.json_parse_raw(fil_les(ut+"/m2_worker_dispatch_boundary.ncb.json"))
+    la marker_rejected = usann
+    prøv { worker.program_task(828928688128, {"ok":"sann"}) } fang (e) { marker_rejected = sann }
+    assert(marker_rejected)
+    la compiled = compile_task(ncb, template, "user_task")
+    la first = queue.program(worker.program_task(828928688128, compiled), 8)
+    la second = queue.program(worker.program_task(833223655424, compiled), 8)
+    fil_skriv(ut+"/manifest.tsv", "schema\tnorscode-worker-queue-v1\ntarget\tmacos-arm64\nwire\tNCWV v2; status 1=value,2=task-error; error_code at +96\nthreads_created\t2\ntasks_per_batch\t8\nshared_claim\tLDAXR/STLXR; initial job per worker\nboundary\tcompiled Norscode try/catch; two registered callbacks; copied selector; no pointer transfer\ncallback_sha256\t"+builtin.sha256_bytes(compiled["image"])+"\ncleanup\tbalanced handlers; zero live objects; munmap before result status\nstatus\tbounded batch queue; two registered callbacks; no std.thread backend or closures\n")
+    fil_skriv(ut+"/hashes.tsv", "path\tsha256\n")
+    for fil i ["dist/norscode_native", "selfhost/native_execution/arm64_gc.no", "selfhost/native_execution/arm64_worker_context.no", "selfhost/native_execution/arm64_worker_callback.no", "selfhost/native_execution/arm64_worker_transfer.no", "selfhost/native_execution/arm64_worker_task.no", "selfhost/native_execution/worker_task_binding.no", "selfhost/native_execution/macho_arm64_codegen.no", "selfhost/native_execution/macho_arm64_imports.no", "selfhost/native_execution/macho_arm64_emitter.no", "tools/m2_pthread_probe.no", "tools/m2_worker_transfer_main.no", "tools/m2_worker_task_main.no", "tools/m2_worker_task_probe.no", "tools/m2_worker_reuse_probe.no", "tools/m2_worker_dispatch_probe.no", "tools/m2_worker_queue_probe.no", "tools/m2_worker_queue_main.no", "selfhost/native_execution/arm64_worker_queue.no", "selfhost/native_execution/worker_dispatch_binding.no", "tools/fixtures/m2_worker_dispatch.no", "tools/fixtures/m2_worker_dispatch_boundary.no", "tools/m2_worker_reuse_main.no", "selfhost/native_execution/arm64_worker_reuse.no", "tools/fixtures/m2_worker_task.no", "tools/fixtures/m2_worker_dispatch_boundary.no"] {
+        fil_append(ut+"/hashes.tsv", fil+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(root+"/"+fil))+"\n")
+    }
+    fil_skriv(ut+"/results.tsv", "case\tstatus\texit\taccepted\n")
+    la failures = 0
+    for kind i ["queue-mixed", "queue-unknown"] {
+        skriv("[worker task] build "+kind+"\n")
+        la left = first
+        la bin = ut+"/"+kind
+        macho.skriv_program(bin, queue_main.program(left, second, kind == "queue-unknown"), ["_pthread_create", "_pthread_join", "_pthread_self"])
+        fil_append(ut+"/hashes.tsv", bin+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(bin))+"\n")
+        la repeat = 0
+        mens repeat < 8 {
+        la r = prosess.køyr(bin, [], root, {}, 15000)
+        fil_skriv(bin+"-"+tekst(repeat)+".stdout", tekst(r["stdout"])) fil_skriv(bin+"-"+tekst(repeat)+".stderr", tekst(r["stderr"]))
+        la ok = r["status"] == "ferdig" og tekst(r["exit_code"]) == "42" og tekst(r["stdout"]) == "M2 pthread OS threads OK\n" og tekst(r["stderr"]) == ""
+        fil_append(ut+"/results.tsv", kind+"-"+tekst(repeat)+"\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(ok)+"\n")
+        skriv("[worker task] "+kind+" exit="+tekst(r["exit_code"])+" accepted="+tekst(ok)+"\n")
+        hvis ikkje ok { failures = failures+1 prosess.skriv_resultat(r) }
+        repeat = repeat+1
+        }
+    }
+    hvis failures > 0 { returner 1 }
+    returner 0
+}

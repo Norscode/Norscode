@@ -1,0 +1,151 @@
+bruk std.tls13_handshake som hs
+bruk std.tls13_session som tls
+funksjon copy(d) -> liste_heiltall { returner hs._skjer(d,0,lengde(d)) }
+funksjon changed(d,p,v) -> liste_heiltall { la out = copy(d) out[p] = v returner out }
+funksjon extension_message(message, parsed, extra) -> liste_heiltall {
+    la body = hs._skjer(message,4,parsed["ext_start"]-2)
+    la extensions = hs._skjer(message,parsed["ext_start"],parsed["ext_end"])
+    hs._legg(extensions,extra) hs._legg(body,hs._vec16(extensions))
+    returner hs.encode_handshake(message[0],body)
+}
+funksjon replace_sni(message, parsed, payload) -> liste_heiltall {
+    la extensions: liste_heiltall = []
+    la p = parsed["ext_start"]
+    mens p < parsed["ext_end"] {
+        la kind = hs._les16(message,p) la size = hs._les16(message,p+2)
+        hvis kind == 0 { hs._legg(extensions,hs._ext(0,payload)) }
+        ellers { hs._legg(extensions,hs._skjer(message,p,p+4+size)) }
+        p = p+4+size
+    }
+    la body = hs._skjer(message,4,parsed["ext_start"]-2)
+    hs._legg(body,hs._vec16(extensions))
+    returner hs.encode_handshake(1,body)
+}
+funksjon sni_payload(host: tekst) -> liste_heiltall {
+    la bytes: liste_heiltall = [] la i = 0
+    mens i < lengde(host) { legg_til(bytes,builtin.char_code(builtin.slice(host,i,i+1))) i = i+1 }
+    la entry: liste_heiltall = [0]
+    hs._legg(entry,hs._vec16(bytes)) returner hs._vec16(entry)
+}
+funksjon check_bad(message, client: boolsk, key) {
+    la s = {"inbuf":[],"transcript":[],"peer_verified":usann}
+    hvis client {
+        s["rolle"] = "tenar" s["fase"] = "start"
+    } ellers {
+        s["rolle"] = "klient" s["fase"] = "vent_sh"
+    }
+    la result = tls.motta(s,tls._rec_plain(22,message))
+    assert_eq(result["status"],"feil") assert_eq(s["fase"],"feil")
+    assert(ikkje s["peer_verified"]) assert_eq(lengde(s["inbuf"]),0)
+    la error = result["feil"]
+    assert(builtin.starts_with(error,"ugyldig ") eller builtin.starts_with(error,"kunne ikkje parse ") eller builtin.starts_with(error,"ClientHello tilbyr ") eller builtin.starts_with(error,"ServerHello valde "))
+}
+funksjon start() -> heiltall {
+    la key: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(key,i+1) i = i+1 }
+    la ch = hs.build_client_hello({"random":key,"session_id":[],"key_share_pub":key,"server_name":"example.test"})
+    la sh = hs.build_server_hello({"random":key,"session_id":[],"key_share_pub":key})
+    la cp = hs.parse_client_hello(ch,4,lengde(ch))
+    la sp = hs.parse_server_hello(sh,4,lengde(sh))
+    assert(cp["ok"]) assert(sp["ok"]) assert(hs.client_profile_ok(ch,cp))
+    for message i [ch,sh] {
+        la client = message[0] == 1
+        i = 4
+        mens i < lengde(message) {
+            hvis client { assert(ikkje hs.parse_client_hello(message,4,i)["ok"]) }
+            ellers { assert(ikkje hs.parse_server_hello(message,4,i)["ok"]) }
+            i = i+1
+        }
+        la tail = copy(message) legg_til(tail,0)
+        hvis client {
+            assert(ikkje hs.parse_client_hello(tail,4,lengde(tail))["ok"])
+            assert(ikkje hs.parse_client_hello(message,-1,lengde(message))["ok"])
+            assert(ikkje hs.parse_client_hello(message,4,lengde(message)+1)["ok"])
+        } ellers {
+            assert(ikkje hs.parse_server_hello(tail,4,lengde(tail))["ok"])
+            assert(ikkje hs.parse_server_hello(message,-1,lengde(message))["ok"])
+            assert(ikkje hs.parse_server_hello(message,4,lengde(message)+1)["ok"])
+        }
+        check_bad(tail,client,key)
+        check_bad(changed(message,4,2),client,key)
+        check_bad(changed(message,38,33),client,key)
+    }
+    // Ukjend CH-extension er lovleg; duplikat og avkorta header er ikkje det.
+    la unknown = extension_message(ch,cp,[18,52,0,1,7])
+    assert(hs.parse_client_hello(unknown,4,lengde(unknown))["ok"])
+    for extra i [[0,43,0,3,2,3,4],[18,52,0],[18,52,0,2,7]] {
+        la bad = extension_message(ch,cp,extra)
+        assert(ikkje hs.parse_client_hello(bad,4,lengde(bad))["ok"])
+        check_bad(bad,sann,key)
+    }
+    for extra i [[0,43,0,2,3,4],[18,52,0],[18,52,0,2,7]] {
+        la bad = extension_message(sh,sp,extra)
+        assert(ikkje hs.parse_server_hello(bad,4,lengde(bad))["ok"])
+        check_bad(bad,usann,key)
+    }
+    // SH: annan suite, kompresjon, vald versjon og nøkkellengd.
+    for bad i [changed(sh,40,1),changed(sh,41,1),changed(sh,sp["ext_start"]+5,3),changed(sh,sp["ext_start"]+13,31)] {
+        check_bad(bad,usann,key)
+    }
+    // CH: tom/feil suite, kompresjon og nøkkel-listelengd.
+    for bad i [changed(ch,42,1),changed(ch,44,1),changed(ch,lengde(ch)-35,35)] {
+        check_bad(bad,sann,key)
+    }
+    la p = cp["ext_start"]
+    mens p < cp["ext_end"] {
+        la kind = hs._les16(ch,p) la size = hs._les16(ch,p+2)
+        hvis kind == 10 { check_bad(changed(ch,p+7,30),sann,key) }
+        hvis kind == 13 { check_bad(changed(ch,p+9,6),sann,key) }
+        hvis kind == 43 { check_bad(changed(ch,p+6,3),sann,key) }
+        hvis kind == 51 {
+            check_bad(changed(ch,p+5,35),sann,key)
+            check_bad(changed(ch,p+9,31),sann,key)
+        }
+        p = p+4+size
+    }
+    // Full SNI-struktur, ikkje berre det første namnet i ein delvis vektor.
+    for payload i [[],[0,0],[0,3,0,0,0],[0,4,1,0,1,97],[0,5,0,0,1,97],[0,4,0,0,2,97],[0,8,0,0,1,97,0,0,1,98]] {
+        la bad = replace_sni(ch,cp,payload)
+        assert(ikkje hs.parse_client_hello(bad,4,lengde(bad))["ok"])
+        check_bad(bad,sann,key)
+    }
+    for name i ["bad..test","bad.test.","-bad.test","bad-.test","bad_test","bad test","127.0.0.1","::1"] {
+        la bad = replace_sni(ch,cp,sni_payload(name))
+        assert(ikkje hs.parse_client_hello(bad,4,lengde(bad))["ok"])
+        check_bad(bad,sann,key)
+    }
+    for payload i [[0,4,0,0,1,0],[0,4,0,0,1,255]] {
+        la bad = replace_sni(ch,cp,payload)
+        check_bad(bad,sann,key)
+    }
+    // Ingen SNI for IP-identitet; hostname-verifisering brukar framleis IP-SAN.
+    for name i ["","127.0.0.1","2001:db8::1"] {
+        la msg = hs.build_client_hello({"random":key,"session_id":[],"key_share_pub":key,"server_name":name})
+        la obj = hs.parse_client_hello(msg,4,lengde(msg))
+        assert(obj["ok"]) assert_eq(obj["server_name"],"")
+        assert(ikkje hs.finn_ext(msg,obj["ext_start"],obj["ext_end"],0)["funne"])
+        assert(hs.client_profile_ok(msg,obj))
+    }
+    for name i ["Example.TEST","xn--bcher-kva.example","localhost"] {
+        la msg = hs.build_client_hello({"random":key,"session_id":[],"key_share_pub":key,"server_name":name})
+        assert_eq(hs.parse_client_hello(msg,4,lengde(msg))["server_name"],name)
+    }
+    for name i ["bad.test.","bad_test","127.0.0.999","::bad::"] {
+        la rejected = usann
+        prøv { hs.build_client_hello({"random":key,"session_id":[],"key_share_pub":key,"server_name":name}) }
+        fang (e) { rejected = sann }
+        assert(rejected)
+    }
+    la label = "" i = 0 mens i < 63 { label = label+"a" i = i+1 }
+    assert(hs._dns_sni_ok(label)) assert(ikkje hs._dns_sni_ok(label+"a"))
+    la maxname = label+"."+label+"."+label+"."+builtin.slice(label,0,61)
+    assert_eq(lengde(maxname),253) assert(hs._dns_sni_ok(maxname))
+    assert(ikkje hs._dns_sni_ok(maxname+"a"))
+    // Kjend feil kontekst, PSK som ikkje vart tilbydd, og ukjend SH-extension.
+    for kind i [0,10,13,41,42,4660] {
+        la bad = extension_message(sh,sp,hs._ext(kind,[]))
+        assert(ikkje hs.parse_server_hello(bad,4,lengde(bad))["ok"])
+        check_bad(bad,usann,key)
+    }
+    returner 0
+}
