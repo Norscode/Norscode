@@ -1,0 +1,54 @@
+// Faktiske OS-prosessar: tidsgrense drep skrivaren utan database-close.
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+funksjon _run(exe: tekst,root: tekst,dir: tekst,path: tekst,mode: tekst,timeout: heiltall) -> ordbok_tekst {
+    la env={"M2_DB_PATH":path,"M2_DB_MODE":mode,"NORSCODE_VM_HOSTED":"0","NORSCODE_VM_FAST":"1"}
+    la r=process.køyr_med_grenser(exe,[],root,env,timeout,1073741824,64)
+    la stem=dir+"/"+builtin.slice(path,lengde(dir)+1,lengde(path))+"-"+mode
+    fil_skriv(stem+".stdout",r["stdout"]) fil_skriv(stem+".stderr",r["stderr"])
+    fil_append(dir+"/results.tsv",builtin.slice(path,lengde(dir)+1,lengde(path))+"\t"+mode+"\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(process.veggtid_ms(r))+"\t"+tekst(process.minnetopp_bytes(r))+"\n")
+    returner r
+}
+funksjon _ok(r) { assert(process.ok(r)) assert_eq(r["stderr"],"") }
+funksjon start() -> heiltall {
+    la root=tekst(builtin.system_info()["cwd"])
+    la exe=miljo_hent("M2_DB_EXEC") assert(exe!="")
+    la temp=fs.native_tempområde(root+"/build/m2","db-process-")
+    assert_eq(temp["status"],"created")
+    la dir=root+"/build/m2/"+temp["relative"]
+    skriv("M2 DB process evidence: "+dir+"\n")
+    fil_skriv(dir+"/manifest.tsv","schema\tnorscode-db-process-recovery-v1\nexecutable\t"+exe+"\nexecutable_sha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(exe))+"\nwriter_timeout_ms\t1000\nreader_timeout_ms\t60000\nmemory_bytes\t1073741824\nfd_limit\t64\nretries\t0\npower_loss_claim\tfalse\n")
+    fil_skriv(dir+"/results.tsv","database\tmode\tstatus\texit\twall_ms\tpeak_memory_bytes\n")
+    la round=0
+    mens round<3 {
+        for mode i ["uncommitted","committed","checkpoint","guard"] {
+            la path=dir+"/db-"+tekst(round)+"-"+mode
+            _ok(_run(exe,root,dir,path,"seed",60000))
+            la writer=_run(exe,root,dir,path,mode,1000)
+            hvis mode=="guard" { _ok(writer) assert_eq(writer["stdout"],"GUARD OK\n") }
+            ellers {
+                assert_eq(tekst(writer["exit_code"]),"124")
+                assert_eq(fil_les(path+".ready"),mode)
+                hvis mode=="checkpoint" { assert(builtin.fil_finnes(path+".progress")) }
+            }
+            // Ta vare på filene FØR første recovery skriv om eller slettar dei.
+            for suffix i [".cp",".cp2",".wal"] {
+                hvis builtin.fil_finnes(path+suffix) {
+                    fil_skriv(path+".crash"+suffix,fil_les(path+suffix))
+                    fil_append(dir+"/manifest.tsv","crash_file\t"+builtin.slice(path,lengde(dir)+1,lengde(path))+suffix+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(path+suffix))+"\n")
+                }
+            }
+            la reader="read-one"
+            hvis mode=="committed" { reader="read-two" }
+            hvis mode=="checkpoint" { reader="read-prefix" }
+            _ok(_run(exe,root,dir,path,reader,60000))
+            hvis mode=="uncommitted" eller mode=="guard" {
+                _ok(_run(exe,root,dir,path,"append",60000))
+                _ok(_run(exe,root,dir,path,"read-two",60000))
+            }
+        }
+        round=round+1
+    }
+    fil_append(dir+"/manifest.tsv","accepted_cases\t12\n")
+    skriv("M2 DB subprocess recovery 12/12 OK\n") returner 0
+}

@@ -1,0 +1,102 @@
+# Valfri referanse-interop. Ingen ekstern motor i Norscode sin TLS-bane.
+# Koeyr berre eksplisitt mot lokal test-peer; ikkje del av intern native-port.
+bruk std.tls13_session som tls
+bruk std.native_gap som net
+bruk std.native_sys som sys
+bruk std.x509 som x509
+bruk tests.test_tls_loopback_key_update som io
+
+funksjon establish(s,fd: heiltall) -> boolsk {
+    la rounds = 0
+    mens rounds < 1024 {
+        la result = tls.motta(s,io.read_chunk(fd,4096))
+        hvis lengde(result["ut"]) > 0 { assert_eq(net._tls_fd_skriv(fd,result["ut"]),lengde(result["ut"])) }
+        hvis result["status"] == "feil" {
+            skriv("TLS reference handshake rejected: "+result["feil"]+"\n")
+            returner usann
+        }
+        hvis result["status"] == "ferdig" { returner sann }
+        rounds = rounds+1
+    }
+    kast "TLS reference handshake bound"
+}
+funksjon start() -> heiltall {
+    la dir = miljo_hent("NC_INTEROP_DIR") la mode = miljo_hent("NC_INTEROP_MODE")
+    assert(mode == "client" eller mode == "server")
+    la mutual = miljo_hent("NC_INTEROP_MTLS") == "1"
+    la negative = miljo_hent("NC_INTEROP_NEGATIVE") == "1"
+    la root = x509.pem_til_der(fil_les(dir+"/root.pem"))
+    la leaf = x509.pem_til_der(fil_les(dir+"/leaf.pem"))
+    la key = x509.ed25519_privat_frå_pem(fil_les(dir+"/leaf.key"))
+    assert_eq(key["status"],"ok")
+    la fd = -1 la listener = -1
+    prøv {
+        fd = net.socket_new(sys._flagg("AF_INET"),sys._flagg("SOCK_STREAM"))
+        la s = {}
+        hvis mode == "client" {
+            la port = heltall_fra_tekst(miljo_hent("NC_INTEROP_PORT"))
+            assert_eq(net.socket_connect(fd,"127.0.0.1",port),0)
+            assert_eq(net._pg_nonblock(fd),0)
+            la hostname = hvis negative da "wrong.test" ellers "example.test"
+            la opts = {"priv":net._tls_random32(),"hostname":hostname,"ca_der":root}
+            hvis mutual { opts["client_cert_der"] = leaf opts["client_priv_seed"] = key["seed"] }
+            s = tls.ny_klient(opts)
+            la hello = tls.start(s)
+            assert_eq(net._tls_fd_skriv(fd,hello),lengde(hello))
+            la ok = establish(s,fd)
+            hvis negative {
+                assert(ikkje ok) assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+                skriv("M2 TLS reference wrong hostname rejected OK\n") returner 0
+            }
+            assert(ok) assert(s["peer_verified"])
+            la old = builtin.json_stringify(s["sk_ap"])
+            la update = tls.key_update(s,sann)
+            assert_eq(net._tls_fd_skriv(fd,update),lengde(update))
+            la request = net._nw_tekst_til_liste("GET / HTTP/1.0\r\nHost: example.test\r\n\r\n")
+            assert_eq(net._tls_send_app({"sess":s,"fd":fd},"test:reference",request)["status"],"ok")
+            la text = "" la rounds = 0
+            mens builtin.index_of(text,"HTTP/1.0 200 ok") < 0 og rounds < 1024 {
+                la result = tls.motta_app(s,io.read_chunk(fd,4096))
+                assert(result["status"] != "feil")
+                for m i result["meldingar"] { hvis m["type"] == 23 { text = text+net._nw_liste_til_tekst(m["plaintext"]) } }
+                assert(lengde(text) < 1048576) rounds = rounds+1
+            }
+            assert(builtin.index_of(text,"HTTP/1.0 200 ok") >= 0)
+            assert(builtin.json_stringify(s["sk_ap"]) != old)
+            skriv("M2 TLS reference client authenticated HTTP and KeyUpdate OK\n")
+        } ellers {
+            listener = fd fd = -1
+            assert_eq(net.socket_bind(listener,"127.0.0.1",0),0)
+            assert_eq(net.socket_listen(listener,4),0)
+            fil_skriv(dir+"/ready.port",tekst(net._nw_lokal_port(listener)))
+            fd = net.socket_accept(listener)
+            assert_eq(net._pg_nonblock(fd),0)
+            s = tls.ny_tenar({"priv":net._tls_random32(),"cert_der":leaf,"priv_seed":key["seed"],"require_client_cert":mutual,"client_ca_der":root})
+            la ok = establish(s,fd)
+            hvis negative {
+                assert(ikkje ok) assert_eq(s["fase"],"feil")
+                skriv("M2 TLS reference missing client certificate alert OK\n") returner 0
+            }
+            assert(ok)
+            hvis mutual { assert(s["peer_verified"]) }
+            la payload = [] la rounds = 0
+            mens lengde(payload) < 6 og rounds < 1024 {
+                la result = tls.motta_app(s,io.read_chunk(fd,4096))
+                assert(result["status"] != "feil")
+                for m i result["meldingar"] { hvis m["type"] == 23 { payload = tls._saman(payload,m["plaintext"]) } }
+                rounds = rounds+1
+            }
+            assert_eq(builtin.json_stringify(payload),"[0,1,127,128,254,255]")
+            la update = tls.key_update(s,usann)
+            assert_eq(net._tls_fd_skriv(fd,update),lengde(update))
+            assert_eq(net._tls_send_app({"sess":s,"fd":fd},"test:reference",payload)["status"],"ok")
+            la close = tls.close_notify(s)
+            assert_eq(net._tls_fd_skriv(fd,close),lengde(close))
+            skriv("M2 TLS reference server authenticated binary echo and KeyUpdate OK\n")
+        }
+    } endeleg {
+        hvis fd >= 0 { net.socket_close(fd) }
+        hvis listener >= 0 { net.socket_close(listener) }
+    }
+    returner 0
+}

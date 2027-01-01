@@ -1,0 +1,86 @@
+// Verify completeness of a native gate artifact without rewriting its raw verdict.
+bruk tools.m2_native_gate som native
+bruk tools.m2_runtime_gate som snapshots
+bruk tools.pool_build_evidence som pool_evidence
+funksjon forventet_exit(id: tekst) -> tekst {
+    hvis native.pool_stub_case(id) { returner "not-run" }
+    hvis id == "stack" { returner "42" }
+    hvis id == "gc-oom" eller id == "gc-soft-oom" { returner "199" }
+    returner "0"
+}
+funksjon vurder(table: tekst, expected, verdict, before, after) -> ordbok {
+    la seen = {} la errors = [] la rejected = [] la count = 0
+    la lines = builtin.split(table,"\n")
+    hvis lengde(lines) == 0 eller lines[0] != "area\tbuild_status\tbuild_exit\trun_status\trun_exit\texpected_exit\taccepted" { legg_til(errors,"invalid result header") }
+    la wanted = {} for id i expected { wanted[id] = "yes" }
+    la i = 1
+    mens i < lengde(lines) {
+        la row = lines[i] i = i+1
+        hvis row == "" { fortsett }
+        la fields = builtin.split(row,"\t")
+        hvis lengde(fields) != 7 { legg_til(errors,"invalid result row") fortsett }
+        la id = fields[0]
+        hvis ikkje finnes_nøkkel(wanted,id) { legg_til(errors,"unexpected contract: "+id) fortsett }
+        hvis finnes_nøkkel(seen,id) { legg_til(errors,"duplicate contract: "+id) fortsett }
+        seen[id] = "yes" count = count+1
+        la status_ok = fields[1] == "ferdig" og fields[2] == "0" og fields[3] == "ferdig" og fields[4] == forventet_exit(id)
+        hvis native.pool_stub_case(id) { status_ok = fields[1] == "ferdig" og fields[2] == "1" og fields[3] == "not-run" og fields[4] == "-1" }
+        hvis fields[5] != forventet_exit(id) { legg_til(errors,"wrong expected exit: "+id) }
+        hvis fields[6] != "sann" og fields[6] != "usann" { legg_til(errors,"invalid acceptance: "+id) }
+        hvis fields[6] == "sann" og ikkje status_ok { legg_til(errors,"accepted process failure: "+id) }
+        hvis fields[6] != "sann" { legg_til(rejected,id) }
+    }
+    la missing = [] for id i expected { hvis ikkje finnes_nøkkel(seen,id) { legg_til(missing,id) } }
+    la stable = snapshots.hashar_like(before,after)
+    la metadata_ok = verdict["expected_contracts"] == lengde(expected) og verdict["failed_contracts"] == lengde(rejected) og verdict["source_stable"] == stable
+    la complete = lengde(expected) > 0 og count == lengde(expected) og lengde(missing) == 0 og lengde(errors) == 0
+    la accepted = complete og stable og metadata_ok og lengde(rejected) == 0 og verdict["accepted"] == sann
+    returner {"expected":lengde(expected),"recorded":count,"missing":missing,"rejected":rejected,"errors":errors,"complete":complete,"source_stable":stable,"metadata_consistent":metadata_ok,"accepted":accepted}
+}
+funksjon les_snapshot(path: tekst) -> ordbok_tekst {
+    la values = {} la lines = builtin.split(fil_les(path),"\n")
+    assert_eq(lines[0],"path\tsha256")
+    la i = 1
+    mens i < lengde(lines) {
+        la line = lines[i] i = i+1 hvis line == "" { fortsett }
+        la fields = builtin.split(line,"\t") assert_eq(lengde(fields),2)
+        assert(ikkje finnes_nøkkel(values,fields[0])) values[fields[0]] = fields[1]
+    }
+    returner values
+}
+funksjon start() -> heiltall {
+    la dir = miljo_hent("NC_NATIVE_EVIDENCE")
+    hvis ikkje builtin.starts_with(dir,"/") { skriv("explicit absolute NC_NATIVE_EVIDENCE required\n") returner 2 }
+    la manifest = {}
+    for line i builtin.split(fil_les(dir+"/manifest.tsv"),"\n") {
+        hvis line == "" { fortsett } la fields = builtin.split(line,"\t")
+        assert_eq(lengde(fields),2) assert(ikkje finnes_nøkkel(manifest,fields[0])) manifest[fields[0]] = fields[1]
+    }
+    la expected = []
+    for id i native.kontraktar() { hvis native.vald(id,manifest["selected_area"]) { legg_til(expected,id) } }
+    assert_eq(tekst(lengde(expected)),manifest["expected_contracts"])
+    la result = vurder(fil_les(dir+"/results.tsv"),expected,builtin.json_parse_raw(fil_les(dir+"/verdict.json")),les_snapshot(dir+"/sources-before.tsv"),les_snapshot(dir+"/sources-after.tsv"))
+    hvis result["complete"] {
+        for id i expected {
+            for suffix i [".build.stdout",".build.stderr",".run.stdout",".run.stderr"] {
+                hvis ikkje fil_finnes(dir+"/"+id+suffix) {
+                    legg_til(result["errors"],"missing raw log: "+id+suffix)
+                    result["complete"] = usann result["accepted"] = usann
+                }
+            }
+        }
+        hvis finnes_nøkkel(manifest,"pool_evidence") {
+            assert_eq(manifest["pool_evidence"],"required-v1")
+            la before = les_snapshot(dir+"/sources-before.tsv")
+            for id i expected {
+                hvis native.pool_case(id) og ikkje pool_evidence.valid(dir+"/"+id+".pool-evidence",hvis native.pool_stub_case(id) da "rejected" ellers "built",before) {
+                    legg_til(result["errors"],"invalid pool evidence: "+id)
+                    result["complete"] = usann result["accepted"] = usann
+                }
+            }
+        }
+    }
+    fil_skriv(dir+"/summary.json",builtin.json_stringify(result))
+    skriv("Native contracts: "+tekst(result["recorded"])+"/"+tekst(result["expected"])+" complete="+tekst(result["complete"])+" accepted="+tekst(result["accepted"])+"\n")
+    hvis ikkje result["accepted"] { returner 1 } returner 0
+}

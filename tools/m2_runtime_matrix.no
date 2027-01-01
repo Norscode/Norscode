@@ -1,0 +1,81 @@
+// One sequential matrix, fresh bounded controller per area. Never retry/promote.
+bruk tools.m2_runtime_gate som gate
+bruk tools.m2_runtime_summary som summary
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+funksjon manifest(text: tekst) -> ordbok {
+    la result = {}
+    for line i builtin.split(text,"\n") {
+        hvis line == "" { fortsett }
+        la f = builtin.split(line,"\t") assert_eq(lengde(f),2)
+        assert(ikkje finnes_nøkkel(result,f[0])) result[f[0]] = f[1]
+    }
+    returner result
+}
+funksjon child_path(root: tekst, output: tekst) -> tekst {
+    la path = ""
+    for line i builtin.split(output,"\n") {
+        hvis builtin.starts_with(line,"M2-bevis: ") {
+            assert_eq(path,"")
+            la end = builtin.index_of(line," VM_HOSTED=") assert(end > 10)
+            path = builtin.slice(line,10,end)
+        }
+    }
+    assert(builtin.starts_with(path,root+"/build/m2/runtime-"))
+    assert(ikkje builtin.contains(path,"/../")) returner path
+}
+funksjon start() -> heiltall {
+    la root = gate.env("NORSCODE_ROOT") hvis root == "" { root = tekst(builtin.system_info()["cwd"]) }
+    la cli = gate.env("NC_NATIVE") hvis cli == "" { cli = root+"/bin/nc" }
+    assert(builtin.starts_with(cli,"/") og fil_finnes(cli))
+    la selection = gate.vel_område(gate.env("NORSCODE_M2_AREA"),gate.env("NORSCODE_M2_RUNTIME_AREA"))
+    assert_eq(selection["status"],"ok") assert_eq(selection["area"],"")
+    la fast = gate.env("NC_TEST_VM_FAST") hvis fast == "" { fast = "1" }
+    la hosted = gate.env("NORSCODE_M2_VM_HOSTED") hvis hosted == "" { hosted = "0" }
+    assert(hosted == "0" eller hosted == "1")
+    la limits = gate.grenser(fast,gate.env("NORSCODE_M2_TEST_TIMEOUT_SECONDS"),gate.env("NORSCODE_M2_TIMEOUT_MS"))
+    assert_eq(limits["status"],"ok")
+    fs.native_lag_mappe(root,"build/m2")
+    la tmp = fs.native_tempområde(root+"/build/m2","runtime-matrix-") assert_eq(tmp["status"],"created")
+    la out = root+"/build/m2/"+tmp["relative"]
+    la info = builtin.system_info()
+    la meta = "schema\tnorscode-m2-contracts-v2\nscope\tselected-contracts-only\ncontroller_strategy\tisolated-area-v1\nselected_area\t\narea_selector\tall\nvm_hosted\t"+hosted+
+        "\nsystem\t"+tekst(info["system"])+"\nmachine\t"+tekst(info["machine"])+"\nrequested_vm_fast\t"+fast+"\nncb_binary\t0\ncache\t0\nprofile\t"+limits["profile"]+
+        "\ntest_timeout_seconds\t"+limits["test_seconds"]+"\npure_test_timeout_seconds\t"+limits["test_seconds"]+"\nouter_timeout_ms\t"+limits["outer_ms"]+
+        "\ntest_timeout_origin\t"+limits["test_origin"]+"\narea_timeout_origin\t"+limits["outer_origin"]+"\nstarted_ms\t"+tekst(builtin.tid_ms())+
+        "\ncontroller_path\t"+cli+"\ncontroller_sha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(cli))+
+        "\nmatrix_sha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(root+"/tools/m2_runtime_matrix.no"))+"\n"
+    fil_skriv(out+"/manifest.tsv",meta)
+    fil_skriv(out+"/results.tsv","area\tstatus\texit\texpected_tests\taccepted\twall_ms\tsource_stable\n")
+    fil_skriv(out+"/children.tsv","area\tdirectory\n")
+    skriv("M2-bevis: "+out+" VM_HOSTED="+hosted+"\n")
+    for id i gate.område() {
+        skriv("[M2 matrix] "+id+"\n")
+        la env = {"NORSCODE_ROOT":root,"NORSCODE_CMD":"","NORSCODE_FILE":"","NORSCODE_VM_FAST":"1",
+            "NC_NATIVE":cli,"NORSCODE_M2_AREA":id,"NORSCODE_M2_RUNTIME_AREA":"","NORSCODE_M2_VM_HOSTED":hosted,"NC_TEST_VM_FAST":fast}
+        la r = process.køyr(cli,["run","tools/m2_runtime_gate.no"],root,env,heltall_fra_tekst(limits["outer_ms"])+60000)
+        fil_skriv(out+"/"+id+".controller.json",builtin.json_stringify(r))
+        la ok = usann
+        prøv {
+            assert(process.ok(r) og r["stderr"] == "")
+            la dir = child_path(root,tekst(r["stdout"]))
+            la child_meta = manifest(fil_les(dir+"/manifest.tsv"))
+            for key i ["vm_hosted","requested_vm_fast","test_timeout_seconds","outer_timeout_ms","profile"] { assert_eq(child_meta[key],manifest(meta)[key]) }
+            assert_eq(child_meta["selected_area"],id)
+            la rows = fil_les(dir+"/results.tsv") assert(summary.vurder(rows,id,child_meta)["accepted"])
+            for suffix i [".stdout.log",".stderr.log",".hashes-before.tsv",".hashes-after.tsv"] {
+                fil_skriv(out+"/"+id+suffix,fil_les(dir+"/"+id+suffix))
+            }
+            fil_skriv(out+"/"+id+".manifest.tsv",fil_les(dir+"/manifest.tsv"))
+            fil_skriv(out+"/"+id+".results.tsv",rows)
+            fil_append(out+"/children.tsv",id+"\t"+dir+"\n")
+            la lines = builtin.split(rows,"\n") assert_eq(lengde(lines),3)
+            fil_append(out+"/results.tsv",lines[1]+"\n") ok = sann
+        } fang (e) { skriv("[M2 matrix] rejected "+id+": "+tekst(e)+"\n") }
+        hvis ikkje ok {
+            fil_append(out+"/manifest.tsv","finished_ms\t"+tekst(builtin.tid_ms())+"\nfailed_areas\t1\n") returner 1
+        }
+        skriv("[M2 matrix] "+id+" accepted=sann\n")
+    }
+    fil_append(out+"/manifest.tsv","finished_ms\t"+tekst(builtin.tid_ms())+"\nfailed_areas\t0\n") returner 0
+}

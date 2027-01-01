@@ -1,0 +1,13 @@
+# M2 – pthread i ordinær Mach-O-codegen
+
+2026-10-30: `thread_spawn` og `thread_join` får macOS-spesifikke ruter til `std.native_gap.thread_spawn_pthread` og `thread_join_pthread`. Ruting og reachability bruker samme mål. Den eksisterende Linux-batchplanen nullstiller målvalget til Linux, slik at et tidligere macOS-bygg ikke trekker inn pthread-rutene. Linux beholder eksisterende ARM64-rutesett og clone-implementasjon; ingen ny Linux-pthread-backend er innført.
+
+Tre private hooks senkes til rå AAPCS64-kall: spawn, join og monoton millisekundklokke. Den ordinære fragmentbaserte Mach-O-lenkeren legger inn pthread-kjernen og en PC-relativ importbase først når slike kall finnes. DATA-avstanden lappes etter endelig kodelengde. Syv eksplisitte libSystem-importer skrives med eksisterende strøm-/signaturrute. Ingen samlet kodekopi, dlsym, valgfri dylib eller ekstra byggspråk er innført. Private hooks avvises på andre mål; batchlinkerne har ikke fått macOS-pthread-støtte.
+
+`std.runtime.pthread_contract` validerer ABI, operasjon, argumentmappe, størrelse, tellere og timeout før OS-kall. Adapteren tillater 64 KiB–1 GiB stakk, inntil 2147483647 inkrementer, inntil 86400000 condition-ventesteg og timeout fra -1 til 2147483647 ms. Stakkstørrelsen rundes opp til Darwin-sider på 16 KiB. Den rå callback-kontrakten og dens begrensninger er beskrevet i [pthread-kjernen](M2_PTHREAD_PRIMITIVES.md).
+
+Alle NcVal-tabeller ligger hos eiertråden. Descriptors og rå celler ligger i eksisterende arena. Et håndtak bindes til faktisk pthread-ID, og feil ID avvises før OS-join. Done leses med acquire; venting gjentas etter tidlig/spuriøs ulock-vekking og sammenlignes med en absolutt frist basert på `CLOCK_MONOTONIC_RAW`. Timeout beholder håndtaket. Først etter vellykket pthread_join fjernes håndtaket og descriptoren legges i en gjenbruksliste. Feil under create returnerer descriptoren; join-feil beholder den. Arenaens historiske atom-/condition-celler er ikke redesignet her.
+
+Svar fra vellykket native spawn/join/timeout merkes `backend=pthread`. Den nye fixturen krever dette, slik at grønn VM-fallback ikke kan godkjennes som OS-trådbevis. Brukerfunksjoner i CLI-VM-en beholder sin eksisterende M:1-mekanisme; direkte AOT-spawn er fortsatt begrenset til de tre rå `thread.*`-primitivene. OS-poolen for AOT-brukercallbacks er en separat eksisterende byggvei.
+
+[Attestasjonen](attestations/m2-pthread-abi-2026-10-30/README.md) samler rålogger, kvalifiseringsresultater og hasher. Ingen seed er promotert. Selv en CLI uten rapporterte stubber lukker ikke hele M2: øvrig runtime-matrise, bootstrap-/releaseporter og TLS-sluttkrav må fortsatt kvalifiseres.

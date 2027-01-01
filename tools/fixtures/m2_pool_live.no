@@ -1,0 +1,153 @@
+bruk std.runtime.worker_pool_driver som driver
+bruk std.runtime.worker_pool_os som os
+bruk tools.fixtures.m2_worker_task som tasks
+funksjon alpha(values) { returner tasks.user_task(values) }
+funksjon beta(values) { la out = tasks.user_task(values) out[0] = out[0]+1000 returner out }
+funksjon live(values) {
+    la config = values[0]
+    hvis values[1] == 3 {
+        assert_eq(os.release(config,0),1)
+        la lease = os.acquire(config)
+        assert_eq(lease,2147483647)
+        assert_eq(os.acquire(config),0)
+        assert_eq(os.release(config,lease-1),1)
+        assert_eq(os.release(config,-1),1)
+        assert_eq(os.release(config,lease),0)
+        assert_eq(os.release(config,lease),1)
+        assert_eq(os.acquire(config),0)
+        skriv("Norscode pool owner retirement OK\n")
+        returner [42,0]
+    }
+    hvis values[1] == 2 {
+        assert_eq(os.monotonic_ms(config),0)
+        assert_eq(os.monotonic_ms(config),0)
+        assert_eq(os.monotonic_ms(config),1)
+        la d = {"config":config,"now":0}
+        assert_eq(driver.now(d),1099511627776)
+        assert_eq(driver.now(d),18446744073709)
+        skriv("Norscode pool clock vectors OK\n")
+        returner [42,0]
+    }
+    // Reell OS-klokke skal gå framover og bruke ein annan epoke enn Unix-tid.
+    la clock_start = os.monotonic_ms(config)
+    la clock_end = clock_start
+    mens clock_end < clock_start+20 { clock_end = os.monotonic_ms(config) }
+    assert(clock_end >= clock_start+20)
+    assert(clock_end < builtin.tid_ms())
+    // Feil register skal avvisast før OS-start, også når neste start er injisert feil.
+    for callbacks i [["__main__.beta","__main__.alpha"],["__main__.alpha"],["__main__.alpha","__main__.missing"]] {
+        la rejected = usann
+        prøv { driver.ny(config,"wrong-registry",callbacks) }
+        fang (e) { rejected = builtin.index_of(tekst(e),"registry mismatch") >= 0 }
+        assert(rejected)
+    }
+    hvis values[1] == 1 {
+        la failed = usann
+        prøv { driver.ny(config,"startup-failure",["__main__.alpha","__main__.beta"]) }
+        fang (e) { failed = sann }
+        assert(failed)
+        la retry_lease = os.acquire(config)
+        assert_eq(retry_lease,2) assert_eq(os.release(config,retry_lease),0)
+        skriv("Norscode pool startup cleanup OK\n")
+        returner [42,1]
+    }
+    la cycle = 0 la previous = null
+    mens cycle < 2 {
+        la d = driver.ny(config,"live-"+tekst(cycle),["__main__.alpha","__main__.beta"])
+        assert_eq(d["owner_lease"],cycle+1)
+        hvis previous != null {
+            assert_eq(driver.shutdown(previous,sann)["status"],"closed")
+            assert_eq(driver.pump(previous),0)
+            assert_eq(os.release(config,previous["owner_lease"]),1)
+        }
+        assert_eq(os.release(config,d["owner_lease"]),1) // kan ikkje frigje levande arbeidarar
+        la rejected = usann
+        prøv { driver.ny(config,"overlap",["__main__.alpha","__main__.beta"]) }
+        fang (e) { rejected = builtin.index_of(tekst(e),"already owned") >= 0 }
+        assert(rejected)
+        la before = os.monotonic_ms(config)
+        la current = driver.now(d)
+        assert(current >= before) assert(current <= os.monotonic_ms(config))
+        assert(d["ids"][0] != d["ids"][1])
+        assert(d["ids"][0] != os.self_id(config)) assert(d["ids"][1] != os.self_id(config))
+        la handles = [] la i = 0
+        mens i < 24 {
+            la callback = hvis i%2 == 0 da "__main__.alpha" ellers "__main__.beta"
+            la r = driver.submit(d,callback,[100+i,i%3,0,1099511627776,-1099511627777,0],0)
+            assert_eq(r["status"],"queued") legg_til(handles,r["task_handle"]) i = i+1
+        }
+        assert_eq(driver.submit(d,"missing",[1],0)["status"],"error")
+        assert_eq(driver.submit(d,"__main__.alpha",[1],0)["status"],"error")
+        assert_eq(driver.cancel(d,handles[23])["status"],"cancelled")
+        assert_eq(driver.release(d,handles[23])["status"],"finished")
+        la replacement = driver.submit(d,"__main__.beta",[777,0,0,1099511627776,-1099511627777,0],0)["task_handle"]
+        assert(replacement != handles[23])
+        assert_eq(driver.status(d,handles[23])["status"],"error")
+        driver.pump(d)
+        // Koordinatoren eig claimen til han har validert transportkvitteringa.
+        assert_eq(driver.cancel(d,handles[0])["status"],"running")
+        assert_eq(driver.release(d,handles[0])["status"],"error")
+        assert_eq(driver.wait(d,replacement,0)["status"],"timeout")
+        // Steng medan to claims og resten av full kø framleis er eigde.
+        assert_eq(driver.shutdown(d,usann)["status"],"closed")
+        assert_eq(driver.shutdown(d,sann)["status"],"closed")
+        assert_eq(driver.pump(d),0)
+        assert_eq(driver.submit(d,"__main__.alpha",[1],0)["status"],"error")
+        assert_eq(driver.wait(d,handles[0],10000)["status"],"cancelled")
+        i = 1
+        mens i < 23 {
+            la r = driver.wait(d,handles[i],10000)
+            hvis i%3 == 0 {
+                assert_eq(r["status"],"finished")
+                la extra = hvis i%2 == 1 da 1000 ellers 0
+                assert_eq(r["value"][0],110+i+extra)
+                assert_eq(r["value"][3],1099511627776) assert_eq(r["value"][4],-1099511627777)
+            } ellers {
+                assert_eq(r["status"],"error") assert_eq(r["error_code"],1)
+                hvis i%3 == 1 { assert_eq(r["error_detail"][0],117+i) assert_eq(r["error_detail"][2],1234) }
+                ellers { assert_eq(lengde(r["error_detail"]),0) }
+            }
+            i = i+1
+        }
+        assert_eq(driver.wait(d,replacement,10000)["value"][0],1787)
+        assert_eq(driver.shutdown(d,usann)["status"],"closed")
+        assert_eq(d["completed"],24)
+        assert_eq(driver.destroy(d)["status"],"error")
+        i = 0
+        mens i < 23 { assert_eq(driver.release(d,handles[i])["status"],"finished") i = i+1 }
+        assert_eq(driver.release(d,replacement)["status"],"finished")
+        assert_eq(driver.destroy(d)["status"],"finished")
+        previous = d
+        cycle = cycle+1
+    }
+    // Frist før validert fullføring: slot/worker må haldast til kvitteringa.
+    la d = driver.ny(config,"live-shutdown",["__main__.alpha","__main__.beta"])
+    la deadline = driver.now(d)+1000
+    la timed = driver.submit(d,"__main__.alpha",[9,0,0,1099511627776,-1099511627777,0],deadline)["task_handle"]
+    driver.pump(d)
+    assert(d["claims"][0] != null)
+    mens driver.now(d) < deadline { }
+    assert_eq(driver.status(d,timed)["status"],"running")
+    assert_eq(driver.release(d,timed)["status"],"error")
+    assert_eq(driver.wait(d,timed,10000)["status"],"timeout")
+    assert_eq(lengde(driver.status(d,timed)["value"]),0)
+    la pending = [] la i = 0
+    mens i < 8 {
+        legg_til(pending,driver.submit(d,"__main__.alpha",[200+i,0,0,1099511627776,-1099511627777,0],0)["task_handle"])
+        i = i+1
+    }
+    driver.pump(d)
+    assert_eq(driver.shutdown(d,sann)["status"],"closed")
+    assert_eq(d["completed"],3)
+    i = 0
+    mens i < 8 {
+        la status = driver.status(d,pending[i])["status"]
+        hvis i < 2 { assert_eq(status,"finished") } ellers { assert_eq(status,"cancelled") }
+        assert_eq(driver.release(d,pending[i])["status"],"finished") i = i+1
+    }
+    driver.release(d,timed)
+    assert_eq(driver.destroy(d)["status"],"finished")
+    skriv("Norscode live pool driver OK\n")
+    returner [42,6]
+}
+funksjon start() -> heiltall { returner 0 }

@@ -1,0 +1,87 @@
+// Diagnostisk replay av ein eksisterande GC-kandidat; byggjer/promoterer ikkje.
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+
+funksjon env(name) {
+    prøv { returner miljo_hent(name) } fang (e) { returner "" }
+    returner ""
+}
+funksjon number(raw, fallback, maximum) {
+    hvis raw == "" { returner fallback }
+    la value = 0
+    for digit i raw {
+        la code = builtin.char_code(digit)
+        hvis code < 48 eller code > 57 { returner -1 }
+        value = value*10+code-48
+        hvis value > maximum { returner -1 }
+    }
+    hvis value < 1 eller value > maximum eller tekst(value) != raw { returner -1 }
+    returner value
+}
+funksjon elapsed_ms(metrics) {
+    la found = -1
+    for row i builtin.split(metrics,"\n") {
+        la cells = builtin.split(row,"\t")
+        hvis lengde(cells) == 2 og cells[0] == "elapsed_ms" {
+            hvis found != -1 { returner -1 }
+            found = number(cells[1],-1,89999)
+            hvis found == -1 { returner -1 }
+        }
+    }
+    returner found
+}
+funksjon outcome(result, metrics) {
+    hvis result["status"] == "timeout" { returner "incomplete" }
+    hvis result["status"] != "ferdig" { returner "process-error" }
+    hvis tekst(result["exit_code"]) != "0" { returner "observed-failure" }
+    hvis result["stdout"] != "M2 native timed mixed GC 60 seconds OK\n" eller result["stderr"] != "" eller elapsed_ms(metrics) < 60000 { returner "invalid-result" }
+    returner "completed"
+}
+funksjon exit_status(failures, incomplete) {
+    hvis failures > 0 { returner 1 }
+    hvis incomplete > 0 { returner 2 }
+    returner 0
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la binary = env("NC_M2_GC_REPLAY_BIN")
+    la count = number(env("NC_M2_GC_REPLAY_COUNT"),4,16)
+    la timeout = number(env("NC_M2_GC_REPLAY_TIMEOUT_MS"),2000,90000)
+    hvis count < 1 eller timeout < 1 eller ikkje builtin.starts_with(binary,root+"/build/m2/") eller ikkje fil_finnes(binary) { skriv("GC replay: krev eksisterande kandidat under build/m2 og gyldige grenser\n") returner 2 }
+    fs.native_lag_mappe(root,"build/m2")
+    la temp = fs.native_tempområde(root+"/build/m2","gc-replay-")
+    hvis temp["status"] != "created" { returner 2 }
+    la output = root+"/build/m2/"+tekst(temp["relative"])
+    la metric = env("NC_M2_GC_REPLAY_METRICS")
+    hvis metric == "" { metric = output+"/payload.metrics.tsv" }
+    // Eksplisitt sti bevarer allokeringsfasen i eit tidlegare feilløp.
+    hvis ikkje builtin.starts_with(metric,root+"/build/m2/") eller builtin.index_of(metric,"/../") >= 0 { returner 2 }
+    fil_skriv(output+"/manifest.tsv","schema\tnorscode-gc-replay-v1\nscope\texisting-binary-diagnostic-only\nbinary\t"+binary+"\nbinary_sha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(binary))+"\nmetrics_path\t"+metric+"\ncount\t"+tekst(count)+"\ntimeout_ms\t"+tekst(timeout)+"\nrequested_memory_bytes\t536870912\n")
+    // Bevar gamle filer før det eksplisitte måleområdet blir brukt på nytt.
+    for suffix i ["",".progress.tsv",".failure.tsv"] {
+        hvis fil_finnes(metric+suffix) { fil_skriv(output+"/before"+suffix,fil_les(metric+suffix)) }
+    }
+    skriv("GC replay-bevis: "+output+"\n")
+    fil_skriv(output+"/results.tsv","attempt\toutcome\tstatus\texit\twall_ms\tpeak_memory_bytes\n")
+    la failures = 0 la incomplete = 0 la i = 0
+    mens i < count {
+        for suffix i ["",".progress.tsv",".failure.tsv"] { fil_skriv(metric+suffix,"") }
+        la result = process.køyr_med_grenser(binary,[],root,{"NORSCODE_GC_ALLOC":"1","NORSCODE_M2_OOM_PROBE":"native-arm64-timed-mixed-v1","NORSCODE_M2_GC_METRICS":metric,"NORSCODE_ROOT":root,"NORSCODE_ENABLE_EXEC_PROSESS":"1","NORSCODE_VM_HOSTED":"0","NORSCODE_VM_FAST":"1","NC_BUILTIN_REPORT":"1","NC_BUILTIN_KVITLISTE":"","NORSCODE_REQUIRE_BINARY_FILESYSTEM_LIVE":"1","NC_GC_HEAP_MIB":"128"},timeout,536870912,32)
+        la prefix = output+"/attempt-"+tekst(i)
+        fil_skriv(prefix+".stdout",result["stdout"]) fil_skriv(prefix+".stderr",result["stderr"])
+        la metrics = ""
+        for suffix i ["",".progress.tsv",".failure.tsv"] {
+            hvis fil_finnes(metric+suffix) {
+                la data = fil_les(metric+suffix)
+                fil_skriv(prefix+".metrics"+suffix,data)
+                hvis suffix == "" { metrics = data }
+            }
+        }
+        la label = outcome(result,metrics)
+        hvis label == "incomplete" { incomplete = incomplete+1 } ellers hvis label != "completed" { failures = failures+1 }
+        fil_append(output+"/results.tsv",tekst(i)+"\t"+label+"\t"+result["status"]+"\t"+tekst(result["exit_code"])+"\t"+tekst(process.veggtid_ms(result))+"\t"+tekst(process.minnetopp_bytes(result))+"\n")
+        skriv("GC replay "+tekst(i)+": "+label+"\n") i = i+1
+    }
+    fil_append(output+"/manifest.tsv","failures\t"+tekst(failures)+"\nincomplete\t"+tekst(incomplete)+"\n")
+    returner exit_status(failures,incomplete)
+}

@@ -1,0 +1,68 @@
+// Native macOS ARM64 regression: repeated large reads, fixed edges and safe OOM.
+bruk tools.process_runner som process
+bruk tools.m2_runtime_gate som gate
+bruk std.runtime_filesystem som fs
+bruk selfhost.native_execution.codegen_prebuilt som codegen
+bruk selfhost.native_execution.native_report_gate som report
+funksjon snapshot(root: tekst, cli: tekst, manifest: tekst) -> ordbok {
+    returner {"codegen_source":codegen.srchash(root,"macos-arm64"),"codegen_dependencies":codegen.depshash(root,"macos-arm64"),
+        "cli":codegen.sha256_fil(cli),"qualified_manifest":codegen.sha256_fil(manifest),
+        "fixture":codegen.sha256_fil(root+"/tools/fixtures/m2_binary_buffers.no"),"gate":codegen.sha256_fil(root+"/tools/m2_binary_buffer_gate.no")}
+}
+funksjon record(out: tekst, id: tekst, result, accepted: boolsk) {
+    fil_skriv(out+"/"+id+".process.json",builtin.json_stringify(result))
+    fil_skriv(out+"/"+id+".stdout",result["stdout"]) fil_skriv(out+"/"+id+".stderr",result["stderr"])
+    fil_append(out+"/results.tsv",id+"\t"+tekst(result["status"])+"\t"+tekst(result["exit_code"])+"\t"+tekst(accepted)+"\n")
+    hvis ikkje accepted {
+        fil_skriv(out+"/verdict.json",builtin.json_stringify({"accepted":usann,"failed_stage":id}))
+        kast "binary buffer qualification failed: "+id
+    }
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la cli = miljo_hent("NC_CLI_CANDIDATE") la manifest = miljo_hent("NORSCODE_CODEGEN_MANIFEST")
+    hvis ikkje builtin.starts_with(cli,"/") eller ikkje fil_finnes(cli) eller ikkje builtin.starts_with(manifest,"/") { returner 2 }
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { skriv("binary buffer gate requires macOS ARM64\n") returner 2 }
+    la selected = codegen.vel_kandidat(root,manifest,"macos-arm64","macos-arm64") assert_eq(selected["status"],"ok")
+    la tmp = fs.native_tempområde(root+"/build/m2","binary-buffers-") assert_eq(tmp["status"],"created")
+    la out = root+"/build/m2/"+tmp["relative"]
+    skriv("Binary buffers: "+out+"\n")
+    fil_skriv(out+"/results.tsv","case\tstatus\texit\taccepted\n")
+    fil_skriv(out+"/verdict.json",builtin.json_stringify({"accepted":usann,"failed_stage":"incomplete"}))
+    la before = snapshot(root,cli,manifest) gate.skriv_snapshot(out+"/hashes-before.tsv",before)
+    la block = [] la i = 0
+    mens i < 65536 { legg_til(block,i%256) i = i+1 }
+    la input = out+"/input.bin" fil_skriv_binær(input,[])
+    i = 0 mens i < 256 { builtin.fil_append_binær(input,block) i = i+1 }
+    builtin.fil_append_binær(input,[42])
+    la data = builtin.fil_les_binær(input) assert_eq(lengde(data),16777217)
+    la expected = builtin.sha256_bytes(data) data = null
+    fil_skriv(out+"/input.sha256",expected+"\n")
+    la ncb = out+"/probe.ncb.json"
+    la env = {"NORSCODE_ROOT":root,"NORSCODE_CMD":"","NORSCODE_FILE":"","NORSCODE_VM_FAST":"1","NORSCODE_VM_HOSTED":"0","NORSCODE_NCB_BINARY":"0",
+        "NC_BUILTIN_REPORT":"1","NC_BUILTIN_KVITLISTE":"","NC_M2_BUFFER_INPUT":input,"NC_M2_BUFFER_SHA256":expected,"NC_M2_BUFFER_PREFIX":out+"/edge-"}
+    la prepared = process.køyr(cli,["compile","tools/fixtures/m2_binary_buffers.no","-o",ncb],root,env,300000)
+    record(out,"prepare",prepared,process.ok(prepared) og prepared["stderr"] == "" og fil_finnes(ncb))
+    fil_skriv(out+"/input-ncb.sha256",codegen.sha256_fil(ncb)+"\n")
+    for item i [["gc-default","1","","reuse","64","0"],["edges","1","","edges","1","0"],
+        ["small-oom","1","128","reuse","64","199"],["gc-off","0","","reuse","1","0"]] {
+        la id = item[0] env["NORSCODE_GC_ALLOC"] = item[1] env["NC_GC_HEAP_MIB"] = item[2]
+        env["NC_M2_BUFFER_MODE"] = item[3] env["NC_M2_BUFFER_ROUNDS"] = item[4]
+        env["NC_INPUT"] = ncb env["NC_OUTPUT"] = out+"/"+id
+        la built = process.køyr(selected["sti"],[],root,env,300000)
+        record(out,id+"-build",built,process.ok(built) og built["stderr"] == "" og report.inspect(built["stdout"])["status"] == "ok" og fil_finnes(env["NC_OUTPUT"]))
+        assert(builtin.fil_sett_kjorbar(env["NC_OUTPUT"]))
+        la run = process.køyr(env["NC_OUTPUT"],[],root,env,90000)
+        la stdout = "M2 binary buffer reuse OK\n" la stderr = ""
+        hvis id == "edges" { stdout = "M2 binary buffer edges 13/13 OK\n" }
+        hvis id == "small-oom" { stdout = "" stderr = "norscode: GC-heap full (arm64) - avsluttar (exit 199)\n" }
+        record(out,id+"-run",run,run["status"] == "ferdig" og tekst(run["exit_code"]) == item[5] og run["stdout"] == stdout og run["stderr"] == stderr)
+    }
+    assert_eq(codegen.sha256_fil(input),expected)
+    la after = snapshot(root,cli,manifest) gate.skriv_snapshot(out+"/hashes-after.tsv",after)
+    la stable = gate.hashar_like(before,after)
+    fil_skriv(out+"/verdict.json",builtin.json_stringify({"accepted":stable,"source_stable":stable,"cases":4,"large_hash_checks":65,"edge_cases":13,
+        "input_bytes":16777217,"small_heap_mib":128,"scope":"macOS ARM64 native buffers only"}))
+    assert(stable) skriv("M2 binary buffer qualification 4/4 OK\n") returner 0
+}

@@ -1,0 +1,101 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.chacha20_poly1305 som chacha
+bruk std.aes_gcm som aes
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+bruk tests.test_tls_after_finished som fixture
+funksjon key(n: heiltall) -> liste_heiltall {
+    la out: liste_heiltall = [] la i = 0
+    mens i < n { legg_til(out,i) i = i+1 } returner out
+}
+// Testbyggar som med vilje omgaa sendarens innhaldskontroll.
+funksjon sealed(k, iv, inner, aes_mode: boolsk) -> liste_heiltall {
+    la n = lengde(inner)+16
+    la header: liste_heiltall = [23,3,3,(n >> 8) & 255,n & 255]
+    la result = {}
+    hvis aes_mode { result = aes.aes128_gcm_seal(k,rec._nonce(iv,0),header,inner) }
+    ellers { result = chacha.krypter(k,rec._nonce(iv,0),inner,header) }
+    returner tls._saman(tls._saman(header,rec._liste(result["ciphertext"])),rec._liste(result["tag"]))
+}
+funksjon opened(k, iv, wire, aes_mode: boolsk) -> ordbok {
+    hvis aes_mode { returner rec.dekrypter_post_aesgcm(k,iv,0,wire) }
+    returner rec.dekrypter_post(k,iv,0,wire)
+}
+funksjon start() -> heiltall {
+    for header i [[22,3,3,64,1],[21,3,3,64,1],[20,3,3,64,1],[23,3,3,65,1],[19,3,3,0,1],[24,3,3,0,1],[22,3,3,0,0],[23,3,3,0,16]] {
+        assert(tls._split_records(header)["feil"] != "")
+        la s = {"rolle":"klient","fase":"vent_sh","inbuf":[],"peer_verified":sann}
+        assert_eq(tls.motta(s,header)["status"],"feil")
+        assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+        assert_eq(lengde(s["inbuf"]),0)
+    }
+    for header i [[22,3,3,64,0],[23,3,3,65,0]] {
+        la split = tls._split_records(header)
+        assert_eq(split["feil"],"") assert_eq(lengde(split["rest"]),5)
+    }
+    la iv = key(12)
+    for aes_mode i [usann,sann] {
+        la k = key(32) hvis aes_mode { k = key(16) }
+        for inner i [[22],[22,0,0],[21],[21,0,0],[0,0,0]] {
+            la result = opened(k,iv,sealed(k,iv,inner,aes_mode),aes_mode)
+            assert_eq(result["status"],"feil") assert_eq(lengde(result["plaintext"]),0)
+        }
+        for inner i [[23],[23,0,0],[7,22],[1,0,21]] {
+            la result = opened(k,iv,sealed(k,iv,inner,aes_mode),aes_mode)
+            assert_eq(result["status"],"ok")
+            hvis inner[0] == 23 { assert_eq(lengde(result["plaintext"]),0) }
+        }
+        for kind i [21,22] {
+            la rejected = usann
+            prøv {
+                hvis aes_mode { rec.krypter_post_aesgcm(k,iv,0,kind,[]) }
+                ellers { rec.krypter_post(k,iv,0,kind,[]) }
+            } fang (e) { rejected = sann }
+            assert(rejected)
+        }
+    }
+    skriv("M2 TLS record content and framing rules OK\n")
+    returner 0
+}
+funksjon failed(s, result) {
+    assert_eq(result["status"],"feil") assert_eq(s["fase"],"feil")
+    assert(ikkje s["peer_verified"]) assert_eq(lengde(s["inbuf"]),0)
+}
+funksjon live() -> heiltall {
+    la rootseed = key(32) la ss = key(32) ss[0] = 70
+    la cs = key(32) cs[0] = 80
+    la root = ca.cert("Root","Root",ca.ca(-1,sann),[],ed.public_key(rootseed),rootseed)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),rootseed)
+    for mode i [0,1,2,3,4,5] {
+        la ctx = fixture.setup(root,cert,ss,cs) la c = ctx["c"] la s = ctx["s"]
+        hvis mode == 0 {
+            la first = tls._split_records(ctx["flight"])["records"][0]
+            la empty = sealed(s["sk_hs"]["key"],s["sk_hs"]["iv"],[22,0],usann)
+            failed(c,tls.motta(c,tls._saman(first,empty))) fortsett
+        }
+        la cr = tls.motta(c,ctx["flight"]) assert_eq(cr["status"],"ferdig")
+        assert_eq(tls.motta(s,cr["ut"])["status"],"ferdig")
+        hvis mode == 1 eller mode == 2 {
+            la kind = hvis mode == 1 da 22 ellers 21
+            failed(c,tls.motta_app(c,sealed(s["sk_ap"]["key"],s["sk_ap"]["iv"],[kind,0,0],usann)))
+        } ellers hvis mode == 3 {
+            la wire = tls.krypter_app(s,[])
+            la result = tls.motta_app(c,wire)
+            assert_eq(result["status"],"ok") assert_eq(lengde(result["meldingar"]),1)
+            assert_eq(lengde(result["meldingar"][0]["plaintext"]),0) assert_eq(c["seq_r"],1)
+            assert_eq(tls.motta_app(c,tls.krypter_app(s,[9]))["meldingar"][0]["plaintext"][0],9)
+        } ellers hvis mode == 4 {
+            la data: liste_heiltall = [] la i = 0 mens i < 16384 { legg_til(data,i & 255) i = i+1 }
+            la wire = tls.krypter_app(s,data)
+            la result = tls.motta_app(c,wire)
+            assert_eq(result["status"],"ok") assert_eq(lengde(result["meldingar"][0]["plaintext"]),16384)
+            assert_eq(result["meldingar"][0]["plaintext"][16383],255)
+        } ellers {
+            failed(s,tls.motta_app(s,[255,3,3,0,1]))
+        }
+    }
+    skriv("M2 TLS authenticated record content rules OK\n")
+    returner 0
+}

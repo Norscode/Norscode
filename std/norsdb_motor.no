@@ -1945,6 +1945,9 @@ funksjon _tx_postar(f) -> liste {
 // Bruk éin post (felt-liste) på db.
 funksjon _bruk_post(db, f) {
     la op = f[0]
+    // Nakne B/K-markørar kom frå eit tidlegare WAL-format og kan liggje i
+    // delta-segment: dei rammar berre inn ferdig committa enkeltpostar.
+    hvis lengde(f) == 1 og (op == "B" eller op == "K") { returner 0 }
     hvis op == "B" {
         la postar = _tx_postar(f)
         la i = 0
@@ -2055,6 +2058,15 @@ funksjon _cp_hovud() -> tekst { returner "NORSDB2" }
 // Krev ekte S/Z-segmentpar. cp2 frå full kompaktering må ha nøyaktig eitt
 // komplett segment og ingen ekstra postar etter Z. Eit ordinært .cp kan ha
 // ein avbroten SISTE delta, men minst eitt komplett segment må finnast.
+// Kanonisk ikkje-negativt epoketal, elles -1. Ein korrupt fil skal gje eit
+// kontrollert avslag, ikkje eit tilfeldig parseunntak.
+funksjon _cp_epoketal(t: tekst) -> heiltall {
+    la e = -1
+    prøv { e = builtin.heltall_fra_tekst(t) } fang (feil) { returner -1 }
+    hvis e < 0 eller tekst_fra_heltall(e) != t { returner -1 }
+    returner e
+}
+
 funksjon _cp_siste_epoke(t: tekst, krev_heil_fil: boolsk) -> heiltall {
     la rs = builtin.chr(30)
     la us = builtin.chr(31)
@@ -2073,7 +2085,7 @@ funksjon _cp_siste_epoke(t: tekst, krev_heil_fil: boolsk) -> heiltall {
             hvis aktiv >= 0 { returner -1 }
             hvis krev_heil_fil og fullførte > 0 { returner -1 }
             la epoketekst = builtin.slice(p, 2, lengde(p))
-            la e = builtin.heltall_fra_tekst(epoketekst)
+            la e = _cp_epoketal(epoketekst)
             hvis e < 0 eller tekst_fra_heltall(e) != epoketekst eller e <= siste { returner -1 }
             aktiv = e
             seg_start = i
@@ -2082,7 +2094,7 @@ funksjon _cp_siste_epoke(t: tekst, krev_heil_fil: boolsk) -> heiltall {
             la f = builtin.split(p, us)
             hvis lengde(f) != 2 og lengde(f) != 3 { returner -1 }
             la epoketekst = f[1]
-            la e = builtin.heltall_fra_tekst(epoketekst)
+            la e = _cp_epoketal(epoketekst)
             hvis tekst_fra_heltall(e) != epoketekst eller e != aktiv { returner -1 }
             hvis lengde(f) == 3 {
                 // Nytt format: CRC32 over S + data-postar, inklusive siste RS.
@@ -2220,14 +2232,28 @@ funksjon db_åpne(sti: tekst) -> ordbok_tekst {
                 builtin.fil_slett(sti + ".wal")
             } ellers {
                 la i = start
+                la tx_start = -1
+                la tx_poster = []
                 mens i < n - 1 {
-                    hvis poster[i] != "" { _bruk_post(db, _felt(poster[i])) }
+                    la post = poster[i]
+                    hvis post == "B" {
+                        tx_start = i
+                        tx_poster = []
+                    } ellers hvis post == "K" og tx_start >= 0 {
+                        for tx_post i tx_poster { _bruk_post(db, _felt(tx_post)) }
+                        tx_start = -1
+                        tx_poster = []
+                    } ellers hvis post != "" og post != "K" {
+                        hvis tx_start >= 0 { legg_til(tx_poster, post) }
+                        ellers { _bruk_post(db, _felt(post)) }
+                    }
                     i = i + 1
                 }
                 hvis epoke >= 0 { db["_epoke"] = epoke }
                 db["_wal_hovud"] = n > 1
                 db["_wal_bytes"] = lengde(w)
-                hvis hale {
+                hvis hale eller tx_start >= 0 {
+                    // Ei eldre, ikkje-committa B/K-ramme (tx_start) blir òg forkasta her.
                     // Kompakter den gjenoppretta tilstanden via .cp2 før WAL
                     // blir sletta. In-place trunkering kunne elles miste den
                     // gyldige prefiksen om prosessen stoppa under reparasjonen.

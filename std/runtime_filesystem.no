@@ -244,45 +244,89 @@ funksjon native_er_katalog(root: tekst, relativ: tekst) -> boolsk {
     returner native_list(root, relativ)["status"] == "ok"
 }
 
-funksjon native_kopier_fil(root: tekst, kjelde: tekst, mål: tekst) -> ordbok_tekst {
-    hvis kjelde == "" eller mål == "" eller kjelde == mål {
-        returner {"status": "feil", "error": "ugyldig kopieringssti", "value": "0"}
+// Take ownership once; never retry close, even when the OS reports failure.
+funksjon _kopi_lukk(h: ordbok_tekst) -> tekst {
+    prøv {
+        la res = native_lukk(h)
+        hvis res["status"] != "closed" { returner "close feila: "+tekst(res["error"]) }
+    } fang (e) { returner "close kasta: "+tekst(e) }
+    returner ""
+}
+
+// Finalize an already transferred copy. Both handles are consumed on all paths.
+funksjon native_fullfør_kopi(inn: ordbok_tekst, ut: ordbok_tekst, totalt: heiltall, feil: tekst) -> ordbok_tekst {
+    hvis inn["handle"] == ut["handle"] {
+        la close_error = _kopi_lukk(inn)
+        returner {"status":"feil","error":"kopiering krev to ulike handtak","value":tekst_fra_heltall(totalt),
+            "flush_error":"","read_close_error":close_error,"write_close_error":""}
     }
-    la inn = opne_native(root, kjelde, "read")
-    hvis inn["status"] != "open" { returner {"status": "feil", "error": inn["error"], "value": "0"} }
-    la ut = opne_native(root, mål, "write")
-    hvis ut["status"] != "open" {
-        native_lukk(inn)
-        returner {"status": "feil", "error": ut["error"], "value": "0"}
+    la flush_error = ""
+    hvis feil == "" {
+        prøv {
+            la flushed = native_flush(ut)
+            hvis flushed["status"] != "ok" { flush_error = "flush feila: "+tekst(flushed["error"]) }
+        } fang (e) { flush_error = "flush kasta: "+tekst(e) }
     }
+    la read_close_error = _kopi_lukk(inn)
+    la write_close_error = _kopi_lukk(ut)
+    hvis feil == "" { feil = flush_error }
+    hvis feil == "" { feil = read_close_error }
+    hvis feil == "" { feil = write_close_error }
+    returner {"status":hvis feil == "" da "copied" ellers "feil","error":feil,"value":tekst_fra_heltall(totalt),
+        "flush_error":flush_error,"read_close_error":read_close_error,"write_close_error":write_close_error}
+}
+
+// Consume two distinct open handles; byte transfer failures still close both.
+funksjon native_kopier_handtak(inn: ordbok_tekst, ut: ordbok_tekst) -> ordbok_tekst {
+    hvis inn["handle"] == ut["handle"] { returner native_fullfør_kopi(inn,ut,0,"") }
     la totalt = 0
     la ferdig = usann
     la feil = ""
-    mens ikkje ferdig {
+    prøv { mens ikkje ferdig {
         la del = native_les(inn, 65536)
         hvis del["status"] != "ok" {
-            feil = del["error"]
+            feil = "read feila: "+tekst(del["error"])
             ferdig = sann
         } ellers hvis heltall_fra_tekst(tekst(del["value"])) == 0 {
             ferdig = sann
         } ellers {
             la skreve = native_skriv(ut, del["data"])
             hvis skreve["status"] != "ok" {
-                feil = skreve["error"]
+                feil = "write feila: "+tekst(skreve["error"])
+                ferdig = sann
+            } ellers hvis tekst(skreve["value"]) != tekst(del["value"]) {
+                feil = "ufullstendig kopiskriving"
                 ferdig = sann
             } ellers {
                 totalt = totalt + heltall_fra_tekst(tekst(skreve["value"]))
             }
         }
+    } } fang (e) { feil = "kopiering kasta: "+tekst(e) }
+    returner native_fullfør_kopi(inn,ut,totalt,feil)
+}
+
+funksjon native_kopier_fil(root: tekst, kjelde: tekst, mål: tekst) -> ordbok_tekst {
+    hvis kjelde == "" eller mål == "" eller kjelde == mål {
+        returner {"status": "feil", "error": "ugyldig kopieringssti", "value": "0"}
     }
-    hvis feil == "" og native_flush(ut)["status"] != "ok" { feil = "flush feila" }
-    native_lukk(inn)
-    native_lukk(ut)
-    hvis feil != "" {
-        native_slett(root, mål)
-        returner {"status": "feil", "error": feil, "value": tekst_fra_heltall(totalt)}
+    la inn = opne_native(root,kjelde,"read")
+    hvis inn["status"] != "open" { returner {"status":"feil","error":inn["error"],"value":"0"} }
+    la ut = {"status":"feil","error":"destination open failed"}
+    prøv { ut = opne_native(root,mål,"write") } fang (e) { ut["error"] = tekst(e) }
+    hvis ut["status"] != "open" {
+        la close_error = _kopi_lukk(inn)
+        returner {"status":"feil","error":ut["error"],"value":"0","read_close_error":close_error}
     }
-    returner {"status": "copied", "error": "", "value": tekst_fra_heltall(totalt)}
+    la result = native_kopier_handtak(inn,ut)
+    hvis result["status"] != "copied" {
+        la cleanup_error = ""
+        prøv {
+            la removed = native_slett(root,mål)
+            hvis removed["status"] != "deleted" { cleanup_error = tekst(removed["error"]) }
+        } fang (e) { cleanup_error = tekst(e) }
+        result["cleanup_error"] = cleanup_error
+    }
+    returner result
 }
 
 funksjon native_flytt_fil(root: tekst, kjelde: tekst, mål: tekst) -> ordbok_tekst {

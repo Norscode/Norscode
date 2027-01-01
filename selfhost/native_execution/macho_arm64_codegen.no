@@ -3,8 +3,12 @@
 // arm64-instruksjonar. Resultatet frå RETURN blir native main-retur.
 
 bruk selfhost.native_execution.macho_arm64_emitter som macho
+bruk selfhost.native_execution.macho_arm64_imports som macho_imports
+bruk selfhost.native_execution.arm64_pthread_primitives som pthread_rt
+bruk selfhost.native_execution.arm64_appkit_runtime som appkit_rt
 bruk selfhost.native_execution.heap_layout som hl
 bruk selfhost.native_execution.arm64_gc som agc
+bruk selfhost.native_execution.gc_heap_config som gc_config
 bruk selfhost.native_execution.arm64_krypto som akr
 bruk selfhost.native_execution.gap_ruter som gr
 bruk selfhost.ncb_serde som serde
@@ -48,8 +52,9 @@ funksjon ncval_gc_flagg() -> boolsk {
 }
 
 funksjon ncval_gc_oppdater(os: tekst) -> heiltall {
-    hvis ikkje ncval_gc_flagg() { returner 0 }
+    // Ruting må kjenne målet også når GC-allokering er slått av.
     ncval_gc_os = os
+    hvis ikkje ncval_gc_flagg() { returner 0 }
     ncval_gc_modus = 1
     returner 1
 }
@@ -129,9 +134,9 @@ funksjon er_ncval_builtin(namn: tekst) -> boolsk {
        n == "socket_listen" eller n == "socket_accept" eller n == "socket_send" eller
        n == "socket_recv" eller n == "socket_close" eller n == "legg_til" eller
        n == "tekst_fra_heltall" eller n == "tekst_fra_heiltall" eller n == "til_tekst" eller
-       n == "heltall_fra_tekst" eller n == "heiltall_fra_tekst" eller n == "type" eller
+       n == "heltall_fra_tekst" eller n == "heiltall_fra_tekst" eller n == "type" eller n == "type_av" eller
        n == "nøkler" eller n == "verdier" eller n == "fjern_siste" eller n == "split" eller n == "join" eller
-       n == "tid_ms" eller n == "now_ms" eller
+       n == "tid_ms" eller n == "now_ms" eller n == "timestamp" eller n == "tid_no" eller n == "unix_timestamp" eller
        n == "tekst_erstatt" eller n == "tekst_starter_med" eller n == "nøkkel_finnes" eller
        n == "json_skriv" eller n == "exit" eller n == "miljo_sett" eller
        n == "bytes_new" eller n == "bytes_from_list" eller n == "bytes_to_list" eller
@@ -145,7 +150,8 @@ funksjon er_ncval_builtin(namn: tekst) -> boolsk {
        n == "system_info" eller n == "native_heap_bytes" eller n == "vent.sov" eller
        n == "tekst_til_heltall" eller n == "_rt_env_finnes" eller
        n == "sys6" eller n == "raw_load8" eller n == "raw_load64" eller n == "raw_store8" eller
-       n == "raw_store64" eller n == "raw_call" eller n == "native_target" eller n == "native_envp" eller
+       n == "raw_store64" eller n == "raw_call" eller n == "appkit_operation" eller n == "native_target" eller n == "native_envp" eller
+       n == "pthread_spawn_native" eller n == "pthread_join_native" eller n == "pthread_now_ms" eller
        n == "heap_merke" eller n == "heap_sett" eller n == "krypto_op" eller
        n == "random_byte" eller n == "icache_sync" eller n == "atomic_xadd" eller n == "atomic_cas" {
         returner sann
@@ -164,6 +170,9 @@ funksjon er_ncval_builtin(namn: tekst) -> boolsk {
 // A5: JSON-ruting til rein Norscode (same val som x86-AOT). "" = ingen ruting.
 funksjon ncd_json_rute(kallnamn: tekst, funksjonar) -> tekst {
     la n = ncval_avkort_builtin(kallnamn)
+    hvis n == "json_parse_raw" og finnes_nøkkel(funksjonar, "selfhost.json.json_les") {
+        returner "selfhost.json.json_les"
+    }
     hvis (n == "json_skriv" eller n == "json_stringify") og finnes_nøkkel(funksjonar, "selfhost.json.json_skriv") {
         returner "selfhost.json.json_skriv"
     }
@@ -333,6 +342,7 @@ funksjon emit_eigen_stakk(native: liste_heiltall, os: tekst) -> heiltall {
 // same diagnosar som bump-heapen. G blir halden i x13 over mmap-kalla og skriven til
 // [HEAP_VA+88] (arm64_gc.heap_init_tillegg); collect/alloc les grensene derifrå.
 funksjon emit_heap_init_gc(native: liste_heiltall, os: tekst) -> heiltall {
+    la cap = gc_config.grense_bytes(miljo_hent("NC_GC_HEAP_MIB"),ncval_gc_på())
     la base = hl.HEAP_VA(ncval_mål(os))
     // ── 1. x9 = halve fysiske minnet (x11 ≠ 0: feil) ──
     hvis os == "linux" {
@@ -382,6 +392,11 @@ funksjon emit_heap_init_gc(native: liste_heiltall, os: tekst) -> heiltall {
     la lbl_stor = lengde(native)
     skriv_u32(native, p_g_feil, 0xB500000B | ((((lbl_fire - p_g_feil) / 4) & 0x7FFFF) << 5))
     ncd_bcond(native, p_g_stor, lbl_stor, 2)            // b.hs
+    hvis cap > 0 {
+        last_heiltall_64(native,10,cap)
+        legg_u32(native,0xEB0A013F)                    // cmp x9, x10
+        legg_u32(native,0x9A898149)                    // csel x9, x10, x9, hi (øvre grense)
+    }
     legg_u32(native, 0xAA0903ED)                        // mov x13, x9   (G)
     // x1 = VA_TOTAL(G) = G + G/128 + G + G/2 + vakt
     legg_u32(native, 0xD347FD2A)                        // lsr x10, x9, #7
@@ -417,8 +432,9 @@ funksjon emit_heap_init_gc(native: liste_heiltall, os: tekst) -> heiltall {
     // ── 3. Reserve: G = RESERVE_GRENSE, med diagnosane til bump-heapen ──
     la lbl_liten = lengde(native)
     hvis p_stor_feil >= 0 { ncd_bcond(native, p_stor_feil, lbl_liten, 2) }   // b.cs
-    last_heiltall_64(native, 13, agc.RESERVE_GRENSE())
-    last_heiltall_64(native, 1, agc.VA_TOTAL(agc.RESERVE_GRENSE()))
+    la reserve = gc_config.reserve_bytes(cap)
+    last_heiltall_64(native, 13, reserve)
+    last_heiltall_64(native, 1, agc.VA_TOTAL(reserve))
     last_heiltall_64(native, 0, base)
     legg_u32(native, 0xD2800062)                        // movz x2, #3
     hvis os == "linux" {
@@ -472,6 +488,7 @@ funksjon emit_heap_init_gc(native: liste_heiltall, os: tekst) -> heiltall {
 }
 
 funksjon emit_heap_init(native: liste_heiltall, os: tekst) -> heiltall {
+    gc_config.grense_bytes(miljo_hent("NC_GC_HEAP_MIB"),ncval_gc_på())
     hvis ncval_gc_på() { returner emit_heap_init_gc(native, os) }
     la ncd_heap_ok_patchar: liste_heiltall = []   // «b.eq heap_ok» frå dei store mmap-forsøka
     // A2: heapen ligg på den faste VA-en heap_layout.HEAP_VA(mål) (linux-arm64
@@ -1726,6 +1743,11 @@ funksjon emit_rute_kall(native: liste_heiltall, mål_namn: tekst, nargs_r: heilt
 
 funksjon ncval_gap_rute(namn: tekst) -> tekst {
     la n = ncval_avkort_builtin(namn)
+    hvis ncval_gc_os == "macos" {
+        hvis n == "thread_spawn" { returner "std.native_gap.thread_spawn_pthread" }
+        hvis n == "thread_join" { returner "std.native_gap.thread_join_pthread" }
+    }
+    hvis n == "kompiler_fil" { returner "selfhost.kompiler.kompiler_fil" }
     // Prosess-spawn: x86 sender builtin.process_spawn_argv ALLTID til native_gap sin
     // spawn-motor (F3.2, spesialtilfelle i native_codegen_v2, ikkje i gap_ruter).
     // (builtin.exec_prosess er pensjonert i vm.no — «bruk process_spawn_argv» — og blir
@@ -1810,12 +1832,27 @@ funksjon ncval_er_struct_konstruktor(namn: tekst) -> boolsk {
 //   1. struktur (ordbok med «__struktur__» = "modul.Type"): funksjonen
 //      "<__struktur__>.<metode>" EKSAKT, via verts-funksjonstabellen (__host_finst/
 //      __host_kall, same tabell som builtin.host_kall) med argumenta [mottakar, arg…];
-//   2. ordbok med eit felt <metode> som held ein closure (tagg 6): kall closuren med
+//   2. ordbok med eit felt <metode> som held ein closure (tagg 8): kall closuren med
 //      argumenta (utan mottakaren), som CALL_VALUE;
 //   3. elles fangbar MetodeFeil (__feil_metode; òg for ingenting-mottakar).
 // Resultatet hamnar i mottakar-sloten. Erstattar M5-dispatchen på __struct_type__ med
 // kort suffiksoppslag. Registerdisiplin: map_get/str_concat rører x0–x6/x9–x17; nøkkelen
 // blir halden på stakken over __host_finst-kallet.
+// x12 = closure-data. Listekontrakten tek eitt argument (liste av brukarargument)
+// og capture i x1. Returnerer hoppet som kallaren patchar forbi fast-ABI-greina.
+funksjon emit_closure_listekall(native: liste_heiltall, count: heiltall, base: heiltall, memmode: boolsk, home_off: heiltall) -> heiltall {
+    legg_u32(native,agc.e_ldr(9,12,24)) legg_u32(native,agc.e_cmp_i(9,1))
+    la plain = lengde(native) legg_u32(native,0)
+    legg_u32(native,agc.e_sub_i(31,31,16)) legg_u32(native,agc.e_str(12,31,0))
+    hvis memmode { emit_build_list_mem(native,count,base,home_off,15) }
+    ellers { emit_build_list(native,count,ncval_opreg(base),15) }
+    legg_u32(native,agc.e_ldr(12,31,0)) legg_u32(native,agc.e_add_i(31,31,16))
+    legg_u32(native,agc.e_ldr(13,12,0)) legg_u32(native,agc.e_ldr(1,12,8))
+    legg_u32(native,agc.e_mov(0,15)) legg_u32(native,agc.e_blr(13))
+    la done = lengde(native) legg_u32(native,0)
+    ncd_bcond(native,plain,lengde(native),1)
+    returner done
+}
 funksjon emit_kall_metode(native: liste_heiltall, djupn: heiltall, N: heiltall, memmode: boolsk, home_off: heiltall, bl_patchar) -> heiltall {
     la recv_idx = djupn - N
     la meth_idx = djupn - N + 1
@@ -1884,11 +1921,15 @@ funksjon emit_kall_metode(native: liste_heiltall, djupn: heiltall, N: heiltall, 
     legg_til(til_feil, lengde(native))
     legg_u32(native, 0xB4000011)                        // cbz x17, feil
     legg_u32(native, agc.e_ldr(9, 17, 0))
-    legg_u32(native, agc.e_cmp_i(9, 6))
+    legg_u32(native, agc.e_cmp_i(9, agc.TAGG_CLOSURE()))
     legg_til(til_feil, lengde(native))
     legg_u32(native, 0x54000001)                        // b.ne feil
     hvis nargs > 7 { kast "NcVal closure-metodekall støttar høgst 7 argument" }
     legg_u32(native, agc.e_ldr(12, 17, 8))              // closure_data
+    la liste_done = emit_closure_listekall(native,nargs,djupn-N+2,memmode,home_off)
+    legg_u32(native, agc.e_ldr(9,12,16))               // deklarert bruker-aritet
+    legg_u32(native, agc.e_cmp_i(9,nargs))
+    ncd_ncb_guard(native,bl_patchar,1,"__feil_type_closure_aritet")
     legg_u32(native, agc.e_ldr(13, 12, 0))              // fn_addr
     legg_u32(native, agc.e_ldr(14, 12, 8))              // capture
     la a = 0
@@ -1903,6 +1944,7 @@ funksjon emit_kall_metode(native: liste_heiltall, djupn: heiltall, N: heiltall, 
     }
     legg_u32(native, agc.e_mov(nargs, 14))              // capture i x[nargs]
     legg_u32(native, 0xD63F01A0)                        // blr x13
+    ncd_b(native,liste_done,lengde(native))
     legg_til(til_ferdig, lengde(native))
     legg_u32(native, 0)                                 // b ferdig
     // 3. MetodeFeil
@@ -1933,6 +1975,12 @@ funksjon emit_kall_metode(native: liste_heiltall, djupn: heiltall, N: heiltall, 
 
 // Fase 8: builtin.type(x) → typenamn-streng (køyretids-dispatch på NcVal-tagg).
 // 1→"heltall", 2→"boolsk", 3→"tekst", 4→"liste", 5→"kart".
+// På feil går vi til ei fangbar unntaksrutine som aldri returnerer.
+funksjon ncd_ncb_guard(native, patches, feil_cond: heiltall, target: tekst) {
+    legg_u32(native,0x54000040 | (feil_cond ^ 1)) // b.!feil +8
+    la pos = lengde(native) legg_u32(native,0) legg_til(patches,[pos,target])
+}
+
 funksjon emit_type_ncval(native: liste_heiltall, arg_reg: heiltall, dst_reg: heiltall) -> heiltall {
     // A5: null (peikar 0 eller type 0) → «ingenting», som VM-en.
     la p_ty_null1 = lengde(native)
@@ -1959,6 +2007,8 @@ funksjon emit_type_ncval(native: liste_heiltall, arg_reg: heiltall, dst_reg: hei
     legg_u32(native, 0xF1001D3F)                       // cmp x9, #7  (bytes)
     la p_bytes = lengde(native)
     legg_u32(native, 0)                                // b.eq bytes
+    legg_u32(native,agc.e_cmp_i(9,agc.TAGG_CLOSURE()))
+    la p_closure = lengde(native) legg_u32(native,0)
     emit_ncval_str_const(native, "heltall", dst_reg)   // default (int)
     la p_end1 = lengde(native)
     legg_u32(native, 0)                                // b end
@@ -1988,7 +2038,12 @@ funksjon emit_type_ncval(native: liste_heiltall, arg_reg: heiltall, dst_reg: hei
     legg_u32(native, 0)                                // b end
     la lbl_ingenting = lengde(native)
     emit_ncval_str_const(native, "ingenting", dst_reg)
+    la p_end8 = lengde(native) legg_u32(native,0)
+    la lbl_closure = lengde(native)
+    emit_ncval_str_const(native,"funksjon",dst_reg)
     la lbl_end = lengde(native)
+    ncd_bcond(native,p_closure,lbl_closure,0)
+    ncd_b(native,p_end8,lbl_end)
     skriv_u32(native, p_ty_null1, 0xB4000000 | ((((lbl_ingenting - p_ty_null1) / 4) & 0x7FFFF) << 5) | arg_reg)
     skriv_u32(native, p_ty_null2, 0xB4000009 | ((((lbl_ingenting - p_ty_null2) / 4) & 0x7FFFF) << 5))
     ncd_b(native, p_end6, lbl_end)
@@ -3048,6 +3103,16 @@ funksjon emit_feil_rutinar(os: tekst, ev: heiltall) -> ordbok {
     la r: liste_heiltall = []
     la inn = {}
     la til_kast: liste_heiltall = []
+    for item i [["__feil_type_closure","TypeFeil: closure-kall krev ein closure"],["__feil_type_closure_aritet","AritetsFeil: feil argumenttal i closure-kall"]] {
+        inn[item[0]] = lengde(r)
+        emit_ncval_str_const(r,item[1],0)
+        legg_til(til_kast,agc.plass(r))
+    }
+    for item i [["__feil_ncb_type","TypeFeil: ncb_call_fn krev eit funksjonsnamn eller ein closure"],["__feil_ncb_namn","Ukjent selfhost-funksjon i AOT ncb_call_fn"],["__feil_ncb_aritet","AritetsFeil: feil argumenttal i AOT ncb_call_fn"]] {
+        inn[item[0]] = lengde(r)
+        emit_ncval_str_const(r,item[1],0)
+        legg_til(til_kast,agc.plass(r))
+    }
     // __feil_div / __feil_mod (x2 = namne-blob)
     inn["__feil_div"] = lengde(r)
     ncd_feil_melding_namn(r, "DivisjonMedNull: divisjon med null ved ")
@@ -3208,7 +3273,7 @@ funksjon ncval_legg_til_feil(all_patchar, image: liste_heiltall, fn_start, os: t
     la treng = usann
     for pt i all_patchar {
         la t = tekst(pt[1])
-        hvis t == "__feil_div" eller t == "__feil_mod" eller t == "__feil_indeks" eller t == "__feil_heiltall" eller t == "__assert" eller t == "__feil_neg" eller t == "__feil_metode" eller builtin.starts_with(t, "__feil_type_") { treng = sann }
+        hvis t == "__feil_div" eller t == "__feil_mod" eller t == "__feil_indeks" eller t == "__feil_heiltall" eller t == "__assert" eller t == "__feil_neg" eller t == "__feil_metode" eller builtin.starts_with(t, "__feil_type_") eller builtin.starts_with(t,"__feil_ncb_") { treng = sann }
     }
     hvis ikkje treng { returner 0 }
     la ev = 0 - 1
@@ -3600,42 +3665,36 @@ funksjon emit_index_set(native: liste_heiltall, obj_reg: heiltall, idx_reg: heil
         // 8 + next_pow2(count+1)·16 (arm64_gc.kart_storleik) — same storleik som markøren
         // registrerer for eit kart med count par (8 + next_pow2(count)·16), so heile
         // kapasiteten ligg i live-mapen. Prefiksordet frå bump-vegen kan ikkje brukast her
-        // (det ligg utanfor blokka markøren registrerer, og eit gamalt prefiks i gjenbrukt
-        // minne kunne sjå gyldig ut). I staden: amortisert vekst med eit VAKTPAR i den første
-        // ledige par-slotten (par[count]) = {MAGI ^ mapdata, (epoke << 32) | kap}, der epoke er
-        // collect-teljaren [HEAP_VA+80]. Innanfor éin epoke blir ingen blokk frigjord eller
-        // gjenbrukt (fri-lister og front blir berre sette ved sweep), so eit vaktpar med rett
-        // mapdata-adresse og NOVERANDE epoke kan berre vere skrive av vekst-vegen for nett
-        // denne blokka; gamle vaktpar i gjenbrukt minne har eldre epoke og blir avviste (då
-        // går kartet til kopi-vegen, éin kopi per kart per collect). Kart frå andre
-        // produsentar (bygg-kart, json, …) har ikkje vaktpar → kopi-vegen, som før.
+        // (det ligg utanfor blokka markøren registrerer). Kapasitetsstempelet
+        // (epoke << 32) | kap ligg i kart-boksen på +24, nullstilt av emit_kart_boks.
+        // Les ALDRI eit vaktpar etter dei brukte para: eksakte kartprodusentar
+        // eig ikkje nødvendigvis den plassen, og eit gammalt vaktord kombinert
+        // med ein fri-liste-peikar kunne likne eit gyldig stempel ved epoke 192.
+        // Etter collect kan markøren ha krympa den bevarte kapasiteten; gammal
+        // epoke tvingar difor kopi før neste innsetjing. Andre produsentar har
+        // stempel 0 og går alltid til kopi-vegen ved første vekst.
         // Scratch: x1–x6 (og x11/x14 i kopi-vegen). x9/x10/Xobj/Xidx/Xval er bevarte.
-        legg_u32(native, 0x91002121)                        // add x1, x9, #8
-        legg_u32(native, 0x8B0A1021)                        // add x1, x1, x10, lsl #4  (&par[count])
-        legg_u32(native, agc.e_ldp(2, 3, 1, 0))             // ldp x2, x3, [x1]  (vaktpar?)
-        ncd_kart_vakt_ord(native, 4, 9)                     // x4 = MAGI ^ mapdata
-        legg_u32(native, agc.e_cmp(2, 4))
-        la p_gc_kopi1 = lengde(native)
-        legg_u32(native, 0)                                 // b.ne kopi
+        legg_u32(native, agc.e_ldr(3, obj_reg, 24))          // eigd kapasitetsstempel
         agc.heap_va_reg(native, 5, ncval_gc_os)
         legg_u32(native, agc.e_ldr(5, 5, agc.OFF_COLLECTS()))  // x5 = epoke
         legg_u32(native, agc.e_lsr(6, 3, 32))
         legg_u32(native, agc.e_cmp(6, 5))
-        la p_gc_kopi2 = lengde(native)
+        la p_gc_kopi1 = lengde(native)
         legg_u32(native, 0)                                 // b.ne kopi
+        legg_u32(native, agc.e_mov_w(6, 3))                 // kap (0 ved ny boks)
+        legg_u32(native, agc.e_cmp(10, 6))
+        la p_gc_kopi2 = lengde(native)
+        legg_u32(native, 0)                                 // b.hs kopi (full / utan stempel)
+        legg_u32(native, 0x91002121)                        // add x1, x9, #8
+        legg_u32(native, 0x8B0A1021)                        // &par[count], kapasiteten er eigd
         legg_u32(native, agc.e_stp(idx_reg, val_reg, 1, 0)) // stp Xidx, Xval, [x1]  (på staden)
         legg_u32(native, 0x9100054A)                        // add x10, x10, #1
         legg_u32(native, 0xF900012A)                        // str x10, [x9]  (count++)
-        legg_u32(native, agc.e_mov_w(6, 3))                 // x6 = kap
-        legg_u32(native, agc.e_cmp(10, 6))
-        legg_til(p_kv_ferdig, lengde(native))
-        legg_u32(native, 0)                                 // b.hs done  (full: ikkje nytt vaktpar)
-        legg_u32(native, agc.e_stp(2, 3, 1, 16))            // stp x2, x3, [x1, #16]  (vaktpar vidare)
         legg_til(p_kv_ferdig, lengde(native))
         legg_u32(native, 0)                                 // b done
         la lbl_gc_kopi = lengde(native)
         ncd_bcond(native, p_gc_kopi1, lbl_gc_kopi, 1)
-        ncd_bcond(native, p_gc_kopi2, lbl_gc_kopi, 1)
+        ncd_bcond(native, p_gc_kopi2, lbl_gc_kopi, 2)
         agc.kart_storleik(native, 10, 14, 11)
         agc.alloc_kall(native, 14, ncval_gc_os)
     } ellers {
@@ -3693,30 +3752,24 @@ funksjon emit_index_set(native: liste_heiltall, obj_reg: heiltall, idx_reg: heil
         legg_u32(native, 0x910021DC)                        // add x28, x14, #8
         legg_u32(native, 0x8B05139C)                        // add x28, x28, x5, lsl #4  (bump forbi kapasiteten)
     } ellers {
-        // Vaktpar i par[count+1] når den nye blokka har plass (count+1 < kap = next_pow2(count+1)).
+        // Registrer kapasiteten på eigaren, også når blokka er full.
         legg_u32(native, agc.e_sub_i(2, 11, 1))
         legg_u32(native, agc.e_clz(2, 2))
         legg_u32(native, agc.e_neg(2, 2))
         legg_u32(native, agc.e_movz(3, 1, 0))
         legg_u32(native, agc.e_lslv(3, 3, 2))               // x3 = kap
-        legg_u32(native, agc.e_cmp(11, 3))
-        la p_utan_vakt = lengde(native)
-        legg_u32(native, 0)                                 // b.hs utan_vakt
-        ncd_kart_vakt_ord(native, 4, 14)                    // x4 = MAGI ^ ny mapdata
         agc.heap_va_reg(native, 5, ncval_gc_os)
         legg_u32(native, agc.e_ldr(5, 5, agc.OFF_COLLECTS()))
         legg_u32(native, 0xAA058063)                        // orr x3, x3, x5, lsl #32
-        legg_u32(native, agc.e_stp(4, 3, 1, 16))            // stp x4, x3, [x1, #16]
-        ncd_bcond(native, p_utan_vakt, lengde(native), 2)
+        legg_u32(native, agc.e_str(3, obj_reg, 24))          // stempel bind til denne kart-boksen
     }
     legg_u32(native, 0xF9000400 | (obj_reg << 5) | 14)  // str x14, [Xobj, #8] (peik obj til nytt mapdata)
     // F25: etter at eit par er lagt til (på staden eller ved kopi): hald hash-indeksen i takt.
     la lbl_lagt_til = lengde(native)
     hvis hasha { ncd_kart_kall(native, obj_reg, 0 - 1, "__kart_indekser", bl_patchar) }
     la lbl_done = lengde(native)
-    hvis lengde(p_kv_ferdig) == 2 {
-        ncd_bcond(native, p_kv_ferdig[0], lbl_lagt_til, 2)
-        ncd_b(native, p_kv_ferdig[1], lbl_lagt_til)
+    hvis lengde(p_kv_ferdig) == 1 {
+        ncd_b(native, p_kv_ferdig[0], lbl_lagt_til)
     }
     skriv_u32(native, p_cbz_null,    0xB4000000 | ((((lbl_done     - p_cbz_null)    / 4) & 0x7FFFF) << 5) | obj_reg)
     skriv_u32(native, p_is_cbz_idx,  0xB4000000 | ((((lbl_done     - p_is_cbz_idx)  / 4) & 0x7FFFF) << 5) | idx_reg)
@@ -5828,11 +5881,20 @@ funksjon emit_sha256_bytes(native: liste_heiltall, arg_reg: heiltall, dst_reg: h
     }
     // A5: meldingsbufferet ligg på heapen (justert x28), ikkje på sp+0x240 i ei 8 KiB-
     // ramme — meldingar over ~7,5 KB skreiv forbi ramma (SIGSEGV i nc_test.no-hashing).
-    legg_u32(native, 0x91003F87)                        // add x7, x28, #15
-    legg_u32(native, 0x927CECE7)                        // and x7, x7, #~15
+    hvis ikkje ncval_gc_på() {
+        legg_u32(native, 0x91003F87)                    // align bump for legacy mode
+        legg_u32(native, 0x927CECE7)
+    }
     legg_u32(native, 0xF9400400 | (arg_reg << 5) | 9)
     legg_u32(native, 0xF940012A)
     legg_u32(native, 0x9100212B)
+    hvis ncval_gc_på() {
+        // Reuse holes instead of pinning a fresh large payload at the bump front.
+        legg_u32(native, agc.e_add_i(7,10,72))
+        legg_u32(native, agc.e_lsr(7,7,6))
+        legg_u32(native, agc.e_lsl(7,7,6))
+        agc.alloc_kall(native,7,os)
+    }
     legg_u32(native, 0xD280000C)
     la lc = lengde(native)
     legg_u32(native, 0xEB0A019F)
@@ -5853,7 +5915,7 @@ funksjon emit_sha256_bytes(native: liste_heiltall, arg_reg: heiltall, dst_reg: h
     legg_u32(native, 0x9100254F)
     legg_u32(native, 0x9100FDEF)
     legg_u32(native, 0x927AE5EF)
-    legg_u32(native, 0x8B0F00FC)                        // add x28, x7, x15  (reserver padda bufferet)
+    hvis ikkje ncval_gc_på() { legg_u32(native, 0x8B0F00FC) }
     legg_u32(native, 0xF90113EF)
     legg_u32(native, 0x91000550)
     la lz = lengde(native)
@@ -6025,7 +6087,8 @@ funksjon emit_sha256_bytes(native: liste_heiltall, arg_reg: heiltall, dst_reg: h
     la lbd = lengde(native)
     skriv_u32(native, pbg, 0x5400000A | (((lbd - pbg) / 4) & 0x7FFFF) << 5)
     skriv_u32(native, pbb, 0x14000000 | (((lb - pbb) / 4) & 0x03FFFFFF))
-    legg_u32(native, 0xAA1C03E1)
+    hvis ncval_gc_på() { agc.alloc_imm(native,80,1,os) }
+    ellers { legg_u32(native, 0xAA1C03E1) }
     legg_u32(native, 0xD2800800)
     legg_u32(native, 0xF9000020)
     legg_u32(native, 0x91002022)
@@ -6071,7 +6134,7 @@ funksjon emit_sha256_bytes(native: liste_heiltall, arg_reg: heiltall, dst_reg: h
     la lhd = lengde(native)
     skriv_u32(native, phg, 0x5400000A | (((lhd - phg) / 4) & 0x7FFFF) << 5)
     skriv_u32(native, phb, 0x14000000 | (((lh - phb) / 4) & 0x03FFFFFF))
-    legg_u32(native, 0x9101403C)
+    hvis ikkje ncval_gc_på() { legg_u32(native, 0x9101403C) }
     emit_ncval_alloc_ptr(native, 1, dst_reg, 3)
     legg_u32(native, 0x914007FF)
     legg_u32(native, 0x914007FF)
@@ -6397,6 +6460,18 @@ funksjon emit_fil_les_binaer(native: liste_heiltall, path_reg: heiltall, dst_reg
     // urørt av read/close-syscall og av emit_ncval_alloc (x13/x14).
     legg_u32(native, 0xD2800007)                        // movz x7, #0 (total N)
     la lbl_read = lengde(native)
+    hvis ncval_gc_på() {
+        // A raw read must never reach the heap's protected guard region.
+        agc.heap_va_reg(native,13,os)
+        legg_u32(native,agc.e_ldr(14,13,agc.OFF_GRENSE()))
+        legg_u32(native,agc.e_add(13,13,14))
+        agc.konst(native,14,65536)
+        legg_u32(native,agc.e_add(14,10,14))
+        legg_u32(native,agc.e_cmp(14,13))
+        la enough = lengde(native) legg_u32(native,0)
+        agc.fatal(native,"norscode: GC-heap full (arm64 binary read) - avsluttar (exit 199)\n",199,os)
+        skriv_u32(native,enough,0x54000009 | ((((lengde(native)-enough)/4) & 0x7FFFF) << 5))
+    }
     legg_u32(native, 0xAA0903E0)                        // mov x0, x9 (fd)
     legg_u32(native, 0xAA0A03E1)                        // mov x1, x10 (buf)
     legg_u32(native, 0xD2800002)                        // movz x2, #0
@@ -6427,9 +6502,18 @@ funksjon emit_fil_les_binaer(native: liste_heiltall, path_reg: heiltall, dst_reg
         legg_u32(native, 0xDA803400)                    // cneg x0, x0, cs  (Darwin-feil → −errno som Linux)
     }
     // bygg listdata ved x10 (rett etter råbufferet): [N][elem-ptrar]
-    legg_u32(native, 0xAA0A03F1)                        // mov x17, x10 (lbase)
-    legg_u32(native, 0xF9000227)                        // str x7, [x17] (count = N)
-    emit_liste_reserver_kapasitet(native, 17, 9, 13)   // x28 forbi next_pow2(N) elem-slots (legg_til-invariant); boksar etter
+    hvis ncval_gc_på() {
+        // Reserve the raw bytes, then allocate list capacity through the GC.
+        legg_u32(native,agc.e_add_i(28,10,15))
+        legg_u32(native,agc.e_and_not15(28,28))
+        agc.liste_storleik(native,7,17,13)
+        agc.alloc_kall(native,17,os)
+        legg_u32(native,0xF9000227)
+    } ellers {
+        legg_u32(native, 0xAA0A03F1)
+        legg_u32(native, 0xF9000227)
+        emit_liste_reserver_kapasitet(native, 17, 9, 13)
+    }
     // boks kvar råbyte som int-NcVal, lagra ptr i elem-arrayet
     legg_u32(native, 0xAA0F03EA)                        // mov x10, x15 (rå-cursor)
     legg_u32(native, 0x9100222C)                        // add x12, x17, #8 (elem-cursor)
@@ -6924,6 +7008,11 @@ funksjon emit_socket_close(native: liste_heiltall, fd_reg: heiltall, dst_reg: he
 // Fase 8: tid_ms() → millisekund sidan epoke via gettimeofday. timeval på stakken;
 // ms = tv_sec*1000 + tv_usec/1000. tv_usec er 4 byte på macOS, 8 på Linux.
 funksjon emit_tid_ms(native: liste_heiltall, dst_reg: heiltall, os: tekst) -> heiltall {
+    returner emit_tid_epoke(native, dst_reg, os, usann)
+}
+
+// Sekund-aliasa deler OS-kallet med millisekundklokka, men boxar tv_sec direkte.
+funksjon emit_tid_epoke(native: liste_heiltall, dst_reg: heiltall, os: tekst, sekund: boolsk) -> heiltall {
     legg_u32(native, 0xD10043FF)                        // sub sp, sp, #16 (timeval)
     legg_u32(native, 0x910003E0)                        // mov x0, sp (&tv)
     legg_u32(native, 0xD2800001)                        // movz x1, #0 (tzp)
@@ -6941,11 +7030,13 @@ funksjon emit_tid_ms(native: liste_heiltall, dst_reg: heiltall, os: tekst) -> he
     } ellers {
         legg_u32(native, 0xB9400BEA)                    // ldr w10, [sp, #8] (tv_usec 32-bit)
     }
-    legg_u32(native, 0xD2807D0B)                        // movz x11, #1000
-    legg_u32(native, 0x9B0B7D29)                        // mul x9, x9, x11 (sec*1000)
-    legg_u32(native, 0xD2807D0C)                        // movz x12, #1000
-    legg_u32(native, 0x9ACC094A)                        // udiv x10, x10, x12 (usec/1000)
-    legg_u32(native, 0x8B0A0129)                        // add x9, x9, x10 (ms)
+    hvis ikkje sekund {
+        legg_u32(native, 0xD2807D0B)                    // movz x11, #1000
+        legg_u32(native, 0x9B0B7D29)                    // mul x9, x9, x11 (sec*1000)
+        legg_u32(native, 0xD2807D0C)                    // movz x12, #1000
+        legg_u32(native, 0x9ACC094A)                    // udiv x10, x10, x12 (usec/1000)
+        legg_u32(native, 0x8B0A0129)                    // add x9, x9, x10 (ms)
+    }
     legg_u32(native, 0x910043FF)                        // add sp, sp, #16
     // ms er ein ekte 64-bit-verdi (~1.7e12) — box heile registeret utan sxtw
     // (emit_ncval_alloc trunkerer til 32-bit via sxtw, som gjer ms negativ).
@@ -8286,8 +8377,11 @@ funksjon ncd_host_blokk(order, funksjonar, fn_start, blokk_start: heiltall) -> o
     // ── tabell ──
     la tab = lengde(r)
     la namn_liste: liste_tekst = []
+    // Lambda-kroppar krev ein separat capture-kontekst. Eit namn skal aldri
+    // kunne gå rundt typevakta og kalle ein slik kropp utan capture-argument.
+    la lambdas = ncval_lambda_captures(funksjonar,builtin.nøkler(funksjonar))
     for fnm i order {
-        hvis finnes_nøkkel(fn_start, fnm) og finnes_nøkkel(funksjonar, fnm) { legg_til(namn_liste, tekst(fnm)) }
+        hvis finnes_nøkkel(fn_start, fnm) og finnes_nøkkel(funksjonar, fnm) og ikkje finnes_nøkkel(lambdas,fnm) { legg_til(namn_liste, tekst(fnm)) }
     }
     la n = lengde(namn_liste)
     la namn_base = tab + 8 + n * 24
@@ -8338,7 +8432,7 @@ funksjon ncd_host_blokk(order, funksjonar, fn_start, blokk_start: heiltall) -> o
     ncd_bcond(r, p_ne2, lbl_neste, 1)
     ncd_b(r, p_b_cmp, lbl_cmp)
     ncd_b(r, p_b_loop, lbl_loop)
-    returner {"kode": r, "finst": off_finst, "kall": off_kall}
+    returner {"kode": r, "finst": off_finst, "kall": off_kall,"oppslag":lbl_opp}
 }
 
 funksjon ncd_legg_u64(r: liste_heiltall, v: heiltall) -> heiltall {
@@ -10160,9 +10254,17 @@ funksjon ncval_reachable(entry: tekst, funksjonar, ekstra_roter, ruting: boolsk)
     // er nåbar, blir difor heile selfhost.vm-modulen rot, og BFS-en held fram.
     la brukar_host = usann
     la host_rot_lagt = usann
+    la dynamisk = usann la dyn_namn = [] la dyn_sett = {} la dyn_pos = 0
     la k = 0
-    mens k < lengde(order) eller (brukar_host og ikkje host_rot_lagt) {
+    mens k < lengde(order) eller (brukar_host og ikkje host_rot_lagt) eller (dynamisk og dyn_pos < lengde(dyn_namn)) {
         hvis k >= lengde(order) {
+            hvis dynamisk og dyn_pos < lengde(dyn_namn) {
+                mens dyn_pos < lengde(dyn_namn) {
+                    la dn = dyn_namn[dyn_pos] dyn_pos = dyn_pos+1
+                    hvis ikkje finnes_nøkkel(sett,dn) { sett[dn] = 1 legg_til(order,dn) }
+                }
+                fortsett
+            }
             host_rot_lagt = sann
             for hk i builtin.nøkler(funksjonar) {
                 la hnamn = tekst(hk)
@@ -10180,8 +10282,26 @@ funksjon ncval_reachable(entry: tekst, funksjonar, ekstra_roter, ruting: boolsk)
             la i = 0
             mens i < lengde(kode) {
                 la ins = kode[i]
+                // Statiske registreringsnamn er røter berre når dynamisk
+                // dispatch er nåbar. Kvar ny kropp kan registrere fleire namn.
+                hvis opcode(ins) == "PUSH_CONST" og lengde(ins) == 2 og builtin.type(ins[1]) == "tekst" og finnes_nøkkel(funksjonar,ins[1]) og ikkje finnes_nøkkel(dyn_sett,ins[1]) {
+                    dyn_sett[ins[1]] = 1 legg_til(dyn_namn,ins[1])
+                }
                 hvis opcode(ins) == "CALL" og lengde(ins) == 3 og builtin.type(ins[1]) == "tekst" {
                     la namn = ins[1]
+                    hvis namn == "builtin.ncb_call_fn" eller namn == "ncb_call_fn" {
+                        hvis ikkje dynamisk {
+                            dynamisk = sann
+                            // Brukarfunksjonar i entry-modulen kan veljast frå
+                            // input utan at eit literal med heile namnet finst.
+                            la modul = ncd_fn_modul(funksjonar,entry)
+                            for candidate i builtin.nøkler(funksjonar) {
+                                hvis ncd_fn_modul(funksjonar,candidate) == modul og ikkje finnes_nøkkel(dyn_sett,candidate) {
+                                    dyn_sett[candidate] = 1 legg_til(dyn_namn,candidate)
+                                }
+                            }
+                        }
+                    }
                     hvis namn == "builtin.host_kall" eller namn == "host_kall" { brukar_host = sann }
                     hvis finnes_nøkkel(funksjonar, namn) og ikkje er_ncval_builtin(namn) og ikkje finnes_nøkkel(sett, namn) {
                         sett[namn] = 1
@@ -10340,10 +10460,38 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
     }
     la pending_ctrl_slot = 0 - 1
     la pending_val_slot = 0 - 1
+    la cleanup_base_slot = 0 - 1
+    la finally_unwind_label = ""
     hvis fn_brukar_finally {
         pending_ctrl_slot = variabel_antal
         pending_val_slot = variabel_antal + 1
-        variabel_antal = variabel_antal + 2
+        cleanup_base_slot = variabel_antal + 2
+        variabel_antal = variabel_antal + 3
+        // Ei funksjon må aldri hoppe inn i kallaren sin finally med eiga x26/SP.
+        // Catch-grensa gjenopprettar denne ramma når eit barn propagere eit kast
+        // (òg runtimefeil som går direkte til __throw_dispatch__). Eigne cleanup-
+        // postar blir tømde før grensa blir fjerna og kastet går vidare.
+        la brukte = {}
+        for ins i kode { hvis opcode(ins) == "LABEL" { brukte[ins[1]] = sann } }
+        finally_unwind_label = "__nc_finally_unwind__"
+        mens finnes_nøkkel(brukte, finally_unwind_label) { finally_unwind_label = finally_unwind_label + "_" }
+        la omslutta = [["TRY_BEGIN", finally_unwind_label, "*"]]
+        for ins i kode {
+            // Runtimefeil frå eit barn går direkte til dispatch. Ei lokal
+            // grense over kvar aktiv cleanup må difor vinne over catch utanfor
+            // denne finally-en. Unwind-labelen kastar på nytt med rett ramme.
+            hvis opcode(ins) == "FINALLY_RUN" { legg_til(omslutta,["TRY_END"]) }
+            legg_til(omslutta, ins)
+            hvis opcode(ins) == "FINALLY_PUSH" { legg_til(omslutta,["TRY_BEGIN",finally_unwind_label,"*"]) }
+        }
+        legg_til(omslutta, ["LABEL", finally_unwind_label])
+        // Dispatch held den valde handleren installert (vanleg catch har sin
+        // eigen TRY_END). Fjern den syntetiske grensa før re-kast, elles
+        // vel runtimefeilen same grense på nytt utan å tømme cleanup.
+        legg_til(omslutta, ["TRY_END"])
+        legg_til(omslutta, ["LOAD_EXCEPTION"])
+        legg_til(omslutta, ["THROW"])
+        kode = omslutta
     }
     // A5 (som x86-AOT sin handler-count-slot): ein funksjon med TRY_BEGIN lagrar
     // __exc_top__ ved inngang og set han tilbake ved RETURN. Utan dette lak kvar
@@ -10351,7 +10499,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
     // VM-en (vm.no) skjer det per tolka kall, og 256-post-regionen rann over i
     // miljø-overlayet som ligg rett etter (SIGSEGV i miljo_hent).
     la exc_slot = 0 - 1
-    hvis ikkje is_entry og finnes_nøkkel(globals, "__exc_top__") {
+    hvis (ikkje is_entry eller fn_brukar_finally) og finnes_nøkkel(globals, "__exc_top__") {
         la ts = 0
         mens ts < lengde(kode) {
             hvis opcode(kode[ts]) == "TRY_BEGIN" { exc_slot = variabel_antal  ts = lengde(kode) } ellers { ts = ts + 1 }
@@ -10389,7 +10537,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             bci = bci + 1
         }
     }
-    hvis exc_slot >= 0 {
+    hvis exc_slot >= 0 og ikkje is_entry {
         legg_u32(native, 0xF9400320 | (globals["__exc_top__"] << 10) | 10)  // ldr x10, [x25, #ET*8]
         legg_u32(native, 0xF9000340 | (exc_slot << 10) | 10)                // str x10, [x26, #slot*8]
     }
@@ -10441,6 +10589,14 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             mi = mi + 1
         }
     }
+    hvis exc_slot >= 0 og is_entry {
+        legg_u32(native, 0xF940032A | (globals["__exc_top__"] << 10))
+        legg_u32(native, 0xF900034A | (exc_slot << 10))
+    }
+    hvis fn_brukar_finally {
+        legg_u32(native, 0xF940032A | (globals["__cleanup_top__"] << 10))
+        legg_u32(native, 0xF900034A | (cleanup_base_slot << 10))
+    }
     // A4: safepoint i prologen — etter at parametrane (og closure-fangstane) ligg i ramma
     // og, i entry, etter GC-init. Ingen rå payload-peikar er levande her.
     la gc_modus = ncval_gc_på()
@@ -10453,6 +10609,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
     // Vi noterer djupna ved kvart hopp og set djupn = notert verdi på etiketten,
     // så registeret/heimen JUMP_IF_FALSE les stemmer med runtime-stakken.
     la label_djupn = {}
+    hvis fn_brukar_finally { label_djupn[finally_unwind_label] = 0 }
     la grein_patchar = []
     la ferdig = usann
     la i = 0
@@ -11122,10 +11279,9 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             // identisk). Om cleanup ikkje er tom → køyr finally med pending=return.
             hvis fn_brukar_finally {
                 la gCT_r = globals["__cleanup_top__"]
-                la gCB_r = globals["__cleanup_base__"]
                 la gET_r = globals["__exc_top__"]
                 legg_u32(native, 0xF9400320 | (gCT_r << 10) | 10)  // ldr x10, [x25, #CT*8]
-                legg_u32(native, 0xF9400320 | (gCB_r << 10) | 11)  // ldr x11, [x25, #CB*8]
+                legg_u32(native, 0xF940034B | (cleanup_base_slot << 10)) // eiga cleanup-grense
                 legg_u32(native, 0xEB0B015F)                       // cmp x10, x11
                 la p_beq_norm = lengde(native)
                 legg_u32(native, 0)                                // b.eq normal_return
@@ -11133,6 +11289,9 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                 legg_u32(native, 0xF9000320 | (gCT_r << 10) | 10)  // str x10, [x25, #CT*8]
                 legg_u32(native, 0xF9400149)                       // ldr x9, [x10]  (finally-adr)
                 legg_u32(native, 0xF940054C)                       // ldr x12, [x10, #8] (lagra exc_top)
+                legg_u32(native, 0xF940032D | (gET_r << 10))       // gjeldande exc_top
+                legg_u32(native, agc.e_cmp(12, 13))
+                legg_u32(native, agc.e_csel(12, 12, 13, 3))        // min: aldri gjenoppliv poppa handler
                 legg_u32(native, 0xF9000320 | (gET_r << 10) | 12)  // str x12, [x25, #ET*8] (prune)
                 legg_u32(native, 0xD2800026)                       // movz x6, #1  (pending=return)
                 legg_u32(native, 0xF9000346 | (pending_ctrl_slot << 10)) // str x6, [x26, #PC*8]
@@ -11234,11 +11393,10 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             // re-kastar (nøsta finallys via iterasjon). Elles vanleg dispatch.
             hvis fn_brukar_finally {
                 la gCT_t = globals["__cleanup_top__"]
-                la gCB_t = globals["__cleanup_base__"]
                 la gET_t = globals["__exc_top__"]
                 la gEV_t = globals["__exc_val__"]
                 legg_u32(native, 0xF9400320 | (gCT_t << 10) | 10)  // ldr x10, [x25, #CT*8]
-                legg_u32(native, 0xF9400320 | (gCB_t << 10) | 11)  // ldr x11, [x25, #CB*8]
+                legg_u32(native, 0xF940034B | (cleanup_base_slot << 10)) // berre eigne cleanup-postar
                 legg_u32(native, 0xEB0B015F)                       // cmp x10, x11
                 la p_beq_disp = lengde(native)
                 legg_u32(native, 0)                                // b.eq do_dispatch
@@ -11257,7 +11415,23 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                 legg_u32(native, 0xD61F0120)                       // br x9  (til finally)
                 la lbl_do_disp = lengde(native)
                 skriv_u32(native, p_beq_disp, 0x54000000 | ((((lbl_do_disp - p_beq_disp) / 4) & 0x7FFFF) << 5))
-                skriv_u32(native, p_bne_disp, 0x54000001 | ((((lbl_do_disp - p_bne_disp) / 4) & 0x7FFFF) << 5))
+                // Berre ein NYARE handler inni cleanup skal ha prioritet.
+                skriv_u32(native, p_bne_disp, 0x54000003 | ((((lbl_do_disp - p_bne_disp) / 4) & 0x7FFFF) << 5))
+                // Ved eigen syntetisk grense og tom eiga cleanup: fjern grensa
+                // før dispatch til kallaren. Elles skal brukerens handler stå.
+                legg_u32(native, 0xF940032D | (gET_t << 10))
+                legg_u32(native, 0xF940034B | (exc_slot << 10))
+                legg_u32(native, agc.e_add_i(12, 11, 80))
+                legg_u32(native, agc.e_cmp(13, 12))
+                la p_ikkje_eiga = lengde(native) legg_u32(native, 0)
+                legg_u32(native, 0xF940032A | (gCT_t << 10))
+                legg_u32(native, 0xF940034C | (cleanup_base_slot << 10))
+                legg_u32(native, agc.e_cmp(10, 12))
+                la p_ikkje_tom = lengde(native) legg_u32(native, 0)
+                legg_u32(native, 0xF900032B | (gET_t << 10))
+                la pop_slutt = lengde(native)
+                skriv_u32(native, p_ikkje_eiga, 0x54000001 | ((((pop_slutt-p_ikkje_eiga)/4) & 0x7FFFF) << 5))
+                skriv_u32(native, p_ikkje_tom, 0x54000001 | ((((pop_slutt-p_ikkje_tom)/4) & 0x7FFFF) << 5))
             }
             la p_bl_td = lengde(native)
             legg_u32(native, 0x94000000)                        // bl __throw_dispatch__
@@ -11283,7 +11457,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             djupn = djupn + 1
         } ellers hvis op == "BUILD_LAMBDA" {
             // M3: instr = ["BUILD_LAMBDA", lam_namn, [capnamn...]]. Byggjer ein
-            // tagg-6 closure {fn_addr, capture_ptr} på heapen. capture_ptr = tagg-5
+            // tagg-8 closure {fn_addr, capture_ptr, aritet, liste-ABI}. capture_ptr = tagg-5
             // kart med dei frie verdiane lesne frå denne (ytre) ramma sine slots.
             hvis lengde(instr) < 3 eller builtin.type(instr[1]) != "tekst" {
                 returner {"ok": "usann", "error": "NcVal BUILD_LAMBDA krev namn og capture-liste", "image": []}
@@ -11325,17 +11499,22 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             legg_u32(native, 0xF2A0000A)                     // movk x10, #0, lsl16 (patch: delta hi16)
             legg_u32(native, 0x8B0A0129)                     // add x9, x9, x10     (x9 = fn_addr)
             legg_til(bl_patchar, [p_lam, lamnamn, "lamaddr"])
-            // 3. closure_data = [fn_addr][capture_ptr] i x11 → boks tagg-6.
+            // 3. closure_data = [fn_addr][capture_ptr][aritet][liste-ABI], 32 byte.
             hvis gcm_lam {
-                agc.alloc_imm(native, 16, 11, os)            // A4: closure_data frå __gc_alloc (16-aligna)
+                agc.alloc_imm(native, 32, 11, os)            // fn, capture, aritet, liste-ABI
             } ellers {
                 legg_u32(native, 0xAA1C03EB)                 // mov x11, x28  (closure_data-base)
             }
             legg_u32(native, 0xF9000169)                     // str x9, [x11]       (fn_addr)
             legg_u32(native, 0xF900056C)                     // str x12, [x11, #8]  (capture_ptr)
-            hvis ikkje gcm_lam { legg_u32(native, 0x9100439C) }  // add x28, x28, #16
+            last_heiltall(native,10,lengde(funksjonar[lamnamn]["params"]))
+            legg_u32(native,agc.e_str(10,11,16))
+            la liste_abi = 0
+            hvis finnes_nøkkel(funksjonar[lamnamn],"closure_args_list") og funksjonar[lamnamn]["closure_args_list"] == sann { liste_abi = 1 }
+            last_heiltall(native,10,liste_abi) legg_u32(native,agc.e_str(10,11,24))
+            hvis ikkje gcm_lam { legg_u32(native, 0x9100839C) }  // add x28, x28, #32
             la ldst = opnd_push_reg(djupn, memmode)
-            emit_ncval_alloc_ptr(native, 11, ldst, 6)        // closure NcVal (tagg 6) → operand
+            emit_ncval_alloc_ptr(native, 11, ldst, agc.TAGG_CLOSURE())
             opnd_ut(native, djupn, ldst, memmode, home_off)
             djupn = djupn + 1
         } ellers hvis op == "CALL_VALUE" {
@@ -11344,6 +11523,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             // kall (blr) med capture som etterfølgjande argument x[argc].
             hvis lengde(instr) < 2 { returner {"ok": "usann", "error": "NcVal CALL_VALUE krev argc", "image": []} }
             la nargs = instr[1]
+            hvis nargs < 0 { returner {"ok":"usann","error":"NcVal CALL_VALUE krev ikkje-negativ argc","image":[]} }
             hvis djupn < nargs + 1 { returner {"ok": "usann", "error": "NcVal CALL_VALUE underflyt", "image": []} }
             hvis nargs > 7 { returner {"ok": "usann", "error": "NcVal closure-kall støttar høgst 7 argument", "image": []} }
             // closure NcVal → x11; closure_data → x12; fn_addr → x13; capture → x14.
@@ -11352,7 +11532,16 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             } ellers {
                 legg_u32(native, 0xAA0003EB | (ncval_opreg(djupn - 1) << 16))       // mov x11, Xclosure
             }
+            legg_u32(native,agc.e_cmp_i(11,0))
+            ncd_ncb_guard(native,bl_patchar,0,"__feil_type_closure")
+            legg_u32(native,agc.e_ldr(9,11,0))
+            legg_u32(native,agc.e_cmp_i(9,agc.TAGG_CLOSURE()))
+            ncd_ncb_guard(native,bl_patchar,1,"__feil_type_closure")
             legg_u32(native, 0xF940056C)                     // ldr x12, [x11, #8]  (closure_data)
+            la liste_done = emit_closure_listekall(native,nargs,djupn-1-nargs,memmode,home_off)
+            legg_u32(native,agc.e_ldr(9,12,16))
+            legg_u32(native,agc.e_cmp_i(9,nargs))
+            ncd_ncb_guard(native,bl_patchar,1,"__feil_type_closure_aritet")
             legg_u32(native, 0xF940018D)                     // ldr x13, [x12]      (fn_addr)
             legg_u32(native, 0xF940058E)                     // ldr x14, [x12, #8]  (capture)
             la a = 0
@@ -11366,6 +11555,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
             }
             legg_u32(native, 0xAA0003E0 | (14 << 16) | nargs)  // mov X[nargs], x14  (capture)
             legg_u32(native, 0xD63F01A0)                       // blr x13
+            ncd_b(native,liste_done,lengde(native))
             hvis memmode {
                 legg_u32(native, 0xF9000340 | ((home_off + djupn - 1 - nargs) << 10) | 0)  // str x0, [x26, #home(dst)]
             } ellers {
@@ -11716,7 +11906,7 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     emit_ncval_alloc(native, 9, r2, 2)
                     opnd_ut(native, djupn - 2, r2, memmode, home_off)
                     djupn = djupn - 1
-                } ellers hvis (kallnamn == "type" eller kallnamn == "builtin.type") og lengde(instr) == 3 og instr[2] == 1 {
+                } ellers hvis (kallnamn == "type" eller kallnamn == "builtin.type" eller kallnamn == "type_av" eller kallnamn == "builtin.type_av") og lengde(instr) == 3 og instr[2] == 1 {
                     hvis djupn < 1 { returner {"ok": "usann", "error": "NcVal type krev 1 arg", "image": []} }
                     emit_type_ncval(native, r1, r1)
                     opnd_ut(native, djupn - 1, r1, memmode, home_off)
@@ -11724,10 +11914,11 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     hvis djupn < 1 { returner {"ok": "usann", "error": "NcVal nøkler krev 1 arg", "image": []} }
                     emit_noekler(native, r1, r1)
                     opnd_ut(native, djupn - 1, r1, memmode, home_off)
-                } ellers hvis (kallnamn == "tid_ms" eller kallnamn == "builtin.tid_ms" eller kallnamn == "now_ms" eller kallnamn == "builtin.now_ms") og lengde(instr) == 3 og instr[2] == 0 {
+                } ellers hvis (ncval_avkort_builtin(kallnamn) == "tid_ms" eller ncval_avkort_builtin(kallnamn) == "now_ms" eller ncval_avkort_builtin(kallnamn) == "timestamp" eller ncval_avkort_builtin(kallnamn) == "tid_no" eller ncval_avkort_builtin(kallnamn) == "unix_timestamp") og lengde(instr) == 3 og instr[2] == 0 {
                     hvis ikkje memmode og djupn >= 6 { returner {"ok": "usann", "error": "NcVal operand-stakk full (>6, x25 reservert globals)", "overflow": "sann", "image": []} }
                     la td = opnd_push_reg(djupn, memmode)
-                    emit_tid_ms(native, td, os)
+                    la tidsnamn = ncval_avkort_builtin(kallnamn)
+                    emit_tid_epoke(native, td, os, tidsnamn == "timestamp" eller tidsnamn == "tid_no" eller tidsnamn == "unix_timestamp")
                     opnd_ut(native, djupn, td, memmode, home_off)
                     djupn = djupn + 1
                 } ellers hvis (kallnamn == "verdier" eller kallnamn == "builtin.verdier") og lengde(instr) == 3 og instr[2] == 1 {
@@ -11802,7 +11993,8 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     hvis djupn < 1 { returner {"ok": "usann", "error": "NcVal exec_prosess krev 1 arg", "image": []} }
                     emit_prosess_spawn_req(native, r1, r1, os)
                     opnd_ut(native, djupn - 1, r1, memmode, home_off)
-                } ellers hvis (kallnamn == "sha256_bytes" eller kallnamn == "builtin.sha256_bytes") og lengde(instr) == 3 og instr[2] == 1 {
+                } ellers hvis (kallnamn == "sha256_bytes" eller kallnamn == "builtin.sha256_bytes" eller kallnamn == "sha256_bytes_hex" eller kallnamn == "builtin.sha256_bytes_hex") og lengde(instr) == 3 og instr[2] == 1 {
+                    // Begge byte-ABI-namna returnerer same 64-teikns hex-digest.
                     // MERK: emit_sha256_bytes les ei LISTE av boksa-int (8-byte
                     // stride, deref). sha256(tekst) har rå-byte-layout og MÅ IKKJE
                     // gå hit — den fell gjennom til ncval_gap_rute → std.sha256.hash
@@ -11986,6 +12178,61 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     hvis rk_j == -2 { returner {"ok": "usann", "error": "NcVal operand-stakk full (json-ruting)", "overflow": "sann", "image": []} }
                     hvis rk_j < 0 { returner {"ok": "usann", "error": "NcVal json-ruting arg-underflyt: " + kallnamn, "image": []} }
                     djupn = rk_j
+                } ellers hvis kallnamn == "builtin.ncb_call_fn" eller kallnamn == "ncb_call_fn" {
+                    hvis lengde(instr) == 3 og instr[2] == 0 {
+                        hvis ikkje memmode og djupn >= 6 { returner {"ok":"usann","error":"NcVal operand-stakk full (ncb_call_fn)","overflow":"sann","image":[]} }
+                        la dst = opnd_push_reg(djupn,memmode)
+                        last_heiltall(native,9,0) emit_ncval_alloc_int(native,9,dst)
+                        opnd_ut(native,djupn,dst,memmode,home_off) djupn = djupn+1
+                    } ellers {
+                    hvis lengde(instr) != 3 eller instr[2] < 1 eller instr[2] > 65 eller djupn < instr[2] {
+                        returner {"ok":"usann","error":"NcVal ncb_call_fn krev namn og 0..64 argument","image":[]}
+                    }
+                    la count = instr[2]-1 la base = djupn-instr[2]
+                    la fnreg = opnd_les(native,base,0,memmode,home_off)
+                    legg_u32(native,agc.e_cmp_i(fnreg,0))
+                    ncd_ncb_guard(native,bl_patchar,0,"__feil_ncb_type")
+                    legg_u32(native,agc.e_ldr(9,fnreg,0))
+                    legg_u32(native,agc.e_cmp_i(9,agc.TAGG_CLOSURE()))
+                    la named_branch = lengde(native) legg_u32(native,0)
+                    legg_u32(native,agc.e_ldr(12,fnreg,8))
+                    la liste_done = emit_closure_listekall(native,count,base+1,memmode,home_off)
+                    legg_u32(native,agc.e_ldr(15,12,16)) legg_u32(native,agc.e_cmp_i(15,count))
+                    ncd_ncb_guard(native,bl_patchar,1,"__feil_ncb_aritet")
+                    hvis count > 7 {
+                        la fail = lengde(native) legg_u32(native,0) legg_til(bl_patchar,[fail,"__feil_ncb_aritet"])
+                    } ellers {
+                        legg_u32(native,agc.e_ldr(14,12,0)) legg_u32(native,agc.e_ldr(16,12,8))
+                        la ci = 0 mens ci < count {
+                            la src = opnd_les(native,base+1+ci,0,memmode,home_off)
+                            legg_u32(native,agc.e_mov(ci,src)) ci = ci+1
+                        }
+                        legg_u32(native,agc.e_mov(count,16)) legg_u32(native,agc.e_blr(14))
+                    }
+                    la closure_done = lengde(native) legg_u32(native,0)
+                    ncd_b(native,liste_done,closure_done)
+                    ncd_bcond(native,named_branch,lengde(native),1)
+                    legg_u32(native,agc.e_cmp_i(9,3))
+                    ncd_ncb_guard(native,bl_patchar,1,"__feil_ncb_type")
+                    legg_u32(native,agc.e_mov(0,fnreg))
+                    la lp = lengde(native) legg_u32(native,0) legg_til(bl_patchar,[lp,"__ncb_lookup__"])
+                    legg_u32(native,agc.e_cmp_i(13,0)) ncd_ncb_guard(native,bl_patchar,0,"__feil_ncb_namn")
+                    legg_u32(native,agc.e_ldr(15,13,16)) legg_u32(native,agc.e_cmp_i(15,count))
+                    ncd_ncb_guard(native,bl_patchar,1,"__feil_ncb_aritet")
+                    legg_u32(native,agc.e_ldr(14,13,8)) legg_u32(native,agc.e_add(14,9,14))
+                    la stack = 0 hvis count > 8 { stack = ((count-8)*8+15)/16*16 legg_u32(native,agc.e_sub_i(31,31,stack)) }
+                    la ai = 0
+                    mens ai < count {
+                        la src = opnd_les(native,base+1+ai,0,memmode,home_off)
+                        hvis ai < 8 { legg_u32(native,agc.e_mov(ai,src)) }
+                        ellers { legg_u32(native,agc.e_str(src,31,(ai-8)*8)) }
+                        ai = ai+1
+                    }
+                    legg_u32(native,agc.e_blr(14))
+                    hvis stack > 0 { legg_u32(native,agc.e_add_i(31,31,stack)) }
+                    ncd_b(native,closure_done,lengde(native))
+                    opnd_ut(native,base,0,memmode,home_off) djupn = base+1
+                    }
                 } ellers hvis (kallnamn == "host_finst" eller kallnamn == "builtin.host_finst") og lengde(instr) == 3 og instr[2] == 1 {
                     // A5: verts-funksjonstabellen (ncd_host_blokk) — vertsstyrt selfhost.vm.
                     hvis djupn < 1 { returner {"ok": "usann", "error": "NcVal host_finst krev 1 arg", "image": []} }
@@ -12336,6 +12583,38 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     emit_ncval_alloc(native, 9, r3, 1)
                     opnd_ut(native, djupn - 3, r3, memmode, home_off)
                     djupn = djupn - 2
+                } ellers hvis ncval_avkort_builtin(kallnamn) == "pthread_spawn_native" eller ncval_avkort_builtin(kallnamn) == "pthread_join_native" eller ncval_avkort_builtin(kallnamn) == "pthread_now_ms" {
+                    la hook = ncval_avkort_builtin(kallnamn)
+                    la arity = 0 la target = "__pthread_now_ms_raw__"
+                    hvis hook == "pthread_spawn_native" { arity = 2 target = "__pthread_spawn_raw__" }
+                    hvis hook == "pthread_join_native" { arity = 1 target = "__pthread_join_raw__" }
+                    hvis os != "macos" eller lengde(instr) != 3 eller instr[2] != arity eller djupn < arity {
+                        returner {"ok":"usann","error":"NcVal pthread hook krev macos og korrekt aritet: "+hook,"image":[]}
+                    }
+                    hvis arity == 0 og ikkje memmode og djupn >= 6 {
+                        returner {"ok":"usann","error":"NcVal operand-stakk full (pthread)","overflow":"sann","image":[]}
+                    }
+                    hvis arity == 2 {
+                        legg_u32(native,0xF9400400 | (r2 << 5)) // rå descriptor -> x0
+                        legg_u32(native,0xF9400400 | (r1 << 5) | 2) // stakk -> x2
+                    }
+                    hvis arity == 1 { legg_u32(native,0xF9400400 | (r1 << 5)) }
+                    la pb = lengde(native) legg_u32(native,0) legg_til(bl_patchar,[pb,"__pthread_importbase__"])
+                    la pc = lengde(native) legg_u32(native,0) legg_til(bl_patchar,[pc,target])
+                    la dst = ncval_opreg(djupn-arity)
+                    hvis memmode { dst = 11 }
+                    emit_ncval_alloc_ptr(native,0,dst,1)
+                    opnd_ut(native,djupn-arity,dst,memmode,home_off)
+                    djupn = djupn-arity+1
+                } ellers hvis ncval_avkort_builtin(kallnamn) == "appkit_operation" {
+                    hvis os != "macos" eller lengde(instr) != 3 eller instr[2] != 1 eller djupn < 1 {
+                        returner {"ok":"usann","error":"AppKit krev macos-arm64 og éin request-peikar","image":[]}
+                    }
+                    legg_u32(native,0xF9400400 | (r1 << 5))
+                    la pb = lengde(native) legg_u32(native,0) legg_til(bl_patchar,[pb,"__appkit_importbase__"])
+                    la pc = lengde(native) legg_u32(native,0) legg_til(bl_patchar,[pc,"__appkit_operation_raw__"])
+                    emit_ncval_alloc_ptr(native,0,r1,1)
+                    opnd_ut(native,djupn-1,r1,memmode,home_off)
                 } ellers hvis (kallnamn == "raw_call" eller kallnamn == "builtin.raw_call") og lengde(instr) == 3 og instr[2] == 2 {
                     // A2: raw_call(adr, argp) → heiltal: kallar AAPCS64-maskinkode på adr med
                     // x0 = argp (rå), boksar x0. Callee-saved x19–x28 må vere urørte (AAPCS64).
@@ -12675,6 +12954,12 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     // AArch64-kallkonvensjon som ei vanleg brukarfunksjon:
                     // argument i x0..x(n-1) (NcVal-peikarar), `bl`, resultat i x0.
                     la mål_namn = ncval_gap_rute(kallnamn)
+                    hvis ncval_avkort_builtin(kallnamn) == "kompiler_fil" og instr[2] != 2 {
+                        returner {"ok":"usann","error":"NcVal kompiler_fil krev 2 argument","image":[]}
+                    }
+                    hvis (ncval_avkort_builtin(kallnamn) == "thread_spawn" eller ncval_avkort_builtin(kallnamn) == "thread_join") og instr[2] != 1 {
+                        returner {"ok":"usann","error":"NcVal thread spawn/join krev 1 argument","image":[]}
+                    }
                     la rk_res = emit_rute_kall(native, mål_namn, instr[2], djupn, memmode, home_off, bl_patchar)
                     hvis rk_res == -2 { returner {"ok": "usann", "error": "NcVal operand-stakk full (ruting)", "overflow": "sann", "image": []} }
                     hvis rk_res < 0 { returner {"ok": "usann", "error": "NcVal ruting-arg underflyt/over 8: " + kallnamn, "image": []} }
@@ -13424,6 +13709,40 @@ funksjon ncval_tom_liste_med_plass(kapasitet: heiltall) -> liste_heiltall {
     returner l
 }
 
+// Berre ordinær Mach-O-lenking brukar denne libSystem-halen. Importbasen
+// blir berekna etter endeleg kodelengd, utan å samle kodefragmenta.
+funksjon ncval_pthread_hale(patches, image, starts, os: tekst) -> heiltall {
+    la needed = usann
+    for patch i patches { hvis builtin.starts_with(tekst(patch[1]),"__pthread_") { needed = sann } }
+    hvis ikkje needed { returner -1 }
+    hvis os != "macos" { kast "pthread-importar krev macOS Mach-O" }
+    la pc = lengde(image)
+    starts["__pthread_importbase__"] = pc
+    legg_u32(image,0x10000001) // adr x1,.
+    legg_u32(image,0xD2800009) legg_u32(image,0xF2A00009)
+    legg_u32(image,0x8B090021) legg_u32(image,0xD65F03C0) // add x1,x1,x9; ret
+    la runtime = pthread_rt.program() la base = lengde(image)
+    starts["__pthread_spawn_raw__"] = base+runtime["spawn"]
+    starts["__pthread_join_raw__"] = base+runtime["join"]
+    starts["__pthread_now_ms_raw__"] = base+runtime["now_ms"]
+    for byte i runtime["code"] { legg_til(image,byte) }
+    returner pc
+}
+funksjon ncval_appkit_hale(patches,image,starts,os: tekst) -> heiltall {
+    la needed = usann
+    for patch i patches { hvis builtin.starts_with(tekst(patch[1]),"__appkit_") { needed = sann } }
+    hvis ikkje needed { returner -1 }
+    hvis os != "macos" { kast "AppKit-importar krev macOS" }
+    la pc = lengde(image) starts["__appkit_importbase__"] = pc
+    legg_u32(image,0x10000001) legg_u32(image,0xD2800009) legg_u32(image,0xF2A00009)
+    legg_u32(image,0x8B090021) legg_u32(image,0xD65F03C0)
+    starts["__appkit_operation_raw__"] = lengde(image)
+    la runtime=appkit_rt.program_delar()
+    starts["__appkit_callback_got__"] = lengde(image)+runtime["callback_got"]
+    for byte i runtime["code"] { legg_til(image,byte) }
+    returner pc
+}
+
 // Fase 2: NCB → Mach-O via den fulle NcVal-stakk-VM-en. Same fold/inline-front
 // som kompiler_ncb, men kompilerer over heap-NcVal i staden for rå register.
 // Fase 5: kompiler heile programmet (entry + alle nåbare brukarfunksjonar) til
@@ -13448,7 +13767,7 @@ funksjon ncval_compile_program(ncb, os) -> ordbok_tekst {
         mens j < lengde(del) { legg_til(image, del[j]) j = j + 1 }
         dk = dk + 1
     }
-    returner {"ok": "sann", "error": "", "image": image, "fn_start": res["fn_start"]}
+    returner {"ok": "sann", "error": "", "image": image, "fn_start": res["fn_start"], "imports":res["imports"]}
 }
 
 // Finn delen som posisjonen `pos` (i heile biletet) ligg i: største k med start[k] <= pos.
@@ -13543,13 +13862,13 @@ funksjon ncval_compile_program_delar(ncb, os) -> ordbok_tekst {
             }
             hvis gop == "TRY_BEGIN" { brukar_try = sann }
             hvis gop == "FINALLY_PUSH" { brukar_finally = sann brukar_try = sann }  // Omgang 7: defer/finally treng __exc + __cleanup
-            hvis gop == "THROW" { brukar_try = sann }  // kast utan try treng òg __exc + __throw_dispatch__
+            hvis gop == "THROW" eller gop == "CALL_VALUE" { brukar_try = sann }  // closure-feil treng òg unntaksbokføring utan try
             hvis gop == "CALL" og lengde(gcode[gi]) == 3 og (gcode[gi][1] == "miljo_sett" eller gcode[gi][1] == "builtin.miljo_sett") { brukar_env = sann }
             // feil()-builtinen og NATIV-GAP-stubbane kastar via same handler-
             // maskineri som THROW; sørg for at __exc-globalane finst.
             hvis gop == "CALL" og lengde(gcode[gi]) == 3 og builtin.type(gcode[gi][1]) == "tekst" {
                 la gapnamn = tekst(gcode[gi][1])
-                hvis gapnamn == "feil" eller gapnamn == "builtin.feil" eller ncval_gap_stub(gapnamn) {
+                hvis gapnamn == "feil" eller gapnamn == "builtin.feil" eller gapnamn == "kall_metode" eller gapnamn == "builtin.kall_metode" eller ncval_gap_stub(gapnamn) {
                     brukar_try = sann
                 }
             }
@@ -13736,7 +14055,7 @@ funksjon ncval_compile_program_delar(ncb, os) -> ordbok_tekst {
     // A5: verts-funksjonstabellen (host_finst/host_kall) — sjå ncd_host_blokk.
     la treng_host = usann
     for hp i all_patchar {
-        hvis hp[1] == "__host_finst" eller hp[1] == "__host_kall" { treng_host = sann }
+        hvis hp[1] == "__host_finst" eller hp[1] == "__host_kall" eller hp[1] == "__ncb_lookup__" { treng_host = sann }
     }
     hvis treng_host {
         la hb_start = lengde(image)
@@ -13745,6 +14064,7 @@ funksjon ncval_compile_program_delar(ncb, os) -> ordbok_tekst {
         la hb = ncd_host_blokk(order, funksjonar, fn_start, bild_lengd + hb_start)
         fn_start["__host_finst"] = hb_start + hb["finst"]
         fn_start["__host_kall"] = hb_start + hb["kall"]
+        fn_start["__ncb_lookup__"] = hb_start+hb["oppslag"]
         for hbyte i hb["kode"] { legg_til(image, hbyte) }
     }
     la treng_join = usann
@@ -13810,6 +14130,26 @@ funksjon ncval_compile_program_delar(ncb, os) -> ordbok_tekst {
     // A4: GC-rutinane (__gc_alloc / __gc_collect) sist, når eit bl-/lamaddr-mål peikar dit.
     agc.legg_til_rutinar(all_patchar, image, fn_start, os)
     akr.legg_til_rutinar(all_patchar, image, fn_start, os, ncval_gc_på())
+    la pthread_pc = ncval_pthread_hale(all_patchar,image,fn_start,os)
+    la appkit_pc = ncval_appkit_hale(all_patchar,image,fn_start,os)
+    la os_imports = []
+    hvis pthread_pc >= 0 { os_imports = pthread_rt.importar() }
+    la appkit_slot = lengde(os_imports)
+    hvis appkit_pc >= 0 { legg_til(os_imports,"_dlopen") legg_til(os_imports,"_dlsym") }
+    hvis pthread_pc >= 0 {
+        la delta = macho_imports.data_offset(bild_lengd+lengde(image))-(768+bild_lengd+pthread_pc)
+        skriv_u32(image,pthread_pc+4,0xD2800009 | ((delta & 65535) << 5))
+        skriv_u32(image,pthread_pc+8,0xF2A00009 | (((delta >> 16) & 65535) << 5))
+    }
+    hvis appkit_pc >= 0 {
+        la delta = macho_imports.data_offset(bild_lengd+lengde(image))+appkit_slot*8-(768+bild_lengd+appkit_pc)
+        skriv_u32(image,appkit_pc+4,0xD2800009 | ((delta & 65535) << 5))
+        skriv_u32(image,appkit_pc+8,0xF2A00009 | (((delta >> 16) & 65535) << 5))
+        la callback_pc=fn_start["__appkit_callback_got__"]
+        la callback_delta=macho_imports.data_offset(bild_lengd+lengde(image))+appkit_slot*8-(768+bild_lengd+callback_pc)
+        skriv_u32(image,callback_pc+4,0xD2800009 | ((callback_delta & 65535) << 5))
+        skriv_u32(image,callback_pc+8,0xF2A00009 | (((callback_delta >> 16) & 65535) << 5))
+    }
     // Halen er ferdig: forskyv det halen la til (fn_start-postar som ikkje er funksjonar,
     // og patchar etter n_patch_funk) frå hale-koordinatar til koordinatar i heile biletet.
     la alle_nøkler = nøkler(fn_start)
@@ -13859,7 +14199,7 @@ funksjon ncval_compile_program_delar(ncb, os) -> ordbok_tekst {
     hvis rapport og lengde(ncval_rapport_stoppa) > 0 {
         returner {"ok": "usann", "error": "NcVal: kompileringa stoppa i " + tekst(lengde(ncval_rapport_stoppa)) + " funksjon(ar)", "image": []}
     }
-    returner {"ok": "sann", "error": "", "delar": frags, "lengd": bild_lengd + lengde(image), "fn_start": fn_start}
+    returner {"ok": "sann", "error": "", "delar": frags, "lengd": bild_lengd + lengde(image), "fn_start": fn_start,"imports":os_imports}
 }
 
 // P0.3 (norscodeos-arm64): skriv eit FRITTSTÅANDE arm64-image — berre dei rå
@@ -13928,7 +14268,15 @@ funksjon kompiler_ncb_ncval(ncb, output: tekst, os: tekst) -> ordbok_tekst {
     la emit_ok = sann
     la emitfeil = ""
     la bytes_skrive = 0
-    prøv { bytes_skrive = macho.skriv_program_delar(output, res["delar"], res["lengd"]) } fang (e) { emit_ok = usann  emitfeil = tekst(e) }
+    prøv {
+        hvis res["imports"] != null og lengde(res["imports"]) > 0 {
+            la gui_imports = usann
+            for name i res["imports"] { hvis name == "_dlopen" { gui_imports = sann } }
+            hvis gui_imports {
+                bytes_skrive = macho_imports.skriv_gui_program_delar(output,res["delar"],res["lengd"],res["imports"])
+            } ellers { bytes_skrive = macho_imports.skriv_program_delar(output,res["delar"],res["lengd"],res["imports"]) }
+        } ellers { bytes_skrive = macho.skriv_program_delar(output,res["delar"],res["lengd"]) }
+    } fang (e) { emit_ok = usann  emitfeil = tekst(e) }
     hvis ikkje emit_ok {
         returner {"ok": "usann", "error": "Mach-O-emitter: " + emitfeil, "format": "Mach-O arm64", "image": []}
     }
@@ -13959,6 +14307,9 @@ funksjon kompiler_ncb_ncval(ncb, output: tekst, os: tekst) -> ordbok_tekst {
 funksjon ncval_plan(ncb) -> ordbok_tekst {
     la normalisert = ncval_normaliser_assert_eq(ncb)
     hvis normalisert["ok"] != "sann" { returner normalisert }
+    // Den eksisterande batch-/pool-planen brukar Linux-rutesettet. Ikkje
+    // arve macOS-ruter frå eit tidlegare monolittisk bygg i same prosess.
+    ncval_gc_os = "linux"
     la entry = ncb["entry"]
     la funksjonar = ncb["functions"]
     hvis entry == null eller funksjonar == null eller funksjonar[entry] == null {
@@ -13987,11 +14338,11 @@ funksjon ncval_plan(ncb) -> ordbok_tekst {
             }
             hvis gop == "TRY_BEGIN" { brukar_try = sann }
             hvis gop == "FINALLY_PUSH" { brukar_finally = sann brukar_try = sann }
-            hvis gop == "THROW" { brukar_try = sann }  // kast utan try treng òg __exc + __throw_dispatch__
+            hvis gop == "THROW" eller gop == "CALL_VALUE" { brukar_try = sann }  // same kontrakt i batch-planen
             hvis gop == "CALL" og lengde(gcode[gi]) == 3 og (gcode[gi][1] == "miljo_sett" eller gcode[gi][1] == "builtin.miljo_sett") { brukar_env = sann }
             hvis gop == "CALL" og lengde(gcode[gi]) == 3 og builtin.type(gcode[gi][1]) == "tekst" {
                 la gapnamn = tekst(gcode[gi][1])
-                hvis gapnamn == "feil" eller gapnamn == "builtin.feil" eller ncval_gap_stub(gapnamn) {
+                hvis gapnamn == "feil" eller gapnamn == "builtin.feil" eller gapnamn == "kall_metode" eller gapnamn == "builtin.kall_metode" eller ncval_gap_stub(gapnamn) {
                     brukar_try = sann
                 }
             }
@@ -14078,6 +14429,38 @@ funksjon ncval_plan(ncb) -> ordbok_tekst {
 // Kompiler utsnittet order[start .. start+count). Returnerer per-funksjon
 // {name, words, patches} der patches = [[rel_off, target], ...] RELATIVE til
 // fragmentstarten (linkaren gjer dei absolutte). globals/order kjem frå planen.
+// Avgrensa worker-inngang: vanlege funksjonsprologar, ikkje prosess-entry/mmap.
+// Kallaren eig privat cache, globals, handler/cleanup og GC-init. Ingen implisitt
+// modul-init eller miljo-overlay kan arve peikarar frå innsendaren sin heap.
+funksjon ncval_compile_worker(ncb, callback: tekst) -> ordbok_tekst {
+    hvis ikkje ncval_gc_flagg() { returner {"ok": "usann", "error": "worker krev NORSCODE_GC_ALLOC=1"} }
+    hvis ncb["functions"] == null eller ncb["functions"][callback] == null {
+        returner {"ok": "usann", "error": "worker manglar callback"}
+    }
+    hvis ncb["functions"][callback]["params"] == null eller lengde(ncb["functions"][callback]["params"]) != 1 {
+        returner {"ok": "usann", "error": "worker-kandidaten krev eitt argument"}
+    }
+    hvis ncb["module_initializers"] != null og lengde(ncb["module_initializers"]) > 0 {
+        returner {"ok": "usann", "error": "worker modul-initialisatorar er ikkje kvalifiserte"}
+    }
+    la input = {"functions": ncb["functions"], "entry": callback, "module_initializers": []}
+    la plan = ncval_plan(input)
+    hvis plan["ok"] != "sann" { returner plan }
+    la globals = plan["globals"]
+    hvis lengde(nøkler(globals)) > 256 eller finnes_nøkkel(globals, "__env_overlay__") {
+        returner {"ok": "usann", "error": "worker global-kontekst er ikkje støtta"}
+    }
+    // Planen byrjar med callback; ein annan entry hindrar prosessprolog i range.
+    input["entry"] = null
+    la r = ncval_compile_range(input, "macos-worker", plan["order"], globals, 0, lengde(plan["order"]))
+    hvis r["ok"] != "sann" { returner r }
+    la linked = ncval_link("macos-worker", r["frags"], globals)
+    hvis linked["ok"] != "sann" { returner linked }
+    linked["globals"] = globals
+    linked["order"] = plan["order"]
+    returner linked
+}
+
 funksjon ncval_compile_range(ncb, os: tekst, order, globals, start: heiltall, count: heiltall) -> ordbok_tekst {
     la normalisert = ncval_normaliser_assert_eq(ncb)
     hvis normalisert["ok"] != "sann" { returner normalisert }

@@ -1,0 +1,17 @@
+# M2 – validering før modulinstallasjon
+
+Oppfølging: [en full CLI med modulvalideringen innebygd](M2_CLI_PREFLIGHT_CANDIDATE.md) er nå bygd og består den utvidede loaderporten i rask VM, skyggeheap og vanlig `run`. Dette følger etter den separate VM-/native-prøven nedenfor. M2 og de bredere verifikasjons-/feilgrensene er fortsatt åpne.
+
+2026-10-30: dynamisk lasting i `selfhost/vm.no` forbereder nå modulens funksjoner før det aktive registeret endres. Tidligere ble funksjonsbytekode først verifisert ved kall, og reload fjernet gamle funksjoner før kloning/navneomskriving av hele den nye modulen var ferdig. En ugyldig modul kunne dermed bli registrert, eller ødelegge en fungerende modul før feilen ble oppdaget.
+
+Kvalifisert på macOS ARM64: prøven består i kilde-VM med både rask modus og skyggeheap, i to målrettede tester og fire loader-regresjoner uten hopp, og i **to native kjøringer** med rask VM og skyggeheap. Det endelige native bygget har `uløyste=0 stubba=0`; begge kjøringene har exit 0, eksakt markør og tom stderr. Strict- og feature-check er grønne. [Attestasjon og rålogger](attestations/m2-module-preflight-2026-10-30/README.md).
+
+`vm_module_prepare` kontrollerer entry og funksjonskart, funksjonsdefinisjoner, parameternavn, instruksjonsform/opcode/operandantall, kall-/containerantall, navn/labels og captures. Den avviser tom kode, duplikate labels og funksjonsnavn som kolliderer etter navneromsomskriving. Funksjonsnavn med `|` avvises fordi tegnet brukes som skilletegn i eierlisten. Den eksisterende kodeverifikatoren kontrollerer labelreferanser. Alle definisjoner klones og omskrives til en midlertidig samling før installasjon. Medsendt `__vm_fast_label_map__` slettes; loaderen stoler ikke på klientens eksekveringscache.
+
+Kallmål omskrives nå bare ved eksakt treff i modulens opprinnelige funksjonskart. Tidligere kunne eksempelvis `builtin.lengde` bli fanget av en lokal funksjon som også het `lengde`, fordi bare siste navnesegment ble sammenlignet. Både `CALL` og `BUILD_LAMBDA` får lokal navneromsomskriving ved eksakt treff.
+
+Reload kan bare erstatte eksisterende funksjoner som står i modulens tidligere eierliste. Strukturell avvisning, kollisjon, trust-/capability-/dependency-feil skjer før cachegenerasjonen økes og før gamle funksjoner fjernes. En vellykket reload øker fortsatt modulens generasjon og installerer den forberedte samlingen.
+
+`tests/test_vm_module_preflight.no` bruker ekte filer og korrekt SHA-256/trust-store. Femten ugyldige førstegangs-/reloadtilfeller må avvises med forventet feiltekst og byteidentisk runtime-register. Prøven kjører den gamle funksjonen etter feilene, kontrollerer uendret modulgenerasjon, og bekrefter deretter en vellykket reload til generasjon 2. Den kontrollerer også eksakt CALL-omskriving og at en medsendt label-cache er fjernet. Ingen manglende-loader-reservevei brukes.
+
+Avgrensning: dette er strukturell forhåndsvalidering, ikke en komplett kontrollflyt-/stackanalyse eller en sikkerhetsgodkjenning av vilkårlig NCB. Metadata, alle operandtyper, modulglobaler, closure-paritet og ressursgrenser trenger videre kvalifisering. Transaksjonsgarantien dekker avvisning før installasjon; feil i JIT-frigjøring, allokering/OOM eller selve commit-fasen er ikke attestert. Flere samtidige reloadere og øvrige OS/native mål gjenstår. Ingen full CLI-generasjon med rettingen er bygd eller promotert i dette delsteget; installert stage-0 er uendret.

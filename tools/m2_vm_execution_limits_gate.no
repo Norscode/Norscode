@@ -1,0 +1,70 @@
+bruk tools.process_runner som process
+bruk tools.nc_test som runner
+bruk tools.m2_runtime_gate som gate
+bruk tools.materialize_runtime_payloads som payload
+bruk std.runtime_filesystem som fs
+funksjon snapshot(root: tekst, cli: tekst, input: tekst) -> ordbok_tekst {
+    la result = {}
+    for path i [cli,root+"/bin/nc",input,root+"/selfhost/vm.no",root+"/selfhost/vm_executor.ncb.json",root+"/selfhost/tooling/ncb_host_run_entry.no",root+"/tools/m2_vm_execution_limits_gate.no",root+"/tools/nc_test.no",root+"/tools/process_runner.no",root+"/tests/fixtures/vm_execution_limits.no"] {
+        result[path] = builtin.sha256_bytes(builtin.fil_les_binær(path))
+    }
+    returner result
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la cli = miljo_hent("NC_CLI_CANDIDATE")
+    hvis ikkje builtin.starts_with(cli,"/") eller ikkje fil_finnes(cli) { skriv("explicit absolute NC_CLI_CANDIDATE required\n") returner 2 }
+    assert(payload.sikre_finst(root,root+"/bin/nc","vm-executor"))
+    la temp = fs.native_tempområde(root+"/build/m2","vm-limits-") assert_eq(temp["status"],"created")
+    la out = root+"/build/m2/"+temp["relative"] skriv("VM limits: "+out+"\n")
+    la input = out+"/input.ncb.json"
+    la compiled = process.køyr(cli,["compile","tests/fixtures/vm_execution_limits.no","-o",input],root,{"NORSCODE_CMD":"","NORSCODE_FILE":"","NORSCODE_NCB_BINARY":"0","NORSCODE_VM_HOSTED":"0"},30000)
+    fil_skriv(out+"/compile.stdout",compiled["stdout"]) fil_skriv(out+"/compile.stderr",compiled["stderr"])
+    hvis ikkje process.ok(compiled) eller compiled["stderr"] != "" { returner 1 }
+    la probe = out+"/probe.ncb.json"
+    la probe_source = out+"/probe.no"
+    fil_skriv(probe_source,"funksjon start() -> heiltall { fil_skriv(miljo_hent(\"NC_VM_LIMIT_PROBE_FILE\"),\"entered\") returner 0 }\n")
+    la probe_compiled = process.køyr(cli,["compile",probe_source,"-o",probe],root,{"NORSCODE_CMD":"","NORSCODE_FILE":"","NORSCODE_NCB_BINARY":"0","NORSCODE_VM_HOSTED":"0"},30000)
+    assert(process.ok(probe_compiled)) assert_eq(probe_compiled["stderr"],"")
+    la before = snapshot(root,cli,input) before[probe] = builtin.sha256_bytes(builtin.fil_les_binær(probe)) gate.skriv_snapshot(out+"/hashes-before.tsv",before)
+    fil_skriv(out+"/results.tsv","route\tvm_fast\tcase\tstatus\texit\twall_ms\tpeak_rss_bytes\taccepted\n")
+    la errors = 0
+    for route i ["source","embedded"] {
+        for fast i ["0","1"] {
+            for item i [["recovery","100","100"],["probe-valid","100","100"],["invalid-tail","999999999999999999999999999999","100"],["invalid-frame","100","0100"]] {
+                la name = route+"-"+fast+"-"+item[0]
+                la sentinel = out+"/"+name+".entered"
+                la selected = input
+                hvis item[0] != "recovery" { selected = probe }
+                la env = runner.runtime_miljø(root)
+                env["NORSCODE_VM_FAST"] = fast env["NORSCODE_VM_HOSTED"] = "0"
+                env["NORSCODE_VM_MAX_TAIL_CALLS"] = item[1] env["NORSCODE_VM_MAX_FRAMES"] = item[2]
+                env["NORSCODE_VM_GC_THRESHOLD"] = "16"
+                env["NC_VM_LIMIT_PROBE_FILE"] = sentinel
+                la executable = cli la args = ["run-ncb-pure",selected]
+                env["NORSCODE_CMD"] = "" env["NORSCODE_FILE"] = ""
+                hvis route == "source" {
+                    executable = root+"/bin/nc" args = []
+                    env["NORSCODE_CMD"] = "run" env["NORSCODE_FILE"] = root+"/selfhost/tooling/ncb_host_run_entry.no"
+                    env["NORSCODE_HOST_NCB_FILE"] = root+"/selfhost/vm_executor.ncb.json"
+                    env["NORSCODE_NCB_FILE"] = selected env["NORSCODE_VM_SOURCE"] = "1" env["NORSCODE_VM_QUIET"] = "1"
+                }
+                la res = process.køyr_med_grenser(executable,args,root,env,30000,8589934592,128)
+                fil_skriv(out+"/"+name+".stdout",res["stdout"]) fil_skriv(out+"/"+name+".stderr",res["stderr"])
+                fil_skriv(out+"/"+name+".process.json",builtin.json_stringify(runner.prosessdetaljar(res,"sync")))
+                la accepted = process.ok(res) og res["stderr"] == "" og builtin.contains(res["stdout"],"VM execution limits recovery OK")
+                hvis item[0] != "recovery" {
+                    accepted = res["status"] == "ferdig" og tekst(res["exit_code"]) == "1" og ikkje fil_finnes(sentinel)
+                }
+                hvis item[0] == "probe-valid" { accepted = process.ok(res) og fil_finnes(sentinel) og fil_les(sentinel) == "entered" }
+                hvis ikkje accepted { errors = errors+1 }
+                fil_append(out+"/results.tsv",route+"\t"+fast+"\t"+item[0]+"\t"+tekst(res["status"])+"\t"+tekst(res["exit_code"])+"\t"+tekst(process.veggtid_ms(res))+"\t"+tekst(process.minnetopp_bytes(res))+"\t"+tekst(accepted)+"\n")
+            }
+        }
+    }
+    la after = snapshot(root,cli,input) after[probe] = builtin.sha256_bytes(builtin.fil_les_binær(probe)) gate.skriv_snapshot(out+"/hashes-after.tsv",after)
+    la stable = gate.hashar_like(before,after)
+    fil_skriv(out+"/verdict.json",builtin.json_stringify({"source_stable":stable,"failed":errors,"accepted":stable og errors == 0}))
+    hvis ikkje stable eller errors != 0 { returner 1 }
+    returner 0
+}

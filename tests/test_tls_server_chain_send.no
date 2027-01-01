@@ -1,0 +1,85 @@
+bruk std.tls13_session som tls
+bruk std.tls13_handshake som hs
+bruk std.tls13_record som rec
+bruk std.ed25519 som ed
+bruk std.x509_chain som chain
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+bruk tests.test_tls_client_chain_send som codec
+bruk tests.test_tls_client_fragments som clientcheck
+funksjon start() -> heiltall {
+    la seed: liste_heiltall = [] la i = 0 mens i < 32 { legg_til(seed,i) i = i+1 }
+    la certs = [[1,2,3],[4,5]] la ocsp = [48,0]
+    la identity = tls._tenar_identitet({"cert_chain":certs,"priv_seed":seed,"ocsp_der":ocsp})
+    certs[0][0] = 99 seed[0] = 99 ocsp[0] = 99
+    la obj = codec.parsed(identity["message"])
+    assert(obj["ok"]) assert_eq(lengde(obj["chain"]),2)
+    assert_eq(obj["chain"][0][0],1) assert_eq(obj["chain"][1][0],4)
+    assert_eq(obj["ocsp"][0],48) assert_eq(identity["seed"][0],0)
+    assert_eq(builtin.json_stringify(hs.build_certificate_chain_stapled([[1]],[48,0])),builtin.json_stringify(hs.build_certificate_stapled([1],[48,0])))
+    for bad i [{"cert_chain":[]},{"cert_chain":"bad"},{"cert_chain":[[]]},{"cert_chain":[[256]]},{"cert_chain":[[1]],"priv_seed":[1]},{"cert_chain":[[1]],"cert_der":[2],"priv_seed":seed},{"cert_chain":[[1]],"priv_seed":seed,"ocsp_der":[-1]}] {
+        la rejected = usann prøv { tls._tenar_identitet(bad) } fang (e) { rejected = sann } assert(rejected)
+    }
+    assert(codec.parsed(tls._tenar_identitet({"cert_chain":[[1],[2]],"cert_der":[1],"priv_seed":seed})["message"])["ok"])
+    skriv("M2 TLS server chain encoding OK\n")
+    returner 0
+}
+funksjon sent(sr,s) -> ordbok {
+    la records = tls._split_records(sr["ut"])["records"] la plain: liste_heiltall = [] la i = 1
+    mens i < lengde(records) {
+        la dec = rec.dekrypter_post(s["sk_hs"]["key"],s["sk_hs"]["iv"],i-1,records[i])
+        assert_eq(dec["status"],"ok") chain._legg(plain,dec["plaintext"]) i = i+1
+    }
+    la p = 0 mens p < lengde(plain) {
+        la h = hs.parse_handshake(plain,p) assert(h["ok"])
+        hvis h["type"] == 11 { returner hs.parse_certificate(plain,h["start"],h["end"]) }
+        p = h["next"]
+    }
+    kast "manglar Certificate"
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la m: liste_heiltall = [] la ss: liste_heiltall = [] la cs: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(m,i+33) legg_til(ss,i+65) legg_til(cs,i+97) i = i+1 }
+    la root = ca.cert("Root","Root",ca.ca(-1,sann),[],ed.public_key(r),r)
+    la mid = ca.cert("Mid","Root",ca.ca(0,sann),[],ed.public_key(m),r)
+    la server_leaf = ca.cert("example.test","Mid",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),m)
+    la client_leaf = ca.cert("Alice","Mid",purpose.leaf_extensions(2,sann),[],ed.public_key(cs),m)
+    la direct = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la other = ca.cert("Other","Other",ca.ca(-1,sann),[],ed.public_key(r),r)
+    la nonca = ca.cert("Mid","Root",[],[],ed.public_key(m),r)
+    for mode i [0,1,2,3,4,5,6,7,8] {
+        la certs = [server_leaf,mid] la trusted = root la signer = ss
+        hvis mode == 1 { certs = [server_leaf,mid,root] }
+        hvis mode == 2 { certs = [direct] }
+        hvis mode == 3 { certs = [server_leaf] }
+        hvis mode == 4 { certs = [server_leaf,root,mid] }
+        hvis mode == 5 { signer = r }
+        hvis mode == 6 { trusted = other }
+        hvis mode == 7 { certs = [server_leaf,nonca] }
+        hvis mode == 8 {
+            la pad: liste_heiltall = [] i = 0 mens i < 17000 { legg_til(pad,0) i = i+1 }
+            la body = chain._tlv(6,[42,3,4,5]) chain._legg(body,chain._tlv(4,pad))
+            la ext = purpose.leaf_extensions(1,sann) chain._legg(ext,chain._tlv(48,body))
+            certs = [ca.cert("example.test","Mid",ext,["example.test"],ed.public_key(ss),m),mid]
+        }
+        la opts = {"priv":ss,"priv_seed":signer,"require_client_cert":sann,"client_ca_der":root}
+        hvis mode == 2 eller mode == 3 { opts["cert_der"] = certs[0] } ellers { opts["cert_chain"] = certs }
+        la s = tls.ny_tenar(opts)
+        la c = tls.ny_klient({"priv":cs,"hostname":"example.test","ca_der":trusted,"client_cert_chain":[client_leaf,mid],"client_priv_seed":cs})
+        la sr = tls.motta(s,tls.start(c)) assert_eq(sr["status"],"ventande")
+        la obj = sent(sr,s) assert(obj["ok"]) assert_eq(lengde(obj["chain"]),lengde(certs))
+        i = 0 mens i < lengde(certs) {
+            assert_eq(builtin.json_stringify(obj["chain"][i]),builtin.json_stringify(certs[i])) i = i+1
+        }
+        hvis mode == 8 { assert_eq(lengde(tls._split_records(sr["ut"])["records"]),3) }
+        la cr = tls.motta(c,sr["ut"])
+        hvis mode == 0 eller mode == 1 eller mode == 2 eller mode == 8 {
+            assert_eq(cr["status"],"ferdig") assert_eq(tls.motta(s,cr["ut"])["status"],"ferdig") clientcheck.data_both(c,s)
+        } ellers {
+            assert_eq(cr["status"],"feil") assert_eq(c["fase"],"feil") assert(ikkje c["peer_verified"])
+            assert_eq(tls.motta(c,[])["status"],"feil")
+        }
+    }
+    skriv("M2 TLS server full chain handshake OK\n")
+    returner 0
+}

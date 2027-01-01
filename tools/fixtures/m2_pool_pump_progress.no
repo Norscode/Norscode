@@ -1,0 +1,114 @@
+bruk std.runtime.worker_pool_driver som ints
+bruk std.runtime.worker_pool_text_driver som texts
+bruk std.runtime.worker_pool_registry som registry
+bruk std.runtime.worker_pool_state som state
+bruk std.runtime.worker_pool_values som wire
+la words = []
+la sent = [usann,usann]
+la sends = [0,0]
+la joins = [0,0]
+la releases = 0
+la fail_worker = 0
+la variant = 0
+la fault = ""
+la failures = 0
+la text_mode = usann
+la buffers = [{},{}]
+funksjon mock_start(config, worker) { returner 0 }
+funksjon mock_id(config, worker) { returner 100+worker }
+funksjon mock_self_id(config) { returner 99 }
+funksjon mock_monotonic_ms(config) { returner 1 }
+funksjon mock_acquire(config) { returner 7 }
+funksjon mock_registry_word(config, index) {
+ hvis index == -1 { returner lengde(words) }
+ returner words[index]
+}
+funksjon fail(worker, operation) {
+ hvis worker != fail_worker eller fault != operation eller failures >= 2 { returner usann }
+ failures = failures+1
+ hvis variant == 1 { kast "injected pump failure" }
+ hvis variant == 2 { kast "" }
+ returner sann
+}
+funksjon write64(worker, offset, value) {
+ la i = 0 mens i < 8 { buffers[worker][offset+i] = (value >> (i*8)) & 255 i = i+1 }
+}
+funksjon mock_publish(config, worker, seq) {
+ hvis seq == -1 { returner 0 }
+ assert_eq(seq,1) assert(ikkje sent[worker])
+ hvis fail(worker,"publish") { returner 11 }
+ sends[worker] = sends[worker]+1 sent[worker] = sann
+ hvis text_mode {
+  la packet = wire.encode_result("healthy")
+  write64(worker,65568,0x4e435742) write64(worker,65576,3)
+  write64(worker,65584,lengde(packet)) write64(worker,65592,1)
+  la i = 0 mens i < lengde(packet) { buffers[worker][65600+i] = packet[i] i = i+1 }
+ } ellers {
+  la i = 128 mens i < 256 { buffers[worker][i] = 0 i = i+1 }
+  write64(worker,128,0x4e435756) write64(worker,136,2)
+  write64(worker,144,1) write64(worker,152,1) write64(worker,160,42)
+ }
+ returner 0
+}
+funksjon mock_put(config, worker, index, value) {
+ assert(ikkje sent[worker])
+ hvis index == 0 og fail(worker,"put") { returner 11 }
+ returner 0
+}
+funksjon mock_get(config, worker, index) {
+ assert(sent[worker])
+ hvis index == (hvis text_mode da 65568 ellers 128) og fail(worker,"get") { kast "injected read failure" }
+ returner buffers[worker][index]
+}
+funksjon mock_done(config, worker) { assert(sent[worker]) returner 1 }
+funksjon mock_join(config, worker) { joins[worker] = joins[worker]+1 returner 0 }
+funksjon mock_release(config, lease) { releases = releases+1 returner 0 }
+funksjon pump(d, text) { hvis text { returner texts.pump(d) } returner ints.pump(d) }
+funksjon start() -> heiltall {
+ assert_eq(ints.pump_error("first","second"),"first")
+ assert_eq(ints.pump_error("",""),"worker pool: pump failed")
+ words = registry.words(["cb"])
+ for text i [usann,sann] {
+  for failed i [0,1] {
+   for operation i ["put","publish","get"] {
+    for mode i [0,1,2] {
+     text_mode = text fail_worker = failed fault = operation variant = mode failures = 0
+     sent = [usann,usann] sends = [0,0] joins = [0,0] releases = 0 buffers = [{},{}]
+     la d = hvis text da texts.ny(1,"progress-text",["cb"]) ellers ints.ny(1,"progress-int",["cb"])
+     la tasks = []
+     for worker i [0,1] {
+      la r = hvis text da texts.submit(d,"cb",{"text":"payload"},0) ellers ints.submit(d,"cb",[7],0)
+      legg_til(tasks,r["task_handle"])
+     }
+     hvis operation == "get" { assert_eq(pump(d,text),2) }
+     la message = hvis operation == "put" da "worker pool: dispatch write failed" ellers "worker pool: dispatch publish failed"
+     hvis operation == "get" { message = hvis mode == 0 da "injected read failure" ellers (hvis mode == 1 da "injected pump failure" ellers "worker pool: pump failed") }
+     la rejected = usann
+     prøv { pump(d,text) } fang (error) { rejected = tekst(error) == message }
+     assert(rejected) assert(sent[1-failed])
+     la held = d["claims"][failed] assert(held != null)
+     la lease = held["lease"]
+     rejected = usann
+     prøv { pump(d,text) } fang (error) { rejected = tekst(error) == message }
+     assert(rejected) assert_eq(d["claims"][failed]["lease"],lease)
+     assert_eq(ints.status(d,tasks[1-failed])["status"],"finished")
+     assert_eq(d["claims"][1-failed],null) assert_eq(d["completed"],1)
+     la healthy = hvis text da texts.status(d,tasks[1-failed]) ellers ints.status(d,tasks[1-failed])
+     hvis text { assert_eq(healthy["value"],"healthy") }
+     ellers { assert_eq(lengde(healthy["value"]),1) assert_eq(healthy["value"][0],42) }
+     la released = hvis text da texts.release(d,tasks[1-failed]) ellers ints.release(d,tasks[1-failed])
+     assert_eq(released["status"],"finished")
+     pump(d,text) assert_eq(ints.status(d,tasks[failed])["status"],"finished")
+     assert_eq(d["completed"],2) assert_eq(failures,2)
+     assert_eq(sends[0],1) assert_eq(sends[1],1)
+     pump(d,text) assert_eq(d["completed"],2)
+     la r = hvis text da texts.release(d,tasks[failed]) ellers ints.release(d,tasks[failed])
+     assert_eq(r["status"],"finished")
+     la closed = hvis text da texts.shutdown(d,sann) ellers ints.shutdown(d,sann)
+     assert_eq(closed["status"],"closed") assert_eq(ints.destroy(d)["status"],"finished")
+    }
+   }
+  }
+ }
+ skriv("M2 independent pool pump progress OK\n") returner 0
+}

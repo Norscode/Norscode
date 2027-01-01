@@ -1,0 +1,78 @@
+bruk selfhost.native_execution.arm64_gc som gc
+bruk selfhost.native_execution.arm64_worker_context som a
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.shared_atomic_binding som binding
+funksjon OFFSET() -> heiltall { returner 12800 }
+funksjon MAGIC() -> heiltall { returner 0x4e434154 }
+// Arena: owner lock +0, magic +8, pthread_self import +16, reserved +24,
+// 32 celler à [generation,state,value,version] frå +32. Alle ord er justerte.
+funksjon hook(name: tekst, slot: heiltall) {
+    la e = {"code":[],"labels":{},"patches":[]}
+    a.emit(e,gc.e_stp_pre(29,30,31,-64))
+    a.emit(e,gc.e_stp(19,20,31,16)) a.emit(e,gc.e_stp(21,22,31,32)) a.emit(e,gc.e_stp(23,24,31,48))
+    a.load(e,19,25,slot*8)
+    a.emit(e,gc.e_cmp_i(19,0)) a.branch(e,"fatal-state","eq")
+    a.load(e,9,19,8) a.imm(e,10,MAGIC()) a.check_eq(e,9,10)
+    hvis name == "read" eller name == "write" {
+        a.load(e,9,0,0) a.imm(e,10,1) a.check_eq(e,9,10) a.load(e,21,0,8)
+        a.imm(e,10,128) a.emit(e,gc.e_cmp(21,10)) a.branch(e,"fatal-state","cs")
+        hvis name == "write" { a.load(e,9,1,0) a.imm(e,10,1) a.check_eq(e,9,10) a.load(e,22,1,8) }
+    }
+    a.load(e,16,19,16) a.emit(e,gc.e_blr(16)) a.emit(e,gc.e_mov(20,0))
+    a.emit(e,gc.e_cmp_i(20,0)) a.branch(e,"fatal-state","eq")
+    hvis name == "self_id" { a.emit(e,gc.e_mov(22,20)) a.branch(e,"box","b") }
+    hvis name == "lock" {
+        a.label(e,"retry") a.emit(e,0xC85FFE69) // ldaxr x9,[x19]
+        a.emit(e,gc.e_cmp(9,20)) a.branch(e,"fatal-state","eq")
+        a.emit(e,gc.e_cmp_i(9,0)) a.branch(e,"busy","ne")
+        a.emit(e,0xC80AFE74) // stlxr w10,x20,[x19]
+        a.emit(e,gc.e_cmp_i(10,0)) a.branch(e,"retry","ne")
+        a.emit(e,0xD5033BBF) a.imm(e,22,0) a.branch(e,"box","b")
+        a.label(e,"busy") a.emit(e,0xD5033F5F) a.branch(e,"retry","b")
+    } ellers {
+        a.emit(e,0xC8DFFE69) // ldar x9,[x19]
+        a.check_eq(e,9,20)
+        hvis name == "unlock" { a.emit(e,0xD5033BBF) a.emit(e,0xC89FFE7F) a.imm(e,22,0) }
+        ellers {
+            a.emit(e,gc.e_lsl(9,21,3)) a.emit(e,gc.e_add_i(10,19,32)) a.emit(e,gc.e_add(23,10,9))
+            hvis name == "read" { a.load(e,22,23,0) }
+            ellers { a.store(e,22,23,0) a.imm(e,22,0) }
+        }
+    }
+    a.label(e,"box") codegen.emit_ncval_alloc_ptr(e["code"],22,0,1)
+    a.emit(e,gc.e_ldp(19,20,31,16)) a.emit(e,gc.e_ldp(21,22,31,32)) a.emit(e,gc.e_ldp(23,24,31,48))
+    a.emit(e,gc.e_ldp_post(29,30,31,64)) a.emit(e,gc.e_ret())
+    a.label(e,"fatal-state") gc.fatal(e["code"],"shared atomic: context/lock invariant failed\n",194,"macos")
+    returner a.finalize(e)
+}
+funksjon patch(frags, globals) {
+    la slot = globals[binding.MODULE()+"."+binding.SLOT()]
+    la used = 0 la arities = binding.arities()
+    for frag i frags {
+        for name i nøkler(arities) {
+            hvis frag["name"] == binding.MODULE()+"."+name {
+                hvis slot == null { kast "shared atomic: missing raw slot" }
+                frag["words"] = hook(name,slot) frag["patches"] = [] used = used+1
+            }
+        }
+    }
+    hvis used == 0 { returner null }
+    returner slot
+}
+funksjon compile_worker(ncb, entry: tekst) {
+    hvis ikkje codegen.ncval_gc_flagg() { kast "shared atomic: worker requires GC" }
+    hvis ncb["module_initializers"] != null og lengde(ncb["module_initializers"]) != 0 { kast "shared atomic: worker initializers not qualified" }
+    hvis ncb["functions"] == null eller ncb["functions"][entry] == null eller ncb["functions"][entry]["params"] == null eller lengde(ncb["functions"][entry]["params"]) != 1 { kast "shared atomic: worker requires one argument" }
+    la input = {"functions":ncb["functions"],"entry":entry,"module_initializers":[]}
+    la plan = codegen.ncval_plan(input)
+    hvis plan["ok"] != "sann" { kast tekst(plan["error"]) }
+    hvis finnes_nøkkel(plan["globals"],"__env_overlay__") eller lengde(nøkler(plan["globals"])) > 256 { kast "shared atomic: invalid worker globals" }
+    input["entry"] = null
+    la r = codegen.ncval_compile_range(input,"macos-worker",plan["order"],plan["globals"],0,lengde(plan["order"]))
+    hvis r["ok"] != "sann" { kast tekst(r["error"]) }
+    la slot = patch(r["frags"],plan["globals"])
+    la linked = codegen.ncval_link("macos-worker",r["frags"],plan["globals"])
+    hvis linked["ok"] != "sann" { kast tekst(linked["error"]) }
+    linked["globals"] = plan["globals"] linked["shared_atomic_slot"] = slot
+    returner linked
+}

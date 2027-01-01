@@ -1,0 +1,107 @@
+bruk std.tråd som trd
+bruk std.runtime.worker_pool_adapter som adapter
+bruk std.runtime.thread_abi som abi
+bruk std.runtime.worker_pool_os som os
+bruk std.runtime.worker_pool_values som wire
+funksjon alpha(args) {
+    builtin.gc_collect()
+    hvis args["mode"] == "bad-result" { returner 42 }
+    hvis args["a"] != null { returner args["a"] }
+    returner "alpha:"+args["text"]
+}
+funksjon beta(args) {
+    builtin.gc_collect()
+    hvis args["mode"] == "throw" { kast "beta-error"+builtin.chr(0)+"æ" }
+    returner "beta:"+args["text"]
+}
+funksjon check_text(actual, expected) {
+    assert_eq(lengde(actual),lengde(expected))
+    la i = 0
+    mens i < lengde(expected) {
+        assert_eq(builtin.char_code(builtin.slice(actual,i,i+1)),builtin.char_code(builtin.slice(expected,i,i+1))) i = i+1
+    }
+}
+funksjon live(input) {
+    // Uinitialisert AOT-global skal bli ein ABI-feil, aldri ein rå nullpeikar.
+    assert_eq(trd.ny_native_pool(2)["status"],"error")
+    la context = adapter.ny(input[0],"abi",["__main__.alpha","__main__.beta"])
+    adapter.install(context)
+    assert_eq(trd.ny_native_pool(1)["status"],"error")
+    assert_eq(adapter.request(context,{"abi":"wrong","operation":"create","workers":"2"})["status"],"error")
+    la old_ph = "" la old_th = "" la cycle = 0
+    mens cycle < 2 {
+        la pool = trd.ny_native_pool(2)
+        assert(abi.gyldig_pool_resultat(pool)) assert_eq(pool["status"],"ready")
+        assert_eq(pool["workers"],2) assert_eq(pool["backend"],"norscode-pthread-aot")
+        la ph = pool["pool_handle"]
+        la d = context["pools"][ph]
+        assert(d["ids"][0] != d["ids"][1])
+        assert(d["ids"][0] != os.self_id(input[0])) assert(d["ids"][1] != os.self_id(input[0]))
+        assert_eq(trd.ny_native_pool(2)["status"],"error")
+        hvis cycle == 1 {
+            assert(ph != old_ph) assert(trd.native_pool_release(old_ph,old_th))
+            assert_eq(trd.native_pool_status(old_ph,old_th)["status"],"error")
+        }
+        la tasks = [] la i = 0
+        mens i < 8 {
+            la mode = hvis i == 1 da "throw" ellers (hvis i == 2 da "bad-result" ellers "ok")
+            la args = {"mode":mode,"text":"seed-"+tekst(i)+" æ"+builtin.chr(0)+builtin.chr(255)}
+            la fn = hvis i%2 == 0 da "__main__.alpha" ellers "__main__.beta"
+            la r = trd.native_pool_submit(ph,fn,args)
+            assert(abi.gyldig_pool_resultat(r)) assert_eq(r["status"],"queued")
+            legg_til(tasks,r["task_handle"]) args["text"] = "caller changed" i = i+1
+        }
+        assert_eq(trd.native_pool_submit(ph,"unknown",{})["status"],"error")
+        assert_eq(trd.native_pool_status(ph,"foreign")["status"],"error")
+        la invalid_wait = abi.pool_task_request("wait",ph,tasks[0],0) invalid_wait["timeout_ms"] = "1x"
+        assert_eq(adapter.request(context,invalid_wait)["status"],"error")
+        assert_eq(trd.native_pool_cancel(ph,tasks[7])["status"],"cancelled")
+        assert(trd.native_pool_release(ph,tasks[7]))
+        la longest = "" i = 0
+        mens i < wire.max_field() { longest = longest+"x" i = i+1 }
+        la replacement = trd.native_pool_submit(ph,"__main__.alpha",{"a":longest,"b":longest,"c":longest,"d":builtin.slice(longest,0,16336)})["task_handle"]
+        assert_eq(trd.native_pool_status(ph,tasks[0])["status"],"running")
+        assert_eq(trd.native_pool_cancel(ph,tasks[0])["status"],"running")
+        assert(ikkje trd.native_pool_release(ph,tasks[0]))
+        assert_eq(trd.native_pool_wait(ph,replacement,0)["status"],"timeout")
+        assert_eq(trd.native_pool_wait(ph,tasks[0],30000)["status"],"cancelled")
+        i = 1
+        mens i < 7 {
+            la r = trd.native_pool_wait(ph,tasks[i],30000)
+            assert(abi.gyldig_pool_resultat(r))
+            hvis i == 1 { assert_eq(r["status"],"error") check_text(r["error"],"beta-error"+builtin.chr(0)+"æ") }
+            ellers hvis i == 2 { assert_eq(r["status"],"error") assert_eq(r["error"],"worker value result rejected") }
+            ellers {
+                assert_eq(r["status"],"finished")
+                check_text(r["value"],(hvis i%2 == 0 da "alpha:" ellers "beta:")+"seed-"+tekst(i)+" æ"+builtin.chr(0)+builtin.chr(255))
+            }
+            i = i+1
+        }
+        assert_eq(trd.native_pool_wait(ph,replacement,30000)["value"],longest)
+        assert(trd.native_pool_shutdown(ph,usann))
+        assert_eq(d["completed"],8)
+        la blocked = usann
+        prøv { adapter.install(null) } fang (e) { blocked = sann }
+        assert(blocked)
+        i = 0 mens i < 7 { assert(trd.native_pool_release(ph,tasks[i])) i = i+1 }
+        hvis cycle == 0 { old_ph = ph old_th = replacement }
+        ellers { assert(trd.native_pool_release(ph,replacement)) }
+        cycle = cycle+1
+    }
+    la pool = trd.ny_native_pool(2) la ph = pool["pool_handle"]
+    assert_eq(pool["status"],"ready")
+    la tasks = [] la i = 0
+    mens i < 8 { legg_til(tasks,trd.native_pool_submit(ph,hvis i%2 == 0 da "__main__.alpha" ellers "__main__.beta",{"text":"last"})["task_handle"]) i = i+1 }
+    assert_eq(trd.native_pool_status(ph,tasks[0])["status"],"running")
+    assert(trd.native_pool_shutdown(ph,sann))
+    i = 0
+    mens i < 8 {
+        assert_eq(trd.native_pool_status(ph,tasks[i])["status"],hvis i < 2 da "finished" ellers "cancelled")
+        assert(trd.native_pool_release(ph,tasks[i])) i = i+1
+    }
+    assert_eq(lengde(nøkler(context["pools"])),0)
+    adapter.install(null) assert_eq(trd.ny_native_pool(2)["status"],"error")
+    skriv("Norscode std thread pool ABI OK\n")
+    returner [42,6]
+}
+funksjon start() -> heiltall { returner 0 }
