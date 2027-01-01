@@ -1,0 +1,507 @@
+// selfhost/native_execution/ncb_meta.no
+// NCB-metadata i native AOT: senkar VM-en sine metadata-builtins til vanleg bytekode.
+//
+// VM-en (selfhost/vm.no, kall_innebygd_web_og_ncb) svarar på
+//   builtin.ncb_route_handlers()      → ncb["route_handlers"]
+//   builtin.ncb_metadata(nøkkel)      → ncb[nøkkel] for route_handlers/dependency_providers/
+//                                       guard_providers, elles {} / []
+//   builtin.vm_function_info(namn)    → finnes/namn/module/params/param_count/…
+//   builtin.ncb_next_request_id()     → "req-1"
+//   builtin.ncb_call_fn(fn, a1…an)    → kall på namn eller closure
+// frå functions-kartet sitt. Ein AOT-binær har ikkje det kartet: kodegeneratorane gav
+// null-fallback (x86) eller NATIV-GAP (arm64), so std.web.handle_request såg null ruter
+// og svara 404 på alt (docs/OMGANG7_PARITET_GAP.md).
+//
+// senk(ncb, arm64) køyrer i kodegeneratoren FØR kompileringa og
+//   * legg syntetiske funksjonar «__ncb_meta__.*» i ncb["functions"] som byggjer dei same
+//     verdiane med PUSH_CONST/BUILD_LIST/BUILD_MAP (ingen ny maskinkode, ingen ny runtime),
+//   * skriv om CALL-ane til dei,
+//   * (arm64) skriv ncb_call_fn om til ein dispatcher over verts-funksjonstabellen
+//     (__host_finst/__host_kall, ncd_host_blokk) og returnerer namna som berre blir nådde
+//     dynamisk, so nåbarheitsanalysen ikkje prunar dei. x86 har eige ncb_kall-atom og legg
+//     alle bundla funksjonar i tabellen; der er ncb_call_fn urørt.
+// Program som ikkje kallar nokon av desse builtinane blir ikkje endra (byte-identisk utdata).
+//
+// Kjende avvik frå VM-en (dokumentert i OMGANG7_PARITET_GAP.md):
+//   * verdiane blir bygde på nytt ved kvart kall (VM-en gjev same objekt kvar gong),
+//   * vm_function_info og arm64-dispatcheren løyser EKSAKTE namn (dispatcheren òg
+//     «web.»/«helpdesk.» → «__main__.» som VM-en), ikkje den uklare siste-segment-matchinga
+//     i finn_funksjon,
+//   * vm_function_info kjenner berre funksjonar som kan nåast via namn: dei metadataen
+//     nemner (handlarar, guards, deps, providers, hooks, middlewares), alle «__main__.*» og
+//     funksjonar som står som strengkonstant i programmet. Andre namn gjev finnes=usann,
+//   * arm64-dispatcheren har inga aritetsvakt (manglande argument → null).
+
+funksjon MODUL() -> tekst { returner "__ncb_meta__" }
+funksjon FN_RUTER() -> tekst { returner "__ncb_meta__.route_handlers" }
+funksjon FN_METADATA() -> tekst { returner "__ncb_meta__.metadata" }
+funksjon FN_INFO() -> tekst { returner "__ncb_meta__.function_info" }
+funksjon FN_REQID() -> tekst { returner "__ncb_meta__.next_request_id" }
+funksjon FN_KALL(k: heiltall) -> tekst { returner "__ncb_meta__.call_fn_" + tekst(k) }
+
+// Kortnamnet til eit builtin-kall ("builtin.x" eller berre "x" når ingen bundla funksjon
+// heiter det); "" for alt anna.
+funksjon _kort(namn: tekst, fns) -> tekst {
+    hvis builtin.starts_with(namn, "builtin.") { returner builtin.slice(namn, 8, lengde(namn)) }
+    hvis builtin.index_of(namn, ".") >= 0 { returner "" }
+    hvis finnes_nøkkel(fns, namn) { returner "" }
+    returner namn
+}
+
+// Kva syntetisk funksjon skal CALL (namn, nargs) gå til? "" = ikkje rør.
+funksjon _mål(namn: tekst, nargs: heiltall, fns, arm64: boolsk) -> tekst {
+    la k = _kort(namn, fns)
+    hvis k == "" { returner "" }
+    hvis k == "ncb_route_handlers" og nargs == 0 { returner FN_RUTER() }
+    hvis k == "ncb_metadata" og nargs == 1 { returner FN_METADATA() }
+    hvis k == "vm_function_info" og nargs == 1 { returner FN_INFO() }
+    hvis k == "ncb_next_request_id" og nargs == 0 { returner FN_REQID() }
+    hvis arm64 og k == "ncb_call_fn" og nargs >= 1 { returner FN_KALL(nargs - 1) }
+    returner ""
+}
+
+funksjon _er_skalar(v) -> boolsk {
+    hvis v == null { returner sann }
+    la t = builtin.type(v)
+    returner t != "liste" og t != "ordbok"
+}
+
+// Er v ein liten, flat container (berre skalarar) som kan byggjast med éin BUILD_*?
+// Større/nøsta verdiar blir bygde stegvis via ein lokal, so operandstakken held seg grunn
+// (arm64: registermodus toler 6 operandar, og BUILD_MAP maks ~255 par).
+funksjon _flat_liten(born, n: heiltall) -> boolsk {
+    hvis n > 8 { returner usann }
+    la i: heiltall = 0
+    mens i < n {
+        hvis ikkje _er_skalar(born[i]) { returner usann }
+        i = i + 1
+    }
+    returner sann
+}
+
+// Emitter bytekode som legg verdien v på stakken. tel[0] = neste ledige lokal-nummer.
+funksjon _emit_verdi(kode: liste, v, tel: liste) -> heiltall {
+    hvis v == null {
+        legg_til(kode, ["PUSH_CONST", null])
+        returner 0
+    }
+    la t = builtin.type(v)
+    hvis t == "liste" {
+        la n: heiltall = lengde(v)
+        hvis _flat_liten(v, n) {
+            la i: heiltall = 0
+            mens i < n { legg_til(kode, ["PUSH_CONST", v[i]])  i = i + 1 }
+            legg_til(kode, ["BUILD_LIST", n])
+            returner 0
+        }
+        la lok = "__m" + tekst(tel[0])
+        tel[0] = tel[0] + 1
+        legg_til(kode, ["BUILD_LIST", 0])
+        legg_til(kode, ["STORE_NAME", lok])
+        la j: heiltall = 0
+        mens j < n {
+            legg_til(kode, ["LOAD_NAME", lok])
+            _emit_verdi(kode, v[j], tel)
+            legg_til(kode, ["CALL", "builtin.legg_til", 2])
+            legg_til(kode, ["POP"])
+            j = j + 1
+        }
+        legg_til(kode, ["LOAD_NAME", lok])
+        returner 0
+    }
+    hvis t == "ordbok" {
+        la nk = builtin.nøkler(v)
+        la m: heiltall = lengde(nk)
+        la verdiar: liste = []
+        la a: heiltall = 0
+        mens a < m { legg_til(verdiar, v[nk[a]])  a = a + 1 }
+        hvis _flat_liten(verdiar, m) {
+            la b: heiltall = 0
+            mens b < m {
+                legg_til(kode, ["PUSH_CONST", tekst(nk[b])])
+                legg_til(kode, ["PUSH_CONST", verdiar[b]])
+                b = b + 1
+            }
+            legg_til(kode, ["BUILD_MAP", m])
+            returner 0
+        }
+        la lokm = "__m" + tekst(tel[0])
+        tel[0] = tel[0] + 1
+        legg_til(kode, ["BUILD_MAP", 0])
+        legg_til(kode, ["STORE_NAME", lokm])
+        la c: heiltall = 0
+        mens c < m {
+            legg_til(kode, ["LOAD_NAME", lokm])
+            legg_til(kode, ["PUSH_CONST", tekst(nk[c])])
+            _emit_verdi(kode, verdiar[c], tel)
+            legg_til(kode, ["INDEX_SET"])
+            legg_til(kode, ["POP"])
+            c = c + 1
+        }
+        legg_til(kode, ["LOAD_NAME", lokm])
+        returner 0
+    }
+    legg_til(kode, ["PUSH_CONST", v])
+    returner 0
+}
+
+funksjon _funksjon(namn: tekst, params: liste, kode: liste) -> ordbok {
+    la kort = builtin.slice(namn, lengde(MODUL()) + 1, lengde(namn))
+    returner {"name": kort, "module": MODUL(), "params": params, "is_async": usann,
+              "string_encoding": "decoded-v1", "code": kode}
+}
+
+// route_handlers(): heile rutelista, eitt LOAD+legg_til per rute.
+funksjon _bygg_ruter(ncb) -> ordbok {
+    la kode: liste = []
+    la rh = ncb["route_handlers"]
+    hvis rh == null eller builtin.type(rh) != "liste" { rh = [] }
+    _emit_verdi(kode, rh, [0])
+    legg_til(kode, ["RETURN"])
+    returner _funksjon(FN_RUTER(), [], kode)
+}
+
+// metadata(nøkkel): same tre nøklar som VM-en kopierer inn (__ncb_<nøkkel>__), elles {} for
+// dependency_providers/guard_providers og [] for resten.
+funksjon _bygg_metadata(ncb) -> ordbok {
+    la kode: liste = []
+    la nøklar: liste_tekst = ["route_handlers", "dependency_providers", "guard_providers"]
+    la i: heiltall = 0
+    mens i < lengde(nøklar) {
+        la nk = tekst(nøklar[i])
+        la merke = "__ncbm_md" + tekst(i) + "__"
+        legg_til(kode, ["LOAD_NAME", "nøkkel"])
+        legg_til(kode, ["PUSH_CONST", nk])
+        legg_til(kode, ["COMPARE_EQ"])
+        legg_til(kode, ["JUMP_IF_FALSE", merke])
+        hvis ncb[nk] != null {
+            hvis nk == "route_handlers" { legg_til(kode, ["CALL", FN_RUTER(), 0]) }
+            ellers { _emit_verdi(kode, ncb[nk], [0]) }
+        } ellers hvis nk == "route_handlers" {
+            legg_til(kode, ["BUILD_LIST", 0])
+        } ellers {
+            legg_til(kode, ["BUILD_MAP", 0])
+        }
+        legg_til(kode, ["RETURN"])
+        legg_til(kode, ["LABEL", merke])
+        i = i + 1
+    }
+    legg_til(kode, ["BUILD_LIST", 0])
+    legg_til(kode, ["RETURN"])
+    returner _funksjon(FN_METADATA(), ["nøkkel"], kode)
+}
+
+funksjon _bool_tekst(v) -> tekst {
+    hvis v == null { returner "null" }
+    hvis v == sann { returner "sann" }
+    returner "usann"
+}
+
+// JSON for ei liste med parameternamn (identifikatorar, so berre «"» og «\» treng escape).
+funksjon _params_json(params) -> tekst {
+    la delar: liste_tekst = []
+    la i: heiltall = 0
+    mens i < lengde(params) {
+        la p = tekst(params[i])
+        p = builtin.join(builtin.split(p, "\\"), "\\\\")
+        p = builtin.join(builtin.split(p, "\""), "\\\"")
+        legg_til(delar, "\"" + p + "\"")
+        i = i + 1
+    }
+    returner "[" + builtin.join(delar, ",") + "]"
+}
+
+// Første element i ei liste som tekst, "0" når lista manglar eller er tom.
+funksjon _første_tekst(l) -> tekst {
+    hvis l == null eller builtin.type(l) != "liste" eller lengde(l) == 0 { returner "0" }
+    returner tekst(l[0])
+}
+
+// Oppslagstabell for function_info: éin post per funksjon i `namn` (dei dynamisk nåbare,
+// sjå _dynamiske_roter — ein post for ALLE bundla funksjonar sprengde det faste 448 KiB
+// konstantsegmentet på x86 for ein vanleg web-app),
+//   LF namn TAB param_count TAB module TAB is_async TAB instruction_count TAB line TAB col TAB params-json
+// avslutta med LF. Returnerer [tabell, lengste post].
+funksjon _info_tabell(fns, namn: liste) -> liste {
+    la postar: liste_tekst = []
+    la lengst: heiltall = 0
+    la i: heiltall = 0
+    mens i < lengde(namn) {
+        la n = tekst(namn[i])
+        la def = fns[n]
+        hvis def != null og builtin.type(def) == "ordbok" og def["code"] != null og def["params"] != null {
+            la post = n + "\t" + tekst(lengde(def["params"])) + "\t" + tekst(def["module"]) + "\t" +
+                _bool_tekst(def["is_async"]) + "\t" + tekst(lengde(def["code"])) + "\t" +
+                _første_tekst(def["source_lines"]) + "\t" + _første_tekst(def["source_columns"]) + "\t" +
+                _params_json(def["params"])
+            hvis lengde(post) > lengst { lengst = lengde(post) }
+            legg_til(postar, post)
+        }
+        i = i + 1
+    }
+    returner ["\n" + builtin.join(postar, "\n") + "\n", lengst]
+}
+
+// function_info(namn): slå opp «LF namn TAB» i tabellen og del posten på TAB.
+funksjon _bygg_info(tabell: tekst, lengst: heiltall) -> ordbok {
+    // Polstring: slice-vindauget (lengste post + 1) skal aldri gå forbi slutten.
+    la polstring: liste_tekst = []
+    la p: heiltall = 0
+    mens p < lengst + 2 { legg_til(polstring, "\n")  p = p + 1 }
+    la full = tabell + builtin.join(polstring, "")
+    la felt: liste_tekst = ["namn", "param_count", "module", "is_async", "instruction_count", "source_line", "source_column", "params"]
+    la kode: liste = [
+        ["LOAD_NAME", "namn"], ["CALL", "builtin.tekst", 1], ["STORE_NAME", "n"],
+        ["PUSH_CONST", full], ["STORE_NAME", "t"],
+        ["LOAD_NAME", "t"], ["PUSH_CONST", "\n"], ["LOAD_NAME", "n"], ["BINARY_ADD"],
+        ["PUSH_CONST", "\t"], ["BINARY_ADD"], ["CALL", "builtin.index_of", 2], ["STORE_NAME", "p"],
+        ["LOAD_NAME", "p"], ["PUSH_CONST", 0], ["COMPARE_LT"], ["JUMP_IF_FALSE", "__ncbm_info_har__"],
+        ["PUSH_CONST", "finnes"], ["PUSH_CONST", "usann"], ["PUSH_CONST", "namn"], ["PUSH_CONST", ""],
+        ["BUILD_MAP", 2], ["RETURN"],
+        ["LABEL", "__ncbm_info_har__"],
+        ["LOAD_NAME", "t"], ["LOAD_NAME", "p"], ["PUSH_CONST", 1], ["BINARY_ADD"],
+        ["LOAD_NAME", "p"], ["PUSH_CONST", lengst + 2], ["BINARY_ADD"],
+        ["CALL", "builtin.slice", 3], ["STORE_NAME", "r"],
+        ["LOAD_NAME", "r"], ["PUSH_CONST", 0],
+        ["LOAD_NAME", "r"], ["PUSH_CONST", "\n"], ["CALL", "builtin.index_of", 2],
+        ["CALL", "builtin.slice", 3], ["PUSH_CONST", "\t"], ["CALL", "builtin.split", 2], ["STORE_NAME", "f"],
+        ["BUILD_MAP", 0], ["STORE_NAME", "ut"],
+        ["LOAD_NAME", "ut"], ["PUSH_CONST", "finnes"], ["PUSH_CONST", "sann"], ["INDEX_SET"], ["POP"]
+    ]
+    la i: heiltall = 0
+    mens i < lengde(felt) {
+        legg_til(kode, ["LOAD_NAME", "ut"])
+        legg_til(kode, ["PUSH_CONST", tekst(felt[i])])
+        legg_til(kode, ["LOAD_NAME", "f"])
+        legg_til(kode, ["PUSH_CONST", i])
+        legg_til(kode, ["INDEX_GET"])
+        legg_til(kode, ["INDEX_SET"])
+        legg_til(kode, ["POP"])
+        i = i + 1
+    }
+    legg_til(kode, ["LOAD_NAME", "ut"])
+    legg_til(kode, ["RETURN"])
+    returner _funksjon(FN_INFO(), ["namn"], kode)
+}
+
+funksjon _bygg_reqid() -> ordbok {
+    returner _funksjon(FN_REQID(), [], [["PUSH_CONST", "req-1"], ["RETURN"]])
+}
+
+// arm64: call_fn_<k>(f, a0…a(k-1)). Tekst → oppslag i verts-funksjonstabellen (eksakt, so
+// «web.X»/«helpdesk.X» → «__main__.X» som VM-en), ukjent → «Ukjent selfhost-funksjon: …».
+// Alt anna er ein closure → CALL_VALUE.
+funksjon _bygg_kall(k: heiltall) -> ordbok {
+    la params: liste_tekst = ["f"]
+    la i: heiltall = 0
+    mens i < k { legg_til(params, "a" + tekst(i))  i = i + 1 }
+    la kode: liste = [
+        ["LOAD_NAME", "f"], ["CALL", "builtin.type", 1], ["PUSH_CONST", "tekst"], ["COMPARE_EQ"],
+        ["JUMP_IF_FALSE", "__ncbm_kall_closure__"],
+        ["LOAD_NAME", "f"], ["STORE_NAME", "n"],
+        ["LOAD_NAME", "n"], ["CALL", "builtin.host_finst", 1], ["JUMP_IF_FALSE", "__ncbm_kall_web__"],
+        ["LABEL", "__ncbm_kall_no__"],
+        ["LOAD_NAME", "n"]
+    ]
+    i = 0
+    mens i < k { legg_til(kode, ["LOAD_NAME", "a" + tekst(i)])  i = i + 1 }
+    legg_til(kode, ["BUILD_LIST", k])
+    legg_til(kode, ["CALL", "builtin.host_kall", 2])
+    legg_til(kode, ["RETURN"])
+    la prefiks: liste_tekst = ["web.", "helpdesk."]
+    la merke: liste_tekst = ["__ncbm_kall_web__", "__ncbm_kall_helpdesk__", "__ncbm_kall_ukjent__"]
+    la pi: heiltall = 0
+    mens pi < lengde(prefiks) {
+        la pf = tekst(prefiks[pi])
+        legg_til(kode, ["LABEL", tekst(merke[pi])])
+        legg_til(kode, ["LOAD_NAME", "f"])
+        legg_til(kode, ["PUSH_CONST", pf])
+        legg_til(kode, ["CALL", "builtin.starts_with", 2])
+        legg_til(kode, ["JUMP_IF_FALSE", tekst(merke[pi + 1])])
+        legg_til(kode, ["PUSH_CONST", "__main__."])
+        legg_til(kode, ["LOAD_NAME", "f"])
+        legg_til(kode, ["PUSH_CONST", lengde(pf)])
+        legg_til(kode, ["LOAD_NAME", "f"])
+        legg_til(kode, ["CALL", "builtin.lengde", 1])
+        legg_til(kode, ["CALL", "builtin.slice", 3])
+        legg_til(kode, ["BINARY_ADD"])
+        legg_til(kode, ["STORE_NAME", "n"])
+        legg_til(kode, ["LOAD_NAME", "n"])
+        legg_til(kode, ["CALL", "builtin.host_finst", 1])
+        legg_til(kode, ["JUMP_IF_FALSE", tekst(merke[pi + 1])])
+        legg_til(kode, ["JUMP", "__ncbm_kall_no__"])
+        pi = pi + 1
+    }
+    legg_til(kode, ["LABEL", "__ncbm_kall_ukjent__"])
+    legg_til(kode, ["PUSH_CONST", "Ukjent selfhost-funksjon: "])
+    legg_til(kode, ["LOAD_NAME", "f"])
+    legg_til(kode, ["BINARY_ADD"])
+    legg_til(kode, ["THROW"])
+    legg_til(kode, ["LABEL", "__ncbm_kall_closure__"])
+    i = 0
+    mens i < k { legg_til(kode, ["LOAD_NAME", "a" + tekst(i)])  i = i + 1 }
+    legg_til(kode, ["LOAD_NAME", "f"])
+    legg_til(kode, ["CALL_VALUE", k])
+    legg_til(kode, ["RETURN"])
+    returner _funksjon(FN_KALL(k), params, kode)
+}
+
+funksjon _rot(roter: liste_tekst, sett, fns, namn: tekst) -> heiltall {
+    hvis namn == "" eller finnes_nøkkel(sett, namn) eller ikkje finnes_nøkkel(fns, namn) { returner 0 }
+    sett[namn] = 1
+    legg_til(roter, namn)
+    returner 1
+}
+
+// Namn frå ei metadata-liste (hooks/middlewares) eller -ordbok (providers: verdiane).
+funksjon _rot_verdiar(roter: liste_tekst, sett, fns, v) -> heiltall {
+    hvis v == null { returner 0 }
+    la t = builtin.type(v)
+    hvis t == "liste" {
+        la i: heiltall = 0
+        mens i < lengde(v) {
+            hvis builtin.type(v[i]) == "tekst" {
+                _rot(roter, sett, fns, tekst(v[i]))
+                _rot(roter, sett, fns, "__main__." + tekst(v[i]))
+            }
+            i = i + 1
+        }
+    }
+    hvis t == "ordbok" {
+        la nk = builtin.nøkler(v)
+        la j: heiltall = 0
+        mens j < lengde(nk) {
+            hvis builtin.type(v[nk[j]]) == "tekst" { _rot(roter, sett, fns, tekst(v[nk[j]])) }
+            _rot(roter, sett, fns, "__main__." + tekst(nk[j]))
+            j = j + 1
+        }
+    }
+    returner 0
+}
+
+// Funksjonar som kan nåast via namn — røter på arm64 (verts-funksjonstabellen held berre
+// nåbare funksjonar) og utvalet function_info kjenner: rutehandlarar, guards, deps/providers, hooks og middlewares frå
+// metadataen, alle «__main__.*» (brukarkode kalla som "__main__." + namn) og kvar
+// strengkonstant som er eit eksakt funksjonsnamn.
+funksjon _dynamiske_roter(ncb, fns, namn: liste) -> liste_tekst {
+    la roter: liste_tekst = []
+    la sett = {}
+    la rh = ncb["route_handlers"]
+    hvis rh != null og builtin.type(rh) == "liste" {
+        la i: heiltall = 0
+        mens i < lengde(rh) {
+            la h = rh[i]
+            hvis h != null og builtin.type(h) == "ordbok" {
+                hvis builtin.type(h["function"]) == "tekst" { _rot(roter, sett, fns, tekst(h["function"])) }
+                _rot_verdiar(roter, sett, fns, h["guards"])
+                _rot_verdiar(roter, sett, fns, h["deps"])
+            }
+            i = i + 1
+        }
+    }
+    la lister: liste_tekst = ["dependency_providers", "guard_providers", "startup_hooks", "shutdown_hooks",
+        "request_middlewares", "response_middlewares", "error_middlewares"]
+    la li: heiltall = 0
+    mens li < lengde(lister) {
+        _rot_verdiar(roter, sett, fns, ncb[tekst(lister[li])])
+        li = li + 1
+    }
+    la fi: heiltall = 0
+    mens fi < lengde(namn) {
+        la fnamn = tekst(namn[fi])
+        hvis builtin.starts_with(fnamn, "__main__.") { _rot(roter, sett, fns, fnamn) }
+        la kode = fns[fnamn]["code"]
+        hvis kode != null {
+            la ci: heiltall = 0
+            mens ci < lengde(kode) {
+                la ins = kode[ci]
+                hvis lengde(ins) == 2 og tekst(ins[0]) == "PUSH_CONST" og builtin.type(ins[1]) == "tekst" {
+                    _rot(roter, sett, fns, tekst(ins[1]))
+                }
+                ci = ci + 1
+            }
+        }
+        fi = fi + 1
+    }
+    returner roter
+}
+
+// Senk metadata-builtinane i ncb (sjå toppen av fila). Returnerer namna som må vere røter
+// i nåbarheitsanalysen (tom liste på x86 og når programmet ikkje har dynamiske kall).
+funksjon senk(ncb, arm64: boolsk) -> liste_tekst {
+    la ingen: liste_tekst = []
+    hvis ncb == null { returner ingen }
+    la fns = ncb["functions"]
+    hvis fns == null { returner ingen }
+    la namn = builtin.nøkler(fns)
+    // 1) Kva blir brukt? (mål → 1, og aritetane til ncb_call_fn)
+    la brukt = {}
+    la aritetar: liste_heiltall = []
+    la treff: heiltall = 0
+    la fi: heiltall = 0
+    mens fi < lengde(namn) {
+        la def = fns[tekst(namn[fi])]
+        la kode = null
+        hvis def != null og builtin.type(def) == "ordbok" { kode = def["code"] }
+        hvis kode != null {
+            la ci: heiltall = 0
+            mens ci < lengde(kode) {
+                la ins = kode[ci]
+                hvis lengde(ins) == 3 og tekst(ins[0]) == "CALL" og builtin.type(ins[1]) == "tekst" {
+                    la mål = _mål(tekst(ins[1]), ins[2], fns, arm64)
+                    hvis mål != "" {
+                        treff = treff + 1
+                        hvis ikkje finnes_nøkkel(brukt, mål) {
+                            brukt[mål] = 1
+                            hvis mål != FN_RUTER() og mål != FN_METADATA() og mål != FN_INFO() og mål != FN_REQID() {
+                                legg_til(aritetar, ins[2] - 1)
+                            }
+                        }
+                    }
+                }
+                ci = ci + 1
+            }
+        }
+        fi = fi + 1
+    }
+    hvis treff == 0 { returner ingen }
+    // 2) Røter og info-tabell frå dei OPPHAVLEGE funksjonane (før dei syntetiske kjem til).
+    la roter: liste_tekst = []
+    la info = null
+    la treng_info = finnes_nøkkel(brukt, FN_INFO())
+    hvis treng_info eller (arm64 og lengde(aritetar) > 0) {
+        la dynamiske = _dynamiske_roter(ncb, fns, namn)
+        hvis treng_info { info = _info_tabell(fns, dynamiske) }
+        hvis arm64 og lengde(aritetar) > 0 { roter = dynamiske }
+    }
+    // 3) Skriv om kalla.
+    fi = 0
+    mens fi < lengde(namn) {
+        la def2 = fns[tekst(namn[fi])]
+        la kode2 = null
+        hvis def2 != null og builtin.type(def2) == "ordbok" { kode2 = def2["code"] }
+        hvis kode2 != null {
+            la cj: heiltall = 0
+            mens cj < lengde(kode2) {
+                la ins2 = kode2[cj]
+                hvis lengde(ins2) == 3 og tekst(ins2[0]) == "CALL" og builtin.type(ins2[1]) == "tekst" {
+                    la mål2 = _mål(tekst(ins2[1]), ins2[2], fns, arm64)
+                    hvis mål2 != "" { kode2[cj] = ["CALL", mål2, ins2[2]] }
+                }
+                cj = cj + 1
+            }
+        }
+        fi = fi + 1
+    }
+    // 4) Legg til dei syntetiske funksjonane. metadata() kallar route_handlers().
+    hvis finnes_nøkkel(brukt, FN_RUTER()) eller finnes_nøkkel(brukt, FN_METADATA()) { fns[FN_RUTER()] = _bygg_ruter(ncb) }
+    hvis finnes_nøkkel(brukt, FN_METADATA()) { fns[FN_METADATA()] = _bygg_metadata(ncb) }
+    hvis info != null { fns[FN_INFO()] = _bygg_info(tekst(info[0]), info[1]) }
+    hvis finnes_nøkkel(brukt, FN_REQID()) { fns[FN_REQID()] = _bygg_reqid() }
+    la ai: heiltall = 0
+    mens ai < lengde(aritetar) {
+        fns[FN_KALL(aritetar[ai])] = _bygg_kall(aritetar[ai])
+        ai = ai + 1
+    }
+    returner roter
+}

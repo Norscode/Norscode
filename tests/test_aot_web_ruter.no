@@ -1,0 +1,138 @@
+// Native AOT: std.web-ruting via NCB-metadata og heiltalsparsing skal gje same utdata
+// som VM-en på linux-x86_64 og linux-arm64.
+//
+// Regresjon: `nc run app.no` svara 200, men same app bygd med `nc bygg-native` svara 404
+// på alt — kodegeneratorane gav null/NATIV-GAP for builtin.ncb_route_handlers() og
+// builtin.ncb_metadata(), og arm64 kunne ikkje byggje ein std.web-app i det heile
+// (ustøtta kall var byggfeil). No blir metadataen senka til bytekode i generatoren
+// (selfhost/native_execution/ncb_meta.no). Sjå docs/OMGANG7_PARITET_GAP.md.
+//
+// Kvar fixtur har ei .forventa-fil (VM-utdata). Testen krev at
+//   1) VM-en (`nc run`) gjev nøyaktig .forventa, og
+//   2) den native binæren for kvart mål gjev nøyaktig .forventa.
+// Køyring av binæren: direkte når verten er målet; elles via qemu-user når
+// NORSCODE_QEMU_AARCH64 peikar på qemu-aarch64 (arm64), eller via Docker når
+// NORSCODE_VERIFY_LINUX_DOCKER=1. Utan nokon av dei blir binæren berre bygd og
+// ELF-hovudet kontrollert. Eit mål utan fersk førehandsbygd codegen for verten blir hoppa
+// over (tolka codegen tek 30–95 min).
+
+bruk selfhost.native_execution.codegen_prebuilt som cgp
+bruk std.filops som filops
+bruk tools.process_runner som prosess
+
+funksjon runtime(root: tekst) -> tekst {
+    la sti = miljo_hent("NORSCODE_NATIVE_BIN")
+    hvis sti != "" { returner sti }
+    prøv {
+        sti = tekst(builtin.system_info()["executable"])
+        hvis sti != "" { returner sti }
+    } fang (e) {}
+    returner root + "/dist/norscode_native"
+}
+
+funksjon køyr(executable: tekst, argv: liste_tekst, root: tekst, timeout_ms: heiltall) -> ordbok_tekst {
+    returner prosess.køyr(executable, argv, root, {
+        "NORSCODE_CMD": "",
+        "NORSCODE_FILE": "",
+        "NORSCODE_OUTPUT": "",
+        "NORSCODE_ROOT": root,
+        "NORSCODE_VM_CAPABILITIES": "env.read,env.write,process.exec,disk.read,disk.write",
+        "NORSCODE_VM_DISK_ROOT": root + ",.,/tmp,/private/tmp"
+    }, timeout_ms)
+}
+
+funksjon krev_exit(resultat: ordbok_tekst, kode: heiltall) -> heiltall {
+    hvis tekst(resultat["status"]) != "ferdig" eller heltall_fra_tekst(tekst(resultat["exit_code"])) != kode {
+        prosess.skriv_resultat(resultat)
+        assert_eq(heltall_fra_tekst(tekst(resultat["exit_code"])), kode)
+    }
+    returner 0
+}
+
+// Utdata utan VM-en sine eigne «[vm] …»-linjer.
+funksjon utan_vm_linjer(t: tekst) -> tekst {
+    la linjer = builtin.split(t, "\n")
+    la ut: liste_tekst = []
+    for l i linjer {
+        hvis ikkje builtin.starts_with(tekst(l), "[vm]") { legg_til(ut, tekst(l)) }
+    }
+    returner builtin.join(ut, "\n")
+}
+
+funksjon krev_utdata(kva: tekst, resultat: ordbok_tekst, forventa: tekst) -> heiltall {
+    krev_exit(resultat, 0)
+    la fekk = utan_vm_linjer(tekst(resultat["stdout"]))
+    hvis fekk != forventa {
+        skriv("test_aot_web_ruter: " + kva + " avvik frå .forventa\n--- forventa ---\n" + forventa + "--- fekk ---\n" + fekk + "---\n")
+        assert_eq(fekk, forventa)
+    }
+    returner 0
+}
+
+funksjon docker_køyr(root: tekst, plattform: tekst, namn: tekst) -> ordbok_tekst {
+    la docker = miljo_hent("NORSCODE_DOCKER_BIN")
+    hvis docker == "" { docker = "docker" }
+    returner køyr(docker, ["run", "--platform", plattform, "--rm", "-v", "/tmp:/work:ro", "alpine:3.20", "/work/" + namn], root, 180000)
+}
+
+// Køyr binæren for målet om verten kan; returnerer {} når ingen veg finst.
+funksjon køyr_mål(root: tekst, mål: tekst, vert: tekst, binær: tekst, namn: tekst) -> ordbok_tekst {
+    hvis mål == vert { returner køyr(binær, [], root, 60000) }
+    la qemu = miljo_hent("NORSCODE_QEMU_AARCH64")
+    hvis mål == "linux-arm64" og qemu != "" { returner køyr(qemu, [binær], root, 180000) }
+    hvis miljo_hent("NORSCODE_VERIFY_LINUX_DOCKER") == "1" {
+        hvis mål == "linux-arm64" { returner docker_køyr(root, "linux/arm64", namn) }
+        returner docker_køyr(root, "linux/amd64", namn)
+    }
+    la ingen: ordbok_tekst = {}
+    returner ingen
+}
+
+funksjon sjekk_mål(root: tekst, nc: tekst, mål: tekst, vert: tekst, fixtur: tekst, forventa: tekst, id: tekst) -> heiltall {
+    la val = cgp.vel(root, mål, vert)
+    hvis tekst(val["status"]) != "ok" {
+        skriv("test_aot_web_ruter: hoppar over " + mål + " (" + tekst(val["melding"]) + ")\n")
+        returner 0
+    }
+    la namn = "norscode_aot_web_" + fixtur + "_" + mål + "_" + id
+    la binær = "/tmp/" + namn
+    krev_exit(køyr(nc, ["bygg-native", "--target", mål, root + "/tests/fixtures/" + fixtur + ".no", binær], root, 600000), 0)
+    la bytes = builtin.fil_les_binær(binær)
+    assert(lengde(bytes) > 4096)
+    assert_eq(bytes[0], 0x7F)
+    assert_eq(bytes[1], 0x45)
+    hvis mål == "linux-arm64" { assert_eq(bytes[18], 183) } ellers { assert_eq(bytes[18], 62) }
+    la resultat = køyr_mål(root, mål, vert, binær, namn)
+    hvis finnes_nøkkel(resultat, "status") {
+        krev_utdata(fixtur + " på " + mål, resultat, forventa)
+        skriv("test_aot_web_ruter: " + fixtur + " på " + mål + " == VM\n")
+    } ellers {
+        skriv("test_aot_web_ruter: " + fixtur + " bygd for " + mål + " (ikkje køyrd på " + vert + ")\n")
+    }
+    filops.slett_fil(binær)
+    returner 1
+}
+
+funksjon sjekk_fixtur(root: tekst, nc: tekst, vert: tekst, fixtur: tekst, id: tekst) -> heiltall {
+    la forventa = fil_les(root + "/tests/fixtures/" + fixtur + ".forventa")
+    assert(lengde(forventa) > 0)
+    krev_utdata(fixtur + " i VM-en", køyr(nc, ["run", root + "/tests/fixtures/" + fixtur + ".no"], root, 180000), forventa)
+    la bygde: heiltall = 0
+    bygde = bygde + sjekk_mål(root, nc, "linux-x86_64", vert, fixtur, forventa, id)
+    bygde = bygde + sjekk_mål(root, nc, "linux-arm64", vert, fixtur, forventa, id)
+    returner bygde
+}
+
+funksjon start() -> heiltall {
+    la root = miljo_hent("NORSCODE_ROOT")
+    hvis root == "" { root = "." }
+    la nc = runtime(root)
+    la vert = cgp.vert_plattform()
+    la id = builtin.random_hex(8)
+    // Rutene: 200/201 for treff, 403 frå guard, avhengnad injisert, 500 frå kast, 404 elles.
+    sjekk_fixtur(root, nc, vert, "aot_web_ruter", id)
+    // heltall()/heltall_fra_tekst(): «Ugyldig heiltall: …» for ikkje-tal, heiltal/bool uendra.
+    sjekk_fixtur(root, nc, vert, "aot_heiltall_paritet", id)
+    skriv("test_aot_web_ruter OK\n")
+    returner 0
+}

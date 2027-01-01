@@ -7,6 +7,7 @@ bruk selfhost.native_execution.heap_layout som hl
 bruk selfhost.native_execution.arm64_gc som agc
 bruk selfhost.native_execution.arm64_krypto som akr
 bruk selfhost.native_execution.gap_ruter som gr
+bruk selfhost.native_execution.ncb_meta som ncbm
 bruk selfhost.ncb_serde som serde
 // Berre filsystem-ABI-en, ikkje std.runtime_filesystem: den dreg inn std.sched
 // (builtin.network_operation) og builtin.random_hex, som x86-codegen ikkje kan løyse i
@@ -133,6 +134,7 @@ funksjon er_ncval_builtin(namn: tekst) -> boolsk {
        n == "nøkler" eller n == "verdier" eller n == "fjern_siste" eller n == "split" eller n == "join" eller
        n == "tid_ms" eller n == "now_ms" eller
        n == "tekst_erstatt" eller n == "tekst_starter_med" eller n == "nøkkel_finnes" eller
+       n == "tekst_inneholder" eller n == "tekst_slutter_med" eller
        n == "json_skriv" eller n == "exit" eller n == "miljo_sett" eller
        n == "bytes_new" eller n == "bytes_from_list" eller n == "bytes_to_list" eller
        n == "assert" eller n == "assert_eq" eller
@@ -1578,6 +1580,21 @@ funksjon ncval_er_heltall_kall(namn: tekst) -> boolsk {
 // i prøv/fang (grasiøs degradering, jf. native_argv), gjev throw ærleg
 // "ikkje støtta"-semantikk utan å rive heile prosessen. Lista SKAL krympe
 // etter kvart som ekte emitterar kjem inn; kvar fjerning må ha litmus.
+// Éi åtvaring per ukjent kall som blir til ein køyretidsstubb (sjå «Ukjent kall» i
+// kompiler_arm64_ncval); same ordlyd og dedup-nøkkel som x86 (native_codegen_v2).
+funksjon ncval_ukjent_åtvaring(namn: tekst, nargs: heiltall) -> heiltall {
+    la nøkkel = "NC_CODEGEN_UKJENT:" + namn
+    la alt_meldt = usann
+    prøv {
+        alt_meldt = miljo_hent(nøkkel) != ""
+        hvis ikkje alt_meldt { miljo_sett(nøkkel, "1") }
+    } fang (miljøfeil) { alt_meldt = usann }
+    hvis ikkje alt_meldt {
+        skriv("arm64-codegen: ÅTVARING ukjent kall " + namn + "/" + tekst(nargs) + " → kastar NATIV-GAP ved køyring\n")
+    }
+    returner 0
+}
+
 funksjon ncval_gap_stub(namn: tekst) -> boolsk {
     la n = ncval_avkort_builtin(namn)
     hvis builtin.starts_with(n, "web.") { returner sann }
@@ -11593,7 +11610,8 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     emit_str_find(native, r2, r1, r2, usann)
                     opnd_ut(native, djupn - 2, r2, memmode, home_off)
                     djupn = djupn - 1
-                } ellers hvis (kallnamn == "contains" eller kallnamn == "builtin.contains") og lengde(instr) == 3 og instr[2] == 2 {
+                } ellers hvis (kallnamn == "contains" eller kallnamn == "builtin.contains" eller kallnamn == "tekst_inneholder" eller kallnamn == "builtin.tekst_inneholder") og lengde(instr) == 3 og instr[2] == 2 {
+                    // tekst_inneholder er VM-aliaset for contains (vm.no), som på x86.
                     hvis djupn < 2 { returner {"ok": "usann", "error": "NcVal contains krev 2 arg", "image": []} }
                     emit_str_find(native, r2, r1, r2, sann)
                     opnd_ut(native, djupn - 2, r2, memmode, home_off)
@@ -11603,7 +11621,8 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                     emit_str_matchat(native, r2, r1, r2, usann)
                     opnd_ut(native, djupn - 2, r2, memmode, home_off)
                     djupn = djupn - 1
-                } ellers hvis (kallnamn == "ends_with" eller kallnamn == "builtin.ends_with") og lengde(instr) == 3 og instr[2] == 2 {
+                } ellers hvis (kallnamn == "ends_with" eller kallnamn == "builtin.ends_with" eller kallnamn == "tekst_slutter_med" eller kallnamn == "builtin.tekst_slutter_med") og lengde(instr) == 3 og instr[2] == 2 {
+                    // tekst_slutter_med er aliaset for ends_with (som tekst_starter_med under).
                     hvis djupn < 2 { returner {"ok": "usann", "error": "NcVal ends_with krev 2 arg", "image": []} }
                     emit_str_matchat(native, r2, r1, r2, sann)
                     opnd_ut(native, djupn - 2, r2, memmode, home_off)
@@ -12728,6 +12747,26 @@ funksjon kompiler_arm64_ncval(kode, os, funksjonar, params, is_entry: boolsk, bl
                         legg_u32(native, 0xAA0003E0 | ncval_opreg(djupn - nargs_u))
                     }
                     djupn = djupn - nargs_u + 1
+                } ellers hvis lengde(instr) == 3 og djupn >= instr[2] og finnes_nøkkel(globals, "__exc_val__") og (instr[2] > 0 eller memmode eller djupn < 6) {
+                    // Ukjent kall (builtin utan emitter, eller «modul.funksjon» utan mål i bunten):
+                    // kast «NATIV-GAP:<namn>» ved køyring i staden for å nekte å byggje heile
+                    // programmet. VM-en feilar òg først når kallet blir nådd («Ukjent innebygd
+                    // funksjon»), og x86 (er_fail_closed_kall) gjer det same for modulkall. Ein
+                    // web-app drog inn std-kode med slike kall (std.sesjon.set_cookie, now_iso …)
+                    // og kunne difor ikkje byggjast for arm64 i det heile. Krev unnataksmaskineriet
+                    // (__exc_val__); utan det er det framleis byggfeil. NC_BUILTIN_REPORT=1 tek
+                    // greina over og melder kallet som UVENTA (portane er uendra).
+                    la nargs_uk = instr[2]
+                    ncval_ukjent_åtvaring(kallnamn, nargs_uk)
+                    prøv { emit_ncval_str_const(native, "NATIV-GAP:" + ncval_avkort_builtin(kallnamn), 11) } fang melding_uk {
+                        returner {"ok": "usann", "error": tekst(melding_uk), "image": []}
+                    }
+                    la gEVu = globals["__exc_val__"]
+                    legg_u32(native, 0xF9000320 | (gEVu << 10) | 11)    // str x11, [x25, #EV*8]
+                    la p_bl_uk = lengde(native)
+                    legg_u32(native, 0x94000000)                        // bl __throw_dispatch__
+                    legg_til(bl_patchar, [p_bl_uk, "__throw_dispatch__"])
+                    djupn = djupn - nargs_uk + 1
                 } ellers {
                     returner {"ok": "usann", "error": "NcVal støttar ikkje kall: " + kallnamn, "image": []}
                 }
@@ -13520,7 +13559,12 @@ funksjon ncval_compile_program_delar(ncb, os) -> ordbok_tekst {
     }
     la initializers = ncb["module_initializers"]
     hvis initializers == null { initializers = [] }
-    la order = ncval_reachable(entry, funksjonar, initializers, ncval_ruting_aktiv(os))
+    // NCB-metadata + ncb_call_fn blir senka til syntetiske bytekode-funksjonar (ncb_meta.no);
+    // funksjonar som berre blir nådde via namn (rutehandlarar, guards, hooks …) blir røter.
+    la roter: liste_tekst = []
+    for ini i initializers { legg_til(roter, tekst(ini)) }
+    for mrot i ncbm.senk(ncb, sann) { legg_til(roter, tekst(mrot)) }
+    la order = ncval_reachable(entry, funksjonar, roter, ncval_ruting_aktiv(os))
     // Fase 8: forhandsskann alle nåbare funksjonar for LOAD/STORE_GLOBAL-namn og
     // tildel kvar global ein fast slot (delt på tvers av funksjonar → x25-base).
     la globals = {}
