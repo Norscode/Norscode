@@ -81,10 +81,13 @@ Sikkerheit:
   - `Content-Security-Policy`
 - Host-kontroll er aktivert mot `ALLOWED_HOSTS` i `innstillingar.toml`.
 - Brute-force-vern på login:
-  - `src/auth/throttle.no` tek maks forsøk per IP/brukar innan eit vindauge.
+  - `src/auth/throttle.no` tel mislykka forsøk per IP og brukar innan eit vindauge.
   - Ved for mange feil blir `/auth/login` blokkert med `HTTP 429`.
 - Konfigurer med:
   - `BRUTEFORCE_LOGIN_ENABLED`
   - `BRUTEFORCE_LOGIN_MAX`
   - `BRUTEFORCE_LOGIN_WINDOW_SEK`
-  - `BRUTEFORCE_LOGIN_KEY` (`ip` eller `brukar`)
+  - `BRUTEFORCE_LOGIN_KEY` (`ip+brukar`, `ip` eller `brukar`)
+- Adressa kjem frå tilkoplinga til `nc serve`. Står appen bak ein omvend proxy som set
+  `X-Real-IP` eller `X-Forwarded-For`, set `NORSCODE_BETRUDD_PROXY=1`. Ikkje gjer det når
+  appen er open direkte mot nettet: då kan klienten velje adressa si sjølv.

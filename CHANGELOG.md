@@ -8,6 +8,8 @@ Alle merkbare endringar i Norscode blir dokumenterte i denne fila.
 
 - Lagt til `nc update` med `--check`, `--version`, `--rollback`, `--prefix` og lokal pakkefil. Sjå [INSTALL.md](INSTALL.md#oppdatere).
 - `nc install-release` aktiverer ei utgåve med eitt atomisk lenkjebyte, prøvekøyrer henne først, krev `.sha256`-fil og held på den førre utgåva. Eldre installasjonar med kopierte katalogar blir lagde om ved neste installasjon.
+- **Retta (tryggleik for data):** installasjonen sletta eigne filer med same namn som Norscode sine (`std/`, `docs/`, `README.md` …). No stansar han, eller flyttar dei til `tidlegare-filer-<kode>/` når det er ein eldre installasjon der.
+- Same utgåve kan installerast på nytt for å reparere ein installasjon utan at den aktive er borte imens. Ein lås etter ein avbroten prosess blir overteken etter ti minutt.
 - **Endra:** `nc package-release` lagar no `norscode-language-<versjon>-<plattform>.tar` (ukomprimert ustar) i staden for `.tar.gz`. Den gamle forma kan framleis installerast.
 - **Retta:** `nc package-release` gjekk tom for minne (exit 199) på dagens kjeldetre. Pakkinga straumar no, og stage0-seedar og codegen-binærar for andre plattformer er ikkje med.
 - **Retta:** `std.http_download` pakka ut kvar byte i løkkje og brukte timar på store filer; kroppen går no rått til disk. Redirect frå https til http blir avvist, og `Authorization`/`Cookie` følgjer ikkje med til ein annan vert.
@@ -17,10 +19,14 @@ Alle merkbare endringar i Norscode blir dokumenterte i denne fila.
 
 - **Retta:** prosjekt frå `nc startproject` stoppa ved oppstart, fordi malane kalla funksjonar som ikkje finst. `tests/test_startproject_prosjekttestar.no` køyrer no testane i eit nytt prosjekt.
 - **Retta (tryggleik):** `std.mw.sjekk_rate` slapp alltid gjennom, også for innloggingsforsøk. No tel han forsøk per nøkkel i prosessen.
+- **Endra (tryggleik):** adressebasert ratengrense brukar adressa på tilkoplinga (`ctx["__peer_ip__"]` frå `nc serve`, `std.mw.klient_ip`). `X-Real-IP` og `X-Forwarded-For` gjeld berre med `NORSCODE_BETRUDD_PROXY=1`, som `std.deploy` set når appen berre lyttar lokalt. Klientar med ukjend adresse deler ikkje lenger ei grense.
+- **Retta:** innlogging og registrering i nye prosjekt svara 500 eller 403, og skjemaet blei vist som HTML-kode. Innloggingssperra tel no berre mislykka forsøk, per adresse og konto.
+- **Retta (tryggleik):** `std.skjema.til_html` skriv verdiar frå brukaren escapa.
 - **Retta:** `std.sesjon.hent` las aldri lagra data med NorsDB, så meldingar mellom sider og CSRF-token i sesjonen forsvann.
 - **Retta (tryggleik):** `tekst[i]` utanfor teksten las framandt minne i ARM64-program. No gjev det tom tekst, som på x86-64.
 - **Retta:** native program på Linux x86-64 krasja ved fyrste lagring til ei NorsDB-fil, fordi `heltall_fra_tekst` ikkje tolte eit tal.
-- **Retta:** `std.oauth` og `std.html_router` kalla funksjonar som ikkje finst, så kodebyte, tokenfornying, brukaroppslag og `route_page` verka aldri. Feilsvar frå OAuth-leverandøren gjev no unnatak.
+- **Retta:** `std.oauth` og `std.html_router` kalla funksjonar som ikkje finst, så kodebyte, tokenfornying, brukaroppslag og `route_page` verka aldri. Feilsvar frå OAuth-leverandøren gjev no unnatak, det same gjer eit tokensvar utan `access_token`.
+- **Retta:** `tekst[null]` krasja på x86-64 og gav fyrste teikn på ARM64. No gjev det tom tekst. `heltall_fra_tekst` på eit desimaltal kuttar desimalane på begge, og `json_stringify` på ARM64 held på verdiar med talnøkkel og på bytes.
 - **Retta:** ARM64-program stoppa på JSON-lister med meir enn 32 768 element.
 
 ### HTTP og statiske filer

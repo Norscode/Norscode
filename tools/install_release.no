@@ -232,6 +232,7 @@ funksjon speil_rot(prefix: tekst, current_link: tekst) -> bool {
     mens i < lengde(entries) {
         la entry = entries[i]
         hvis fil_eller_mappe_finst(current_link + "/" + entry) {
+            hvis ikkje _ta_vare(prefix, entry) eller ikkje _merk_eigd(prefix, entry) { returner usann }
             slett_tre_native(prefix + "/" + entry)
             hvis ikkje materialiser_entry(current_link + "/" + entry, prefix + "/" + entry) {
                 linje("Klarte ikkje speile " + entry)
@@ -255,6 +256,12 @@ funksjon _merke(mappe: tekst) -> tekst {
     } fang (e) { }
     returner ""
 }
+// Ei reparert utgåve ligg i <namn>+<hex>, så den aktive aldri er borte imens.
+funksjon utgåvenamn(namn: tekst) -> tekst {
+    la i = builtin.index_of(namn, "+")
+    hvis i > 0 { returner builtin.slice(namn, 0, i) }
+    returner namn
+}
 funksjon aktiv_utgåve(prefix: tekst) -> tekst { returner _merke(prefix + "/current") }
 funksjon førre_utgåve(prefix: tekst) -> tekst { returner _merke(prefix + "/previous") }
 
@@ -269,29 +276,144 @@ funksjon utgåver(prefix: tekst) -> liste_tekst {
 }
 
 // Éin installasjon om gongen. rename av ein katalog over ein ikkje-tom katalog
-// feilar atomisk, så låsen kan ikkje takast av to. Ein lås eldre enn ein time
-// kjem frå ein avbroten prosess og blir overteken.
+// feilar atomisk, så låsen kan ikkje takast av to. Eigaren fornyar `start` for kvart
+// steg (rør_lås), så ein lås som har stått urørt i ti minutt, kjem frå ein avbroten
+// prosess og blir overteken.
+la _LÅS_MS = 600000
+la _lås_eigar = ""
+
+funksjon _les_trygt(sti: tekst) -> tekst {
+    prøv { returner builtin.fil_les(sti) } fang (e) { }
+    returner ""
+}
+
 funksjon ta_lås(prefix: tekst) -> bool {
-    la ny = ".lås-" + builtin.random_hex(8)
+    la eigar = builtin.random_hex(8)
+    la ny = ".lås-" + eigar
     prøv {
         builtin.mkdir_p(prefix + "/" + ny)
+        builtin.fil_skriv(prefix + "/" + ny + "/eigar", eigar)
         builtin.fil_skriv(prefix + "/" + ny + "/start", tekst_fra_heiltall(builtin.tid_ms()))
     } fang (e) { returner usann }
-    hvis native_fs.native_erstatt_fil_atomisk(prefix, ny, ".lås")["status"] == "replaced" { returner sann }
-    la start = 0
-    prøv { start = heltall_fra_tekst(trim(builtin.fil_les(prefix + "/.lås/start"))) } fang (e) { start = 0 }
-    hvis start > 0 og builtin.tid_ms() - start > 3600000 {
-        slett_tre_native(prefix + "/.lås")
-        hvis native_fs.native_erstatt_fil_atomisk(prefix, ny, ".lås")["status"] == "replaced" { returner sann }
+    la teken = native_fs.native_erstatt_fil_atomisk(prefix, ny, ".lås")["status"] == "replaced"
+    hvis ikkje teken {
+        la start = trim(_les_trygt(prefix + "/.lås/start"))
+        la tid = 0
+        prøv { tid = heltall_fra_tekst(start) } fang (e) { tid = 0 }
+        hvis tid > 0 og builtin.tid_ms() - tid > _LÅS_MS {
+            // Flytt låsen ut i staden for å slette han: berre éin prosess får flytta han,
+            // og er det ein ny lås som kom imellom, går han attende.
+            la ut = ".gammal-" + eigar
+            hvis native_fs.native_erstatt_fil_atomisk(prefix, ".lås", ut)["status"] == "replaced" {
+                hvis trim(_les_trygt(prefix + "/" + ut + "/start")) == start {
+                    teken = native_fs.native_erstatt_fil_atomisk(prefix, ny, ".lås")["status"] == "replaced"
+                    slett_tre_native(prefix + "/" + ut)
+                } ellers { native_fs.native_erstatt_fil_atomisk(prefix, ut, ".lås") }
+            }
+        }
     }
-    slett_tre_native(prefix + "/" + ny)
+    hvis ikkje teken {
+        slett_tre_native(prefix + "/" + ny)
+        returner usann
+    }
+    _lås_eigar = eigar
+    _rydd_restar(prefix)
+    returner sann
+}
+
+funksjon _har_lås(prefix: tekst) -> bool {
+    returner _lås_eigar != "" og trim(_les_trygt(prefix + "/.lås/eigar")) == _lås_eigar
+}
+funksjon rør_lås(prefix: tekst) -> bool {
+    hvis ikkje _har_lås(prefix) { returner usann }
+    prøv { builtin.fil_skriv(prefix + "/.lås/start", tekst_fra_heiltall(builtin.tid_ms())) returner sann } fang (e) { }
     returner usann
 }
-funksjon slepp_lås(prefix: tekst) -> bool { returner slett_tre_native(prefix + "/.lås") }
+funksjon slepp_lås(prefix: tekst) -> bool {
+    hvis ikkje _har_lås(prefix) { returner usann }
+    _lås_eigar = ""
+    returner slett_tre_native(prefix + "/.lås")
+}
+
+// Mellombelse namn etter ein avbroten prosess. Berre den som har låsen, lagar slike.
+funksjon _rydd_restar(prefix: tekst) -> heiltall {
+    for mappe i ["", "bin/"] {
+        la listing = native_fs.native_list(prefix, trim_skråstrek(mappe))
+        hvis listing["status"] == "ok" {
+            for namn i builtin.split(tekst(listing["data"]), "\n") {
+                la n = trim(namn)
+                hvis builtin.starts_with(n, ".staging-") eller builtin.starts_with(n, ".ny-") eller builtin.starts_with(n, ".gammal-") {
+                    slett_tre_native(prefix + "/" + mappe + n)
+                }
+            }
+        }
+    }
+    returner 0
+}
+funksjon trim_skråstrek(t: tekst) -> tekst {
+    hvis builtin.ends_with(t, "/") { returner builtin.slice(t, 0, lengde(t) - 1) }
+    returner t
+}
+
+funksjon meld_opptatt(prefix: tekst) -> heiltall {
+    linje("Ein annan installasjon er i gang (" + prefix + "/.lås). Er han avbroten, blir låsen overteken etter ti minutt.")
+    returner 1
+}
+
+// ── Eigne filer ─────────────────────────────────────────────────────────
+// Namna i rota og bin/ som installasjonen sjølv har laga, står i .norscode-lenkjer.
+// Alt anna med same namn er brukaren sitt og blir aldri sletta.
+funksjon _eigde(prefix: tekst) -> liste_tekst {
+    returner builtin.split(trim(_les_trygt(prefix + "/.norscode-lenkjer")), "\n")
+}
+
+funksjon _eig(prefix: tekst, rel: tekst) -> bool {
+    for e i _eigde(prefix) { hvis e == rel { returner sann } }
+    returner usann
+}
+
+funksjon _merk_eigd(prefix: tekst, rel: tekst) -> bool {
+    hvis _eig(prefix, rel) { returner sann }
+    prøv {
+        la før = trim(_les_trygt(prefix + "/.norscode-lenkjer"))
+        hvis før != "" { før = før + "\n" }
+        builtin.fil_skriv(prefix + "/.norscode-lenkjer", før + rel + "\n")
+        returner sann
+    } fang (e) { linje("Klarte ikkje skrive .norscode-lenkjer: " + tekst(e)) }
+    returner usann
+}
+
+funksjon lenkjenamn() -> liste_tekst {
+    la ut: liste_tekst = ["current", "previous"]
+    for cli i ["nc", "nor", "nl", "bootstrap"] { legg_til(ut, "bin/" + cli) }
+    for entry i mirror_entries() { legg_til(ut, entry) }
+    returner ut
+}
+
+// Ei mappe utan installasjon, men med filer som ville bli bytte ut: eit kjeldetre
+// eller noko heilt anna. Då skal installasjonen stanse før han rører noko.
+funksjon konfliktar(prefix: tekst) -> liste_tekst {
+    la ut: liste_tekst = []
+    hvis fil_finst(prefix + "/current") { returner ut }
+    for rel i lenkjenamn() {
+        hvis fil_finst(prefix + "/" + rel) og ikkje _eig(prefix, rel) { legg_til(ut, rel) }
+    }
+    returner ut
+}
+
+// Flytt det som står i vegen for ei ny lenkje, til ei mappe som blir ståande.
+la _reserve = ""
+funksjon _ta_vare(prefix: tekst, rel: tekst) -> bool {
+    hvis _eig(prefix, rel) eller ikkje fil_finst(prefix + "/" + rel) { returner sann }
+    hvis _reserve == "" { _reserve = "tidlegare-filer-" + builtin.random_hex(4) }
+    hvis ikkje lag_katalog_native(prefix + "/" + _reserve + "/bin") { returner usann }
+    returner native_fs.native_erstatt_fil_atomisk(prefix, rel, _reserve + "/" + rel)["status"] == "replaced"
+}
 
 // Byt `rel` atomisk til ei lenkje mot `mål` (relativt til mappa lenkja ligg i).
-// Ein vanleg katalog frå det eldre kopi-oppsettet blir flytta til sides først.
+// Det som ikkje er vårt, blir teke vare på først.
 funksjon byt_lenkje(prefix: tekst, rel: tekst, mål: tekst) -> bool {
+    hvis ikkje _ta_vare(prefix, rel) eller ikkje _merk_eigd(prefix, rel) { returner usann }
     la mappe = ""
     la delar = builtin.split(rel, "/")
     hvis lengde(delar) == 2 { mappe = delar[0] + "/" }
@@ -314,11 +436,20 @@ funksjon byt_lenkje(prefix: tekst, rel: tekst, mål: tekst) -> bool {
 
 // Gjer ei ferdig installert utgåve aktiv og hugs den gamle som `previous`.
 funksjon aktiver(prefix: tekst, namn: tekst) -> bool {
+    _reserve = ""
+    la ok = _aktiver(prefix, namn)
+    hvis _reserve != "" {
+        linje("Filer som låg i vegen for installasjonen, er flytta til " + prefix + "/" + _reserve)
+    }
+    returner ok
+}
+funksjon _aktiver(prefix: tekst, namn: tekst) -> bool {
     la gammal = aktiv_utgåve(prefix)
     la mappe = prefix + "/releases/" + namn
     hvis ikkje gyldig_utgåve(namn) eller _merke(mappe) != namn { returner usann }
     hvis ikkje byt_lenkje(prefix, "current", "releases/" + namn) { returner usann }
-    hvis gammal != "" og gammal != namn og _merke(prefix + "/releases/" + gammal) == gammal {
+    // Same utgåve installert på nytt: den førre er framleis den førre.
+    hvis gammal != "" og utgåvenamn(gammal) != utgåvenamn(namn) og _merke(prefix + "/releases/" + gammal) == gammal {
         byt_lenkje(prefix, "previous", "releases/" + gammal)
     }
     hvis ikkje lag_katalog_native(prefix + "/bin") { returner usann }
@@ -347,8 +478,7 @@ funksjon prøvekøyr(mappe: tekst) -> bool {
 // Byt til den førre utgåva. Køyrd to gonger er ein tilbake der ein starta.
 funksjon rull_tilbake(prefix: tekst) -> heiltall {
     hvis ikkje ta_lås(prefix) {
-        linje("Ein annan installasjon er i gang i " + prefix)
-        returner 1
+        returner meld_opptatt(prefix)
     }
     la kode = _rull_tilbake(prefix)
     slepp_lås(prefix)
@@ -406,13 +536,18 @@ funksjon installer(arkiv: tekst, prefix: tekst) -> heiltall {
         linje("Ugyldig namn på releasepakken: " + arkiv)
         returner 1
     }
+    la i_vegen = konfliktar(prefix)
+    hvis lengde(i_vegen) > 0 {
+        linje(prefix + " har alt filer som ikkje kjem frå Norscode: " + builtin.join(i_vegen, ", "))
+        linje("Ingenting er endra. Vel ei anna mappe med --prefix, eller flytt filene.")
+        returner 1
+    }
     hvis ikkje lag_katalog_native(prefix + "/releases") {
         linje("Klarte ikkje lage installasjonsmappe")
         returner 1
     }
     hvis ikkje ta_lås(prefix) {
-        linje("Ein annan installasjon er i gang i " + prefix)
-        returner 1
+        returner meld_opptatt(prefix)
     }
     la staging = prefix + "/.staging-" + builtin.random_hex(8)
     la kode = _installer_låst(arkiv, prefix, staging)
@@ -438,12 +573,15 @@ funksjon pakk_ut(arkiv: tekst, staging: tekst) -> bool {
 funksjon _installer_låst(arkiv: tekst, prefix: tekst, staging: tekst) -> heiltall {
     la current_link = prefix + "/current"
     la version_name = basename_utan_tar_gz(arkiv)
+    la aktiv = aktiv_utgåve(prefix)
+    hvis utgåvenamn(aktiv) == version_name { version_name = version_name + "+" + builtin.random_hex(4) }
     la target_rel = "releases/" + version_name
     la target_dir = prefix + "/" + target_rel
     hvis ikkje pakk_ut(arkiv, staging) {
         linje("Klarte ikkje pakke ut release i Norscode")
         returner 1
     }
+    rør_lås(prefix)
     hvis ikkje executable_finst(staging + "/bin/nc") {
         linje("Releasepakken manglar bin/nc")
         returner 1
@@ -461,7 +599,12 @@ funksjon _installer_låst(arkiv: tekst, prefix: tekst, staging: tekst) -> heilta
         returner 1
     }
 
-    // Same utgåve om att: flytt den gamle til sides, og tilbake om bytet feilar.
+    hvis ikkje rør_lås(prefix) {
+        linje("Låsen er teken av ein annan installasjon; ingenting er endra")
+        returner 1
+    }
+
+    // Ei inaktiv utgåve med same namn: flytt den gamle til sides, og tilbake om bytet feilar.
     la stagingnamn = builtin.slice(staging, lengde(prefix) + 1, lengde(staging))
     la til_sides = ".gammal-" + builtin.random_hex(8)
     la fanst = native_fs.native_erstatt_fil_atomisk(prefix, target_rel, til_sides)["status"] == "replaced"
@@ -475,6 +618,9 @@ funksjon _installer_låst(arkiv: tekst, prefix: tekst, staging: tekst) -> heilta
     hvis ikkje aktiver(prefix, version_name) og ikkje aktiver_som_kopi(prefix, current_link, target_dir) {
         linje("Klarte ikkje materialisere aktiv release")
         returner 1
+    }
+    hvis aktiv != "" og aktiv != version_name og utgåvenamn(aktiv) == utgåvenamn(version_name) {
+        slett_tre_native(prefix + "/releases/" + aktiv)
     }
 
     la system = ""
@@ -499,9 +645,11 @@ funksjon aktiver_som_kopi(prefix: tekst, current_link: tekst, target_dir: tekst)
         _slett_post(prefix + "/.lenkjeprøve")
         returner usann
     }
+    hvis ikkje _ta_vare(prefix, "current") eller ikkje _merk_eigd(prefix, "current") { returner usann }
     slett_tre_native(current_link)
     hvis ikkje kopier_tre_native(target_dir, current_link) eller ikkje lag_katalog_native(prefix + "/bin") { returner usann }
     for cli i ["nc", "nor", "nl", "bootstrap"] {
+        hvis ikkje _ta_vare(prefix, "bin/" + cli) eller ikkje _merk_eigd(prefix, "bin/" + cli) { returner usann }
         materialiser_entry(current_link + "/bin/" + cli, prefix + "/bin/" + cli)
     }
     returner speil_rot(prefix, current_link)

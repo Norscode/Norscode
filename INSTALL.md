@@ -89,7 +89,11 @@ Slik held oppdateringa installasjonen trygg:
 - Den nye utgåva blir pakka ut ved sida av den gamle og prøvekøyrd før ho blir
   aktiv. Bytet er éi atomisk lenkje, så eit straumbrot gjev aldri ei halv utgåve.
 - Den førre utgåva blir liggjande for `--rollback`; eldre blir rydda bort.
-- Eigne filer i installasjonsmappa blir ikkje rørte.
+- Eigne filer blir aldri sletta. Har mappa filer med same namn som Norscode sine og ingen
+  installasjon frå før, stansar installasjonen og seier kva som er i vegen. I ei mappe
+  med ein eldre installasjon blir slike filer flytta til `tidlegare-filer-<kode>/`.
+- Éin installasjon køyrer om gongen. Etter ein avbroten prosess blir låsen overteken
+  etter ti minutt, og mellombelse filer blir rydda.
 
 Sjekksummane vernar mot skade og feil på vegen. Dei er ikkje ein signatur: den som
 kan publisere utgåver i GitHub-repoet, kan òg publisere ein ny sjekksum.
