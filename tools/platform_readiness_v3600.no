@@ -3,6 +3,7 @@
 
 bruk std.runtime_filesystem som native_fs
 bruk std.sha256 som sha256
+bruk std.filops som filops
 bruk tools.process_runner som prosess
 bruk selfhost.ncb_serde som serde
 
@@ -36,7 +37,12 @@ funksjon native_executable(root: tekst) -> tekst {
 // seg, og fleire filer vart lesne to gonger (rapporter + *_attestasjon_ok). På
 // fersk seed flyttar kvar heil-fil-lesing bump-heapen eit 64 MiB-steg, så etter
 // ~13 lesingar døydde verktøyet med «GC-heap full (1 GiB levande) – exit 199».
-// Filer > 16 MB blir hoppa over (einaste slike er den ikkje-påkravde ARM64-stage0).
+//
+// Byte-lista til fil_les_binær dobler seg medan ho veks. Frå 2^25 byte treng ho 256 + 512 MiB
+// samstundes, og Linux-stage0 endar med exit 199. Den attesterte macOS-kandidaten er større enn
+// det. På Linux x86-64 blir difor filer over STOR_FIL hasha bit for bit i korte, kompilerte
+// prosessar (tools/file_sha256_chunk.no), og berre halen blir lesen for å finne trailaren.
+// Feilar eitt av stega, er hashen tom og porten raud.
 //
 // `cache` er ein LOKAL parameter (ordbok) trådd frå main() — IKKJE ein modulglobal.
 // Modulglobalar er ikkje pålitelege i kjelde-køyrde verktøy på fersk seed: oppslag
@@ -44,24 +50,119 @@ funksjon native_executable(root: tekst) -> tekst {
 // (global) variabel: _fil_info» (både «std.runtime_filesystem._fil_info» på Linux
 // og «_fil_info» på macOS-attestasjonen). Ein trådd lokal parameter unngår heile
 // namneoppslaget. cache == null er òg gyldig (les utan memoisering).
+funksjon STOR_FIL() -> heiltall { returner 33554432 }
+
+funksjon HASH_BIT() -> heiltall { returner 1048576 }
+
+// Kompilerer bit-hasharen til maskinkode. Returnerer stien, eller "" ved feil.
+funksjon bygg_hashar(root: tekst, katalog: tekst) -> tekst {
+    la ncb = katalog + "/hashar.ncb.json"
+    la elf = katalog + "/hashar.elf"
+    la m: ordbok_tekst = {
+        "NORSCODE_ROOT": root,
+        "NORSCODE_VM_CAPABILITIES": "env.read,disk.read,disk.write",
+        "NORSCODE_VM_DISK_ROOT": root + ",.,/tmp"
+    }
+    la r = prosess.køyr(native_executable(root),
+        ["bundle", "--output", ncb, root + "/tools/file_sha256_chunk.no"], root, m, 120000)
+    hvis ikkje prosess.ok(r) { returner "" }
+    m["NC_INPUT"] = ncb
+    m["NC_OUTPUT"] = elf
+    m["NC_TARGET"] = "linux-x86_64"
+    m["NORSCODE_GC_ALLOC"] = "0"
+    r = prosess.køyr(root + "/bootstrap/native_codegen_x86_64.elf", [], root, m, 120000)
+    hvis ikkje prosess.ok(r) { returner "" }
+    hvis tekst(native_fs.native_sett_modus_sti(elf, 448)["status"]) != "ok" { returner "" }
+    returner elf
+}
+
+funksjon hash_bitvis(root: tekst, hashar: tekst, sti: tekst, storleik: heiltall) -> tekst {
+    la offset: heiltall = 0
+    la tilstand = ""
+    mens offset < storleik {
+        la tal = storleik - offset
+        hvis tal > HASH_BIT() { tal = HASH_BIT() }
+        la r = prosess.køyr(hashar, [], root, {
+            "NC_SHA_FILE": sti, "NC_SHA_OFFSET": tekst_fra_heltall(offset),
+            "NC_SHA_TAL": tekst_fra_heltall(tal), "NC_SHA_STORLEIK": tekst_fra_heltall(storleik),
+            "NC_SHA_TILSTAND": tilstand
+        }, 60000)
+        hvis ikkje prosess.ok(r) { returner "" }
+        la felt = builtin.split(prosess.første_linje(tekst(r["stdout"])), " ")
+        hvis lengde(felt) != 2 { returner "" }
+        offset = offset + tal
+        hvis offset == storleik {
+            hvis felt[0] != "SHA_FERDIG" eller lengde(felt[1]) != 64 { returner "" }
+            returner felt[1]
+        }
+        hvis felt[0] != "SHA_TILSTAND" { returner "" }
+        tilstand = felt[1]
+    }
+    returner ""
+}
+
+funksjon stor_fil_sha256(sti: tekst, storleik: heiltall) -> tekst {
+    la root = env("NORSCODE_ROOT")
+    hvis root == "" { root = tekst(builtin.system_info()["cwd"]) }
+    la tmp = native_fs.native_tempområde(root + "/build", "nc_platform_hash.")
+    hvis tmp["status"] != "created" { returner "" }
+    la katalog = root + "/build/" + tekst(tmp["relative"])
+    la sha = ""
+    prøv {
+        la hashar = bygg_hashar(root, katalog)
+        hvis hashar != "" { sha = hash_bitvis(root, hashar, sti, storleik) }
+    } fang (e) { sha = "" }
+    prøv { filops.slett_tre(katalog) } fang (e) { }
+    returner sha
+}
+
+// Dei siste `tal` bytane som liste; tom liste ved feil.
+funksjon les_hale(sti: tekst, storleik: heiltall, tal: heiltall) -> liste_heiltall {
+    la ut: liste_heiltall = []
+    la mål = native_fs.native_sti_rot_relativ(sti)
+    la h = native_fs.opne_native(tekst(mål["root"]), tekst(mål["relative"]), "read")
+    hvis h["status"] != "open" { returner ut }
+    hvis native_fs.native_seek(h, storleik - tal)["status"] == "ok" {
+        la del = native_fs.native_les(h, tal)
+        hvis del["status"] == "ok" og lengde(del["data"]) == tal {
+            la i = 0
+            mens i < tal { legg_til(ut, builtin.char_code(builtin.slice(del["data"], i, i + 1)) & 255) i = i + 1 }
+        }
+    }
+    native_fs.native_lukk(h)
+    returner ut
+}
+
+funksjon har_trailer(hale, storleik: heiltall) -> boolsk {
+    returner sluttmarkør(hale, "NORSCODE_NCB_IMAGE_V1") eller
+        sluttmarkør(hale, "NORSCODE_NCB_TEXT_V1") eller har_native_seed_ncb(hale, storleik)
+}
+
 funksjon fil_info(sti: tekst, cache) {
     hvis cache != null og finnes_nøkkel(cache, sti) { returner cache[sti] }
     la info = {"sha": "", "emb": usann}
     la for_stor = usann
+    la storleik: heiltall = 0
     prøv {
         la st = native_fs.native_stat_sti(sti)
         // 64 MiB: den Norscode-bygde macOS-seeden med innebygde payloadar er ~17,5 MB. Med
         // 16 MiB-grensa vart sha aldri rekna, og macOS-attestasjonen kunne aldri stemme.
-        hvis st["status"] == "ok" og heltall_fra_tekst(tekst(st["value"])) > 67108864 { for_stor = sann }
+        hvis st["status"] == "ok" { storleik = heltall_fra_tekst(tekst(st["value"])) }
+        hvis storleik > 67108864 { for_stor = sann }
     } fang (e0) {}
-    hvis ikkje for_stor {
+    hvis storleik > STOR_FIL() og ikkje for_stor og systemfelt("system") == "linux" og
+       systemfelt("machine") == "x86_64" {
+        prøv {
+            info["sha"] = stor_fil_sha256(sti, storleik)
+            info["emb"] = har_trailer(les_hale(sti, storleik, 64), storleik)
+        } fang (e) { info = {"sha": "", "emb": usann} }
+    } ellers hvis ikkje for_stor {
         prøv {
             la bytes = builtin.fil_les_binær(sti)
             prøv { info["sha"] = builtin.sha256_bytes(bytes) } fang (e1) {
                 prøv { info["sha"] = sha256.hash_bytes(bytes) } fang (e2) { info["sha"] = "" }
             }
-            info["emb"] = sluttmarkør(bytes, "NORSCODE_NCB_IMAGE_V1") eller
-                sluttmarkør(bytes, "NORSCODE_NCB_TEXT_V1") eller har_native_seed_ncb(bytes)
+            info["emb"] = har_trailer(bytes, lengde(bytes))
             bytes = []
         } fang (e) {}
         prøv { builtin.gc_collect() } fang (e3) {}
@@ -90,11 +191,13 @@ funksjon sluttmarkør(bytes, markør: tekst) -> boolsk {
 // lengd (little-endian). Utan det siste formatet vart Linux-kandidaten alltid
 // rapportert som «manglar innebygd NCB-image», og linux_attestasjon_ok feila.
 // F3.6: seedar bygde etter F3 har binær trailer «NORSCODE_NCB_V2»; eldre har «…_V1» (JSON).
-funksjon har_native_seed_ncb(bytes) -> boolsk {
-    returner har_native_seed_ncb_magic(bytes, "NORSCODE_NCB_V2") eller har_native_seed_ncb_magic(bytes, "NORSCODE_NCB_V1")
+// `bytes` er heile fila eller halen av henne; `storleik` er alltid heile fila.
+funksjon har_native_seed_ncb(bytes, storleik: heiltall) -> boolsk {
+    returner har_native_seed_ncb_magic(bytes, storleik, "NORSCODE_NCB_V2") eller
+        har_native_seed_ncb_magic(bytes, storleik, "NORSCODE_NCB_V1")
 }
 
-funksjon har_native_seed_ncb_magic(bytes, magic: tekst) -> boolsk {
+funksjon har_native_seed_ncb_magic(bytes, storleik: heiltall, magic: tekst) -> boolsk {
     la trailer = lengde(magic) + 8
     hvis lengde(bytes) < trailer { returner usann }
     la start = lengde(bytes) - trailer
@@ -109,7 +212,7 @@ funksjon har_native_seed_ncb_magic(bytes, magic: tekst) -> boolsk {
         n = n * 256 + bytes[lengde(bytes) - 8 + j]
         j = j - 1
     }
-    returner n > 0 og n <= start
+    returner n > 0 og n <= storleik - trailer
 }
 
 funksjon har_embedded_ncb(sti: tekst, cache) -> boolsk {
