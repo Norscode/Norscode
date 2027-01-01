@@ -1,0 +1,221 @@
+// `nc update`: versjonsrekning, val av utgåve, argument, og heile ferda mot ein
+// lokal tenar — ny utgåve, feil sjekksum, øydelagd køyretid, rollback, rydding.
+bruk tools.nc_update som oppdater
+bruk tools.install_release som inst
+bruk tools.release_arkiv som arkiv
+bruk std.socket som socket
+bruk std.runtime_filesystem som native_fs
+
+funksjon _utgåve(versjon: tekst, plattform: tekst, ekstra: tekst) -> tekst {
+    la namn = oppdater.pakkenamn(versjon, plattform)
+    returner "{\"tag_name\":\"v" + versjon + "\",\"draft\":false,\"prerelease\":false," + ekstra + "\"assets\":[" +
+        "{\"name\":\"" + namn + "\",\"size\":1,\"browser_download_url\":\"BASE/" + namn + "\"}," +
+        "{\"name\":\"" + namn + ".sha256\",\"size\":1,\"browser_download_url\":\"BASE/" + namn + ".sha256\"}]}"
+}
+
+funksjon test_versjonar() -> heiltall {
+    la stigande = ["0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.11",
+        "1.0.0-rc.1", "1.0.0", "1.0.1", "1.2.0", "1.10.0", "2.0.0"]
+    la i = 0
+    mens i < lengde(stigande) {
+        la j = 0
+        mens j < lengde(stigande) {
+            la venta = 0
+            hvis i < j { venta = -1 }
+            hvis i > j { venta = 1 }
+            assert_eq(oppdater.versjon_cmp(stigande[i], stigande[j]), venta)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    assert_eq(oppdater.versjon_cmp("v1.2.3+a", "1.2.3+b"), 0)
+    for feil i ["", "1", "1.2", "1.2.x", "1.2.3.4", "1.0-selfhost", "1.2.3-", "../1.2.3", "1.2.9999999999"] {
+        assert(ikkje oppdater.tolk_versjon(feil)["ok"])
+    }
+    returner 0
+}
+
+funksjon test_val() -> heiltall {
+    la l = builtin.json_parse_raw("[" + _utgåve("1.2.0", "linux-arm64", "") + "," + _utgåve("1.10.0", "linux-arm64", "") + "," +
+        _utgåve("3.0.0", "macos-arm64", "") + "," + _utgåve("2.0.0-rc.1", "linux-arm64", "") + "," +
+        "{\"tag_name\":\"v1.0-selfhost\",\"draft\":false,\"prerelease\":false,\"assets\":[]}," +
+        "{\"tag_name\":\"v9.0.0\",\"draft\":true,\"prerelease\":false,\"assets\":[]}]")
+    assert_eq(oppdater.vel_utgåve(l, "linux-arm64", "")["versjon"], "1.10.0")
+    assert_eq(oppdater.vel_utgåve(l, "macos-arm64", "")["versjon"], "3.0.0")
+    assert_eq(oppdater.vel_utgåve(l, "linux-x86_64", "")["versjon"], "")
+    assert_eq(oppdater.vel_utgåve(l, "linux-arm64", "1.2.0")["versjon"], "1.2.0")
+    assert_eq(oppdater.vel_utgåve(l, "linux-arm64", "2.0.0-rc.1")["versjon"], "2.0.0-rc.1")
+    assert_eq(oppdater.vel_utgåve(l, "linux-arm64", "9.0.0")["versjon"], "")
+
+    assert(oppdater.trygg_url("https://github.com/x", "https://api.github.com/"))
+    assert(ikkje oppdater.trygg_url("http://github.com/x", "https://api.github.com/"))
+    assert(ikkje oppdater.trygg_url("http://127.0.0.1:80/x", "https://api.github.com/"))
+    assert(ikkje oppdater.trygg_url("http://127.0.0.1.example.org/x", "http://127.0.0.1:1/"))
+
+    assert_eq(oppdater.tolk_argument("")["status"], "ok")
+    assert_eq(oppdater.tolk_argument("--version\nv1.2.3\n--check")["versjon"], "1.2.3")
+    assert_eq(oppdater.tolk_argument("fil.tar\n--prefix\n/srv/n")["prefix"], "/srv/n")
+    for feil i ["--ukjend", "--version", "--version\n../x", "--check\n--rollback", "a.tar\nb.tar", "a.tar\n--version\n1.2.3"] {
+        assert_eq(oppdater.tolk_argument(feil)["status"], "feil")
+    }
+    returner 0
+}
+
+// Ein pakke i miniformat: «køyretida» er eit skript som svarar på `version`.
+funksjon lag_pakke(rot: tekst, versjon: tekst, plattform: tekst, svar: tekst) -> tekst {
+    la inn = rot + "/kjelde-" + versjon
+    la fil = rot + "/web/" + oppdater.pakkenamn(versjon, plattform)
+    for d i ["/dist", "/bin", "/std"] { builtin.mkdir_p(inn + d) }
+    builtin.mkdir_p(rot + "/web")
+    builtin.fil_skriv(inn + "/dist/norscode_native", "#!/bin/sh\necho '" + svar + "'\n")
+    builtin.fil_skriv(inn + "/bin/nc", "")
+    builtin.fil_skriv(inn + "/std/a.no", "// " + versjon + "\n")
+    builtin.fil_skriv(inn + "/norscode-utgave.json", "{\"versjon\": \"" + versjon + "\"}\n")
+    assert_eq(arkiv.pakk(inn, ["dist/norscode_native", "bin/nc", "std/a.no", "norscode-utgave.json"],
+        {"bin/nc": "../dist/norscode_native"}, fil)["status"], "ok")
+    builtin.fil_skriv(fil + ".sha256", arkiv.sha256_fil(fil) + "\n")
+    returner fil
+}
+
+// Liten filtenar: `tal` førespurnader frå <rot>/web, så ferdig.
+funksjon tenar(args: ordbok_tekst) -> tekst {
+    la lh: ordbok_tekst = {"handle": args["listener_handle"]}
+    la frist = builtin.tid_ms() + 40000
+    la att = heltall_fra_tekst(tekst(args["tal"]))
+    mens att > 0 {
+        la peer: ordbok_tekst = {"status": "ventende"}
+        mens tekst(peer["status"]) == "ventende" og builtin.tid_ms() < frist { peer = socket.native_aksepter(lh) }
+        hvis tekst(peer["status"]) != "connected" { returner "accept:" + tekst(peer["status"]) }
+        la req = ""
+        mens builtin.index_of(req, "\r\n\r\n") < 0 og builtin.tid_ms() < frist {
+            la r = socket.native_les(peer, 4096)
+            hvis tekst(r["status"]) == "ok" { req = req + tekst(r["data"]) }
+            ellers hvis tekst(r["status"]) != "ventende" { returner "les:" + tekst(r["status"]) }
+        }
+        la sti = builtin.split(req, " ")[1]
+        la h = native_fs.opne_native(tekst(args["web"]), builtin.slice(sti, 1, lengde(sti)), "read")
+        la kropp = ""
+        hvis h["status"] == "open" { kropp = tekst(native_fs.native_les(h, 262144)["data"]) native_fs.native_lukk(h) }
+        la ut = "HTTP/1.1 200 OK\r\nContent-Length: " + tekst_fra_heiltall(lengde(kropp)) + "\r\nConnection: close\r\n\r\n" + kropp
+        mens ut != "" og builtin.tid_ms() < frist {
+            la w = socket.native_skriv(peer, ut)
+            hvis tekst(w["status"]) == "ok" { ut = builtin.slice(ut, heltall_fra_tekst(tekst(w["value"])), lengde(ut)) }
+            ellers hvis tekst(w["status"]) != "ventende" { returner "skriv:" + tekst(w["status"]) }
+        }
+        socket.native_lukk(peer)
+        att = att - 1
+    }
+    returner "ok"
+}
+
+// Køyr oppdateringa mot tenaren; utgaver.json må få inn portnummeret først.
+funksjon oppdater_mot(rot: tekst, prefix: tekst, mal: tekst, tal: heiltall, arg: tekst) -> heiltall {
+    la l = socket.native_lytt("127.0.0.1", 0, 4)
+    assert_eq(tekst(l["status"]), "listening")
+    la base = "http://127.0.0.1:" + tekst(l["port"])
+    builtin.fil_skriv(rot + "/web/utgaver.json", builtin.join(builtin.split(mal, "BASE"), base))
+    miljo_sett("NORSCODE_UPDATE_URL", base + "/utgaver.json")
+    la t = builtin.thread_spawn({"abi": "norscode-native-thread-v1", "operation": "spawn",
+        "fn": "__main__.tenar", "args": {"listener_handle": l["handle"], "tal": tekst_fra_heiltall(tal), "web": rot + "/web"},
+        "name": "utgaavetenar", "stack_bytes": "262144"})
+    la kode = oppdater.fra_nett(prefix, oppdater.tolk_argument(arg))
+    la j = builtin.thread_join({"abi": "norscode-native-thread-v1", "operation": "join",
+        "handle": t["handle"], "thread_id": t["thread_id"], "timeout_ms": "45000"})
+    socket.native_lukk(l)
+    assert_eq(tekst(j["value"]), "ok")
+    returner kode
+}
+
+funksjon test_ferd() -> heiltall {
+    la vert = oppdater.plattform()
+    hvis vert == "" { returner 0 }
+    la rot = "build/test-nc-update-" + builtin.random_hex(6)
+    la prefix = rot + "/prefix"
+    la namn1 = "norscode-language-1.0.0-" + vert
+    la namn2 = "norscode-language-1.1.0-" + vert
+    la eldst = lag_pakke(rot, "1.0.0", vert, "Norscode 1.0.0")
+    lag_pakke(rot, "1.1.0", vert, "Norscode 1.1.0")
+    lag_pakke(rot, "1.2.0", vert, "Norscode 1.2.0")
+
+    // Lokal pakke. Utan .sha256 skal ingenting bli installert.
+    la sum = builtin.fil_les(eldst + ".sha256")
+    builtin.fil_slett(eldst + ".sha256")
+    assert_eq(inst.installer(eldst, prefix), 1)
+    builtin.fil_skriv(eldst + ".sha256", sum)
+    // Eit gammalt oppsett med vanlege katalogar blir bytt ut, brukarfiler står.
+    builtin.mkdir_p(prefix + "/std")
+    builtin.fil_skriv(prefix + "/std/gammal.no", "gammal\n")
+    builtin.fil_skriv(prefix + "/mine-data.txt", "bevar-meg\n")
+    assert_eq(inst.installer(eldst, prefix), 0)
+    assert_eq(inst.aktiv_utgåve(prefix), namn1)
+    assert_eq(fil_les(prefix + "/std/a.no"), "// 1.0.0\n")
+    assert(ikkje builtin.fil_finnes(prefix + "/std/gammal.no"))
+    assert(builtin.fil_finnes(prefix + "/bin/nc"))
+    assert_eq(oppdater.finn_prefix(prefix), prefix)
+    assert_eq(oppdater.finn_prefix(prefix + "/releases/" + namn1), prefix)
+    assert_eq(oppdater.installert_versjon(prefix + "/current"), "1.0.0")
+    assert_eq(inst.rull_tilbake(prefix), 1)
+
+    la mal = "[" + _utgåve("1.0.0", vert, "") + "," + _utgåve("1.1.0", vert, "") + "]"
+    assert_eq(oppdater_mot(rot, prefix, mal, 1, "--check"), 10)
+    assert_eq(inst.aktiv_utgåve(prefix), namn1)
+    assert_eq(oppdater_mot(rot, prefix, mal, 3, ""), 0)
+    assert_eq(inst.aktiv_utgåve(prefix), namn2)
+    assert_eq(inst.førre_utgåve(prefix), namn1)
+    assert_eq(fil_les(prefix + "/std/a.no"), "// 1.1.0\n")
+    assert_eq(fil_les(prefix + "/mine-data.txt"), "bevar-meg\n")
+    // Alt nyast: berre utgåvelista blir henta.
+    assert_eq(oppdater_mot(rot, prefix, mal, 1, ""), 0)
+    assert_eq(oppdater_mot(rot, prefix, mal, 1, "--check"), 0)
+
+    // Fram og tilbake utan nett.
+    assert_eq(inst.rull_tilbake(prefix), 0)
+    assert_eq(inst.aktiv_utgåve(prefix), namn1)
+    assert_eq(inst.førre_utgåve(prefix), namn2)
+    assert_eq(inst.rull_tilbake(prefix), 0)
+    assert_eq(inst.aktiv_utgåve(prefix), namn2)
+
+    // Feil sjekksum, feil digest og ei køyretid som ikkje startar: alt står.
+    la ny = "[" + _utgåve("1.2.0", vert, "") + "]"
+    la fil = rot + "/web/" + oppdater.pakkenamn("1.2.0", vert)
+    la rett = builtin.fil_les(fil + ".sha256")
+    builtin.fil_skriv(fil + ".sha256", builtin.trim(sum) + "\n")
+    assert_eq(oppdater_mot(rot, prefix, ny, 3, ""), 1)
+    builtin.fil_skriv(fil + ".sha256", rett)
+    la med_digest = builtin.join(builtin.split(ny, "\"size\":1,"), "\"size\":1,\"digest\":\"sha256:" + builtin.trim(sum) + "\",")
+    assert_eq(oppdater_mot(rot, prefix, med_digest, 2, ""), 1)
+    lag_pakke(rot, "1.3.0", vert, "noko heilt anna")
+    assert_eq(oppdater_mot(rot, prefix, "[" + _utgåve("1.3.0", vert, "") + "]", 3, ""), 1)
+    assert_eq(inst.aktiv_utgåve(prefix), namn2)
+    assert_eq(lengde(inst.utgåver(prefix)), 2)
+
+    // Ein lås i bruk stansar installasjonen; ein gammal lås blir overteken.
+    assert(inst.ta_lås(prefix))
+    assert(ikkje inst.ta_lås(prefix))
+    assert_eq(inst.installer(fil, prefix), 1)
+    builtin.fil_skriv(prefix + "/.lås/start", "1000")
+    // Tredje utgåve: den eldste blir rydda, aktiv og førre står att.
+    assert_eq(oppdater_mot(rot, prefix, ny, 3, ""), 0)
+    assert_eq(lengde(inst.utgåver(prefix)), 2)
+    assert_eq(inst.førre_utgåve(prefix), namn2)
+    assert(ikkje builtin.fil_finnes(prefix + "/releases/" + namn1))
+    // Ei eldre utgåve berre når ho er namngjeven.
+    assert_eq(oppdater_mot(rot, prefix, mal, 1, ""), 0)
+    assert_eq(oppdater_mot(rot, prefix, mal, 3, "--version\n1.0.0"), 0)
+    assert_eq(inst.aktiv_utgåve(prefix), namn1)
+
+    // Ingen mellombelse filer ligg att.
+    la att = tekst(native_fs.native_list(prefix, "")["data"])
+    for rest i [".staging-", ".nedlasting-", ".lås", ".ny-", ".gammal-"] { assert(ikkje builtin.contains(att, rest)) }
+    inst.slett_tre_native(rot)
+    assert(ikkje builtin.fil_finnes(rot))
+    returner 0
+}
+
+funksjon start() -> heiltall {
+    test_versjonar()
+    test_val()
+    test_ferd()
+    skriv("test_nc_update OK\n")
+    returner 0
+}

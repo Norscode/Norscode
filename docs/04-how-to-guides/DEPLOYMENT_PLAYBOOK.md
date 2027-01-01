@@ -19,8 +19,15 @@ Se også:
 Bruk release + install:
 
 ```bash
-NORSCODE_RELEASE_VERSION=1.0.0 NORSCODE_ENABLE_EXEC_PROSESS=1 ./bin/nc run tools/package_release.no
-NORSCODE_INSTALL_ARCHIVE=release-artifacts/norscode-language-1.0.0.tar.gz NORSCODE_INSTALL_PREFIX=/srv/norscode ./bin/nc run tools/install-release.no
+./bin/nc package-release 1.0.0
+./bin/nc install-release release-artifacts/norscode-language-1.0.0-linux-x86_64.tar --prefix /srv/norscode
+```
+
+Senere oppdateringer hentes rett på serveren:
+
+```bash
+/srv/norscode/bin/nc update --prefix /srv/norscode
+sudo systemctl restart norscode
 ```
 
 Deretter:
@@ -49,8 +56,7 @@ docker run --rm -p 8000:8000 -v "$PWD:/work" norscode
 Hvis du bruker lokal installasjon:
 
 ```bash
-ls -1 /srv/norscode/releases
-ln -sfn /srv/norscode/releases/norscode-language-1.0.0 /srv/norscode/current
+/srv/norscode/bin/nc update --rollback --prefix /srv/norscode
 sudo systemctl restart norscode
 ```
 

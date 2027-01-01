@@ -1,19 +1,23 @@
 # x509_chain.no - X.509-kjedevalidering i rein Norscode (RFC 5280) over std.x509.
 # Signaturkjede via Ed25519 (RFC 8410, id-Ed25519 = 1.3.101.112). Metadata (issuer,
 # subject, gyldigheit, SAN, fingerprint) kjem frå den strukturerte std.x509-lesaren.
-# RSA/ECDSA-signaturverifikasjon og CRL/OCSP er dokumenterte oppfølgingspunkt.
+# I tillegg RSA (SHA-256/SHA-384) og ECDSA på P-256/P-384. CRL/OCSP er oppfølgingspunkt.
 bruk std.x509 som x509
 bruk std.x509_ip som ip
 bruk std.ed25519 som eddsa
 bruk std.rsa som rsa
 bruk std.ecdsa_p256 som ecdsa
+bruk std.ecdsa_p384 som ecdsa384
 bruk std.bigint som bn
 bruk std.sha256 som sha
+bruk std.sha512 som sha2
 
 # Signaturalgoritme-OID-ar (hex, uppercase).
 funksjon OID_ED25519() -> tekst { returner "2B6570" }
 funksjon OID_RSA_SHA256() -> tekst { returner "2A864886F70D01010B" }
+funksjon OID_RSA_SHA384() -> tekst { returner "2A864886F70D01010C" }
 funksjon OID_ECDSA_SHA256() -> tekst { returner "2A8648CE3D040302" }
+funksjon OID_ECDSA_SHA384() -> tekst { returner "2A8648CE3D040303" }
 
 # ================= DER-hjelparar =================
 funksjon _legg(dst: liste_heiltall, src: liste_heiltall) {
@@ -257,32 +261,47 @@ funksjon _verifiser_sig(iss: ordbok, sub: ordbok) -> ordbok {
         hvis eddsa.verify(iss["spki_pub"], sub["tbs"], sub["sig"]) { returner {"ok": sann} }
         returner {"ok": usann, "grunn": "Ed25519-signatur feila"}
     }
-    hvis oid == OID_RSA_SHA256() {
+    hvis oid == OID_RSA_SHA256() eller oid == OID_RSA_SHA384() {
         la pk = _parse_rsa_pubkey(iss["spki_pub"])
         hvis ikkje pk["ok"] { returner {"ok": usann, "grunn": "kunne ikkje lese RSA-nøkkel"} }
+        hvis oid == OID_RSA_SHA384() {
+            hvis rsa.rsa_verify_sha384(pk["n"], pk["e"], sub["tbs"], sub["sig"]) { returner {"ok": sann} }
+            returner {"ok": usann, "grunn": "RSA-SHA384-signatur feila"}
+        }
         hvis rsa.rsa_verify(pk["n"], pk["e"], sub["tbs"], sub["sig"]) { returner {"ok": sann} }
         returner {"ok": usann, "grunn": "RSA-SHA256-signatur feila"}
     }
-    hvis oid == OID_ECDSA_SHA256() {
+    hvis oid == OID_ECDSA_SHA256() eller oid == OID_ECDSA_SHA384() {
         la ek = _parse_ec_pubkey(iss["spki_pub"])
         hvis ikkje ek["ok"] { returner {"ok": usann, "grunn": "kunne ikkje lese EC-nøkkel"} }
         la rs = _parse_ecdsa_sig(sub["sig"])
         hvis ikkje rs["ok"] { returner {"ok": usann, "grunn": "kunne ikkje lese ECDSA-signatur"} }
-        la h = bn.fra_bytes(_sha256_bytes(sub["tbs"]))
-        hvis ecdsa.ecdsa_verify(ek["qx"], ek["qy"], h, rs["r"], rs["s"]) { returner {"ok": sann} }
-        returner {"ok": usann, "grunn": "ECDSA-P256-SHA256-signatur feila"}
+        la digest: liste_heiltall = []
+        hvis oid == OID_ECDSA_SHA384() { digest = sha2.sha384_bytes(sub["tbs"]) }
+        ellers { digest = _sha256_bytes(sub["tbs"]) }
+        // FIPS 186-4 §6.4: digesten blir avkorta til kurva si bitlengd.
+        hvis lengde(digest) > ek["storleik"] { digest = builtin.slice(digest, 0, ek["storleik"]) }
+        la h = bn.fra_bytes(digest)
+        la gyldig = usann
+        hvis ek["storleik"] == 48 { gyldig = ecdsa384.ecdsa_verify(ek["qx"], ek["qy"], h, rs["r"], rs["s"]) }
+        ellers { gyldig = ecdsa.ecdsa_verify(ek["qx"], ek["qy"], h, rs["r"], rs["s"]) }
+        hvis gyldig { returner {"ok": sann} }
+        returner {"ok": usann, "grunn": "ECDSA-signatur feila"}
     }
-    returner {"ok": usann, "grunn": "ustøtta signaturalgoritme " + oid + " (Ed25519 + RSA-SHA256 + ECDSA-P256; CRL/OCSP er oppfølgingspunkt)"}
+    returner {"ok": usann, "grunn": "ustøtta signaturalgoritme " + oid + " (Ed25519 + RSA-SHA256/384 + ECDSA-P256/P384; CRL/OCSP er oppfølgingspunkt)"}
 }
 
-# EC-offentleg nøkkel frå SPKI-BIT STRING (ukomprimert punkt 04||X||Y for P-256).
+# EC-offentleg nøkkel frå SPKI-BIT STRING: ukomprimert punkt 04||X||Y.
+# 65 byte er P-256, 97 byte er P-384; alt anna blir avvist.
 funksjon _parse_ec_pubkey(spki: liste_heiltall) -> ordbok {
-    hvis lengde(spki) != 65 eller spki[0] != 4 { returner {"ok": usann} }
+    la n = lengde(spki)
+    hvis (n != 65 og n != 97) eller spki[0] != 4 { returner {"ok": usann} }
+    la storleik = (n - 1) / 2
     la qx: liste_heiltall = [] la qy: liste_heiltall = []
     la i = 1
-    mens i < 33 { legg_til(qx, spki[i]) i = i + 1 }
-    mens i < 65 { legg_til(qy, spki[i]) i = i + 1 }
-    returner {"ok": sann, "qx": bn.fra_bytes(qx), "qy": bn.fra_bytes(qy)}
+    mens i <= storleik { legg_til(qx, spki[i]) i = i + 1 }
+    mens i < n { legg_til(qy, spki[i]) i = i + 1 }
+    returner {"ok": sann, "storleik": storleik, "qx": bn.fra_bytes(qx), "qy": bn.fra_bytes(qy)}
 }
 # ECDSA-Sig-Value DER: SEQUENCE { INTEGER r, INTEGER s }.
 funksjon _parse_ecdsa_sig(sig: liste_heiltall) -> ordbok {
@@ -889,4 +908,4 @@ funksjon _fp_i_liste(fp: tekst, liste_fp: liste_tekst) -> boolsk {
     returner usann
 }
 
-funksjon status() { returner { "abi": "norscode-x509-chain-v1", "sig": "ed25519+rsa-sha256+ecdsa-p256", "oppfølging": "crl,ocsp" } }
+funksjon status() { returner { "abi": "norscode-x509-chain-v1", "sig": "ed25519+rsa-sha256/384+ecdsa-p256/p384", "oppfølging": "crl,ocsp" } }

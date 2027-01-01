@@ -4,6 +4,25 @@ Alle merkbare endringar i Norscode blir dokumenterte i denne fila.
 
 ## [Unreleased]
 
+### Oppdateringssystem
+
+- Lagt til `nc update` med `--check`, `--version`, `--rollback`, `--prefix` og lokal pakkefil. Sjå [INSTALL.md](INSTALL.md#oppdatere).
+- `nc install-release` aktiverer ei utgåve med eitt atomisk lenkjebyte, prøvekøyrer henne først, krev `.sha256`-fil og held på den førre utgåva. Eldre installasjonar med kopierte katalogar blir lagde om ved neste installasjon.
+- **Endra:** `nc package-release` lagar no `norscode-language-<versjon>-<plattform>.tar` (ukomprimert ustar) i staden for `.tar.gz`. Den gamle forma kan framleis installerast.
+- **Retta:** `nc package-release` gjekk tom for minne (exit 199) på dagens kjeldetre. Pakkinga straumar no, og stage0-seedar og codegen-binærar for andre plattformer er ikkje med.
+- **Retta:** `std.http_download` pakka ut kvar byte i løkkje og brukte timar på store filer; kroppen går no rått til disk. Redirect frå https til http blir avvist, og `Authorization`/`Cookie` følgjer ikkje med til ein annan vert.
+- TLS-klienten godtek ECDSA P-384 og SHA-384 i sertifikatkjeder (`std.ecdsa_p384`), som mellom anna github.com brukar. ChaCha20-Poly1305 er om lag tre gonger raskare.
+
+### Prosjektmalar, sesjonar og ARM64
+
+- **Retta:** prosjekt frå `nc startproject` stoppa ved oppstart, fordi malane kalla funksjonar som ikkje finst. `tests/test_startproject_prosjekttestar.no` køyrer no testane i eit nytt prosjekt.
+- **Retta (tryggleik):** `std.mw.sjekk_rate` slapp alltid gjennom, også for innloggingsforsøk. No tel han forsøk per nøkkel i prosessen.
+- **Retta:** `std.sesjon.hent` las aldri lagra data med NorsDB, så meldingar mellom sider og CSRF-token i sesjonen forsvann.
+- **Retta (tryggleik):** `tekst[i]` utanfor teksten las framandt minne i ARM64-program. No gjev det tom tekst, som på x86-64.
+- **Retta:** native program på Linux x86-64 krasja ved fyrste lagring til ei NorsDB-fil, fordi `heltall_fra_tekst` ikkje tolte eit tal.
+- **Retta:** `std.oauth` og `std.html_router` kalla funksjonar som ikkje finst, så kodebyte, tokenfornying, brukaroppslag og `route_page` verka aldri. Feilsvar frå OAuth-leverandøren gjev no unnatak.
+- **Retta:** ARM64-program stoppa på JSON-lister med meir enn 32 768 element.
+
 ### HTTP og statiske filer
 
 - **Retta:** `nc serve` gjorde binære svar om til tekst (`tekst(bytes)` i `selfhost/http_response.no`), så fontar (woff2), PNG og PDF kom fram korrupte med feil `Content-Length`. No blir headerane sende som tekst og bytane uendra via `socket.send_bytes` (`http_response.response_body_bytes`, `nc_main.serve_handle_one_ut`). HEAD, 204 og 304 sender aldri bytane.

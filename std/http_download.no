@@ -3,6 +3,7 @@
 
 bruk std.bytes som bytes
 bruk std.dns som dns
+bruk std.runtime_filesystem som filsystem
 bruk std.socket som socket
 
 funksjon _hexverdi(c: tekst) -> heiltall {
@@ -184,6 +185,82 @@ funksjon _skriv_hex(sti: tekst, hex: tekst, brukt: heiltall, maks: heiltall) -> 
     returner brukt + n
 }
 
+funksjon _filstorleik(mål: tekst) -> heiltall {
+    la sti = filsystem.native_sti_rot_relativ(mål)
+    la h = filsystem.opne_native(tekst(sti["root"]), tekst(sti["relative"]), "read")
+    hvis h["status"] != "open" { returner -1 }
+    la st = filsystem.native_stat(h)
+    filsystem.native_lukk(h)
+    hvis st["status"] != "ok" { returner -1 }
+    returner heltall_fra_tekst(tekst(st["value"]))
+}
+
+// Strøymer resten av ein Content-Length- eller lukk-avslutta kropp rått til fil.
+// Hex-vegen over pakkar ut kvar byte i løkkje (timar for ein utgåvepakke);
+// teksttransporten i nettverks- og filsystem-ABI-en er binærsikker og flyttar
+// heile blokker. Feil kjem i `error`.
+funksjon _straum_kropp(h: ordbok_tekst, mål: tekst, frå: heiltall, venta: heiltall, maks: heiltall,
+                       frist: heiltall, framdrift: heiltall) -> ordbok_tekst {
+    la brukt = frå
+    la feil = ""
+    la ferdig = venta >= 0 og brukt >= venta
+    la neste = brukt + framdrift
+    mens ikkje ferdig og feil == "" {
+        la r = socket.native_les(h, 65536)
+        hvis r["status"] == "ventende" {
+            // TLS kan ha ein ferdig post liggjande som poll ikkje ser: vent kort.
+            hvis builtin.tid_ms() >= frist { feil = "read timeout" }
+            ellers { socket.native_poll_vent(h, 1, 20) }
+        } ellers hvis r["status"] == "ok" og lengde(r["data"]) > 0 {
+            la n = lengde(r["data"])
+            hvis brukt + n > maks { feil = "response too large" }
+            ellers hvis venta >= 0 og brukt + n > venta { feil = "body longer than Content-Length" }
+            ellers hvis builtin.tid_ms() >= frist { feil = "read timeout" }
+            ellers {
+                // fil_append er éin native write per blokk. Filhandtaket lagar eitt
+                // objekt per teikn og ville sprengt heapen på store nedlastingar.
+                prøv { builtin.fil_append(mål, r["data"]) } fang (e) { feil = "write failed: " + tekst(e) }
+                brukt = brukt + n
+                hvis venta >= 0 og brukt == venta { ferdig = sann }
+                hvis framdrift > 0 og (brukt >= neste eller ferdig) {
+                    la melding = "  " + tekst_fra_heiltall(brukt / 1048576)
+                    hvis venta >= 0 { melding = melding + " av " + tekst_fra_heiltall(venta / 1048576) }
+                    skriv(melding + " MB\n")
+                    neste = brukt + framdrift
+                }
+            }
+        } ellers hvis r["status"] == "ok" eller r["status"] == "eof" eller r["status"] == "closed" {
+            hvis venta >= 0 { feil = "truncated body" }
+            ferdig = sann
+        } ellers {
+            feil = "body read failed: " + tekst(r["error"])
+        }
+    }
+    hvis feil == "" og _filstorleik(mål) != brukt { feil = "incomplete file" }
+    hvis feil != "" { returner {"status": "feil", "error": feil} }
+    returner {"status": "ok", "error": "", "bytes": tekst_fra_heiltall(brukt)}
+}
+
+// Ein redirect får aldri senke tryggleiken: https går berre til https, og
+// Authorization følgjer berre med til same vert og port.
+funksjon _trygg_redirect(frå: tekst, til_url: tekst) -> boolsk {
+    hvis builtin.starts_with(frå, "https://") { returner builtin.starts_with(til_url, "https://") }
+    returner sann
+}
+
+funksjon _headers_etter_redirect(headers: ordbok_tekst, frå: tekst, til_url: tekst) -> ordbok_tekst {
+    la a = _parse_url(frå)
+    la b = _parse_url(til_url)
+    hvis a["status"] == "ok" og b["status"] == "ok" og a["scheme"] == b["scheme"] og
+       a["host"] == b["host"] og a["port"] == b["port"] { returner headers }
+    la ut: ordbok_tekst = {}
+    for k i nøkler(headers) {
+        la namn = tekst_til_liten(tekst(k))
+        hvis namn != "authorization" og namn != "cookie" { ut[k] = tekst(headers[k]) }
+    }
+    returner ut
+}
+
 funksjon _redirect_url(d: ordbok_tekst, location: tekst) -> tekst {
     hvis builtin.starts_with(location, "https://") eller builtin.starts_with(location, "http://") { returner location }
     hvis builtin.starts_with(location, "/") { returner d["scheme"] + "://" + d["authority"] + location }
@@ -191,7 +268,7 @@ funksjon _redirect_url(d: ordbok_tekst, location: tekst) -> tekst {
 }
 
 funksjon _ein(url: tekst, headers: ordbok_tekst, mål: tekst, maks_bytes: heiltall,
-             timeout_ms: heiltall, ca_file: tekst) -> ordbok_tekst {
+             timeout_ms: heiltall, ca_file: tekst, framdrift: heiltall) -> ordbok_tekst {
     la d = _parse_url(url)
     hvis d["status"] != "ok" { returner {"status": "feil", "error": "invalid URL", "bytes": "0"} }
     la frist = builtin.tid_ms() + timeout_ms
@@ -285,46 +362,47 @@ funksjon _ein(url: tekst, headers: ordbok_tekst, mål: tekst, maks_bytes: heilta
     la venta: heiltall = -1
     hvis lengdetekst != "" { venta = heltall_fra_tekst(lengdetekst) }
     hvis venta > maks_bytes { socket.native_lukk(h) returner {"status": "feil", "error": "response too large", "bytes": "0"} }
-    mens venta < 0 eller brukt < venta {
-        hvis pending != "" {
-            la ta_hex = pending
-            hvis venta >= 0 og brukt + (lengde(ta_hex) / 2) > venta {
-                ta_hex = builtin.slice(ta_hex, 0, (venta - brukt) * 2)
-            }
-            brukt = _skriv_hex(mål, ta_hex, brukt, maks_bytes)
-            pending = ""
-            hvis brukt < 0 { socket.native_lukk(h) returner {"status": "feil", "error": "response too large", "bytes": "0"} }
-            hvis venta >= 0 og brukt == venta { socket.native_lukk(h) returner {"status": "ok", "error": "", "bytes": tekst_fra_heiltall(brukt)} }
-        }
-        la r = _les_hex(h, frist)
-        hvis r["status"] != "ok" { socket.native_lukk(h) returner {"status": "feil", "error": "body read failed", "bytes": "0"} }
-        pending = _hex_liten(tekst(r["data_hex"]))
-        hvis pending == "" {
-            socket.native_lukk(h)
-            hvis venta >= 0 og brukt != venta { returner {"status": "feil", "error": "truncated body", "bytes": "0"} }
-            returner {"status": "ok", "error": "", "bytes": tekst_fra_heiltall(brukt)}
-        }
+    hvis pending != "" {
+        hvis venta >= 0 og lengde(pending) / 2 > venta { pending = builtin.slice(pending, 0, venta * 2) }
+        brukt = _skriv_hex(mål, pending, brukt, maks_bytes)
+        hvis brukt < 0 { socket.native_lukk(h) returner {"status": "feil", "error": "response too large", "bytes": "0"} }
     }
+    la resultat = _straum_kropp(h, mål, brukt, venta, maks_bytes, frist, framdrift)
     socket.native_lukk(h)
-    returner {"status": "ok", "error": "", "bytes": tekst_fra_heiltall(brukt)}
+    hvis resultat["status"] != "ok" { returner {"status": "feil", "error": resultat["error"], "bytes": "0"} }
+    returner {"status": "ok", "error": "", "bytes": resultat["bytes"]}
 }
 
 funksjon last_ned(url: tekst, headers: ordbok_tekst, mål: tekst,
                   maks_bytes: heiltall, timeout_ms: heiltall,
                   ca_file: tekst) -> ordbok_tekst {
+    returner last_ned_med_framdrift(url, headers, mål, maks_bytes, timeout_ms, ca_file, 0)
+}
+
+// Som last_ned, men skriv ei framdriftslinje per `framdrift` byte (0 = stille).
+funksjon last_ned_med_framdrift(url: tekst, headers: ordbok_tekst, mål: tekst,
+                                maks_bytes: heiltall, timeout_ms: heiltall,
+                                ca_file: tekst, framdrift: heiltall) -> ordbok_tekst {
     hvis maks_bytes < 1 eller maks_bytes > 536870912 eller timeout_ms < 1 {
         returner {"status": "feil", "error": "invalid limits", "bytes": "0"}
     }
     la current = url
+    la aktive = headers
     la hopp: heiltall = 0
     mens hopp <= 5 {
-        la resultat = _ein(current, headers, mål, maks_bytes, timeout_ms, ca_file)
+        la resultat = _ein(current, aktive, mål, maks_bytes, timeout_ms, ca_file, framdrift)
         hvis resultat["status"] == "ok" { returner resultat }
         hvis resultat["status"] != "redirect" {
             prøv { builtin.fil_slett(mål) } fang (e) {}
             returner resultat
         }
-        current = resultat["location"]
+        la neste = resultat["location"]
+        hvis ikkje _trygg_redirect(current, neste) {
+            prøv { builtin.fil_slett(mål) } fang (e) {}
+            returner {"status": "feil", "error": "insecure redirect refused", "bytes": "0"}
+        }
+        aktive = _headers_etter_redirect(aktive, current, neste)
+        current = neste
         hopp = hopp + 1
     }
     prøv { builtin.fil_slett(mål) } fang (e) {}

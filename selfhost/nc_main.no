@@ -921,8 +921,8 @@ funksjon serve_http_feil_status(e) -> heiltall {
 
 // Respons frå std.httpfeil_handterar.til_respons ({status, body, content_type, headers})
 // → serve-forma ({status, body, __headers__}).
-funksjon serve_http_feil_respons(hr: ordbok<tekst, tekst>) -> ordbok<tekst, tekst> {
-    la hdr: ordbok<tekst, tekst> = {}
+funksjon serve_http_feil_respons(hr: ordbok<tekst, verdi>) -> ordbok<tekst, verdi> {
+    la hdr: ordbok<tekst, verdi> = {}
     hvis har_nokkel(hr, "content_type") { hdr["Content-Type"] = tekst(hr["content_type"]) }
     hvis har_nokkel(hr, "headers") og hr["headers"] != null og builtin.type(hr["headers"]) == "ordbok" {
         la hk = nøkler(hr["headers"])
@@ -932,7 +932,7 @@ funksjon serve_http_feil_respons(hr: ordbok<tekst, tekst>) -> ordbok<tekst, teks
             hi = hi + 1
         }
     }
-    la ut: ordbok<tekst, tekst> = {"status": hr["status"], "body": ""}
+    la ut: ordbok<tekst, verdi> = {"status": hr["status"], "body": ""}
     hvis har_nokkel(hr, "body") { ut["body"] = hr["body"] }
     hvis har_nokkel(hr, "__headers__") { hdr = hr["__headers__"] }
     hvis lengde(nøkler(hdr)) > 0 { ut["__headers__"] = hdr }
@@ -942,7 +942,7 @@ funksjon serve_http_feil_respons(hr: ordbok<tekst, tekst>) -> ordbok<tekst, teks
 // Som feil_frå_unntak, men med HTTPFeil-støtte: registrerte feilhandterarar per type
 // (std.httpfeil_handterar, når appen importerer modulen), ellers standardsvaret
 // {"detail": detalj} med statuskoden til feilen.
-funksjon feil_frå_unntak_ncb(ncb: ordbok<tekst, tekst>, ctx, e) -> ordbok<tekst, tekst> {
+funksjon feil_frå_unntak_ncb(ncb: ordbok<tekst, verdi>, ctx, e) -> ordbok<tekst, verdi> {
     hvis e != null og builtin.type(e) == "ordbok" og har_nokkel(e, "__type__") {
         la fns = ncb["functions"]
         la hfn = "std.httpfeil_handterar.til_respons"
@@ -3987,6 +3987,20 @@ funksjon nc_aot_verdi_imports(ncb_json: tekst, target: tekst, imports: liste<tek
     returner nc_aot_legg_til_import(imports, "std.verdi_rt", "__verdi_rt")
 }
 
+// JSON-parseren i ARM64-maskinkoden har eit fast buffer (32 768 element per behaldar) og
+// ein snøggveg for desimaltal. Alt anna går til selfhost.json.json_les når han er i bunten.
+// Utan modulen kasta eit program med ei lang JSON-liste NATIV-GAP:json_parse_desimaltal.
+funksjon nc_aot_json_imports(ncb_json: tekst, target: tekst, imports: liste<tekst>) -> liste<tekst> {
+    hvis target != "linux-arm64" og target != "macos-arm64" { returner imports }
+    hvis builtin.index_of(ncb_json, "\"selfhost.json.json_les\"") >= 0 { returner imports }
+    for namn i ["json_parse", "builtin.json_parse", "json_parse_raw", "builtin.json_parse_raw"] {
+        hvis builtin.index_of(ncb_json, "\"" + namn + "\"") >= 0 {
+            returner nc_aot_legg_til_import(imports, "selfhost.json", "__json_les")
+        }
+    }
+    returner imports
+}
+
 funksjon nc_bygg_native_ncb_fra_kjelde(src_sti: tekst, target: tekst) -> tekst {
     la kjelde = fil_les(src_sti)
     la imports = nc_aot_implisitte_imports(finn_bruk_imports(kjelde))
@@ -4009,6 +4023,7 @@ funksjon nc_bygg_native_ncb_fra_kjelde(src_sti: tekst, target: tekst) -> tekst {
             }
             neste = nc_aot_krypto_imports(ncb_json, target, neste)
             neste = nc_aot_verdi_imports(ncb_json, target, neste)
+            neste = nc_aot_json_imports(ncb_json, target, neste)
             hvis lengde(neste) == lengde(imports) { bryt }
             imports = neste
             ncb_json = nc_bundle_ncb(src_sti, "__main__", imports)
@@ -4516,6 +4531,7 @@ funksjon nc_hjelp() -> heiltall {
     skriv("  nc repl\n")
     skriv("  nc test [--slow]\n")
     skriv("  nc test-parallel\n")
+    skriv("  nc update [--check|--rollback|--version <v>]  (oppdater installasjonen)\n")
     skriv("  nc benchmark [--quick|--full]\n")
     skriv("  nc active-surface\n")
     skriv("  nc surface-ownership\n")
@@ -4551,6 +4567,7 @@ funksjon nc_direkte_verktøysti(cmd: tekst) -> tekst {
     hvis cmd == "release-preflight" { returner "tools/release_preflight.no" }
     hvis cmd == "package-release" eller cmd == "release-package" { returner "tools/package_release.no" }
     hvis cmd == "install-release" eller cmd == "release-install" { returner "tools/install_release.no" }
+    hvis cmd == "update" eller cmd == "oppdater" { returner "tools/nc_update.no" }
     hvis cmd == "local-green" eller cmd == "gronnliste" { returner "tools/local_green.no" }
     hvis cmd == "benchmark" eller cmd == "performance-benchmark" { returner "tools/performance_benchmark.no" }
     hvis cmd == "regen-bootstrap" eller cmd == "bootstrap-regen" { returner "tools/nc_regen_bootstrap.no" }
@@ -4716,6 +4733,20 @@ funksjon nc_repo_root_fra_executable(executable_sti: tekst, cwd: tekst) -> tekst
     returner "."
 }
 
+// Installasjonsprefikset har berre lenkjer inn i den aktive utgåva, og fil-ABI-en
+// går aldri gjennom lenkjer. Rota er difor den ekte utgåvemappa
+// (tools/install_release.no skriv merket).
+funksjon nc_installert_rot(root: tekst) -> tekst {
+    prøv {
+        la merke = root + "/current/.norscode-installert"
+        hvis root != "" og builtin.fil_finnes(merke) {
+            la ekte = root + "/releases/" + builtin.trim(builtin.fil_les(merke))
+            hvis builtin.fil_finnes(ekte + "/.norscode-installert") { returner ekte }
+        }
+    } fang (e) { }
+    returner root
+}
+
 funksjon nc_finn_køyrbar(namn: tekst) -> tekst {
     prøv {
         la svar = builtin.system_operation({
@@ -4787,6 +4818,7 @@ funksjon nc_direkte_bruk(cmd: tekst) -> tekst {
     hvis cmd == "release-preflight" { returner "bruk: nc release-preflight [--strict]" }
     hvis cmd == "package-release" eller cmd == "release-package" { returner "bruk: nc package-release <versjon>" }
     hvis cmd == "install-release" eller cmd == "release-install" { returner "bruk: nc install-release <release.tar.gz> [--prefix <mappe>]" }
+    hvis cmd == "update" eller cmd == "oppdater" { returner "bruk: nc update [--check] [--version <versjon>] [--rollback] [--prefix <mappe>] [<pakke.tar>]" }
     hvis cmd == "local-green" eller cmd == "gronnliste" { returner "bruk: nc local-green [--strict] [--list|-l]" }
     hvis cmd == "benchmark" eller cmd == "performance-benchmark" { returner "bruk: nc benchmark [--quick|--full] [--output <fil>]" }
     hvis cmd == "regen-bootstrap" eller cmd == "bootstrap-regen" { returner "bruk: nc regen-bootstrap [--full]" }
@@ -4818,7 +4850,41 @@ funksjon nc_direkte_bruk(cmd: tekst) -> tekst {
     returner "bruk: nc " + cmd
 }
 
+// install-release og update skriv til prefikset og les pakken brukaren peikar på,
+// og update treng nett. Ein policy brukaren sjølv har sett, vinn alltid.
+funksjon nc_installasjons_policy(argv: liste_tekst) -> heiltall {
+    hvis miljo_hent("NORSCODE_VM_TARGET_DISK_ROOT") == "" og miljo_hent("NORSCODE_VM_DISK_ROOT") == "" {
+        la root = miljo_hent("NORSCODE_ROOT")
+        hvis root == "" { root = "." }
+        la disk = root + ",.,/tmp,/private/tmp,/etc/ssl,/etc/pki"
+        // Den installerte køyretida ligg i <prefix>/releases/<utgåve>.
+        la i = builtin.index_of(root, "/releases/")
+        hvis i > 0 { disk = disk + "," + builtin.slice(root, 0, i) }
+        la heim = miljo_hent("HOME")
+        hvis heim != "" { disk = disk + "," + heim + "/.local/share/norscode" }
+        for namn i ["NORSCODE_TLS_CA_FILE", "SSL_CERT_FILE"] {
+            hvis miljo_hent(namn) != "" { disk = disk + "," + miljo_hent(namn) }
+        }
+        i = 2
+        mens i < lengde(argv) {
+            la arg = tekst(argv[i])
+            hvis ikkje builtin.starts_with(arg, "-") { disk = disk + "," + arg + "," + arg + ".sha256" }
+            i = i + 1
+        }
+        miljo_sett("NORSCODE_VM_TARGET_DISK_ROOT", disk)
+    }
+    returner 0
+}
+
 funksjon nc_forbered_direkte_miljø(cmd: tekst, argv: liste_tekst) -> boolsk {
+    hvis cmd == "update" eller cmd == "oppdater" {
+        miljo_sett("NC_VERKTOY_ARGV", nc_verktøy_argv(argv))
+        nc_installasjons_policy(argv)
+        hvis miljo_hent("NORSCODE_VM_TARGET_NET_SCOPE") == "" og miljo_hent("NORSCODE_VM_NET_SCOPE") == "" {
+            miljo_sett("NORSCODE_VM_TARGET_NET_SCOPE", "*")
+        }
+        returner sann
+    }
     hvis lengde(argv) <= 1 { returner sann }
     la tal = lengde(argv)
     // F44 / 5b: verktøy som les argumenta sine frå NC_VERKTOY_ARGV (linjeskild liste).
@@ -4853,6 +4919,7 @@ funksjon nc_forbered_direkte_miljø(cmd: tekst, argv: liste_tekst) -> boolsk {
             hvis tekst(argv[3]) != "--prefix" { returner usann }
             miljo_sett("NORSCODE_INSTALL_PREFIX", tekst(argv[4]))
         }
+        nc_installasjons_policy(argv)
         returner sann
     }
     hvis cmd == "local-green" eller cmd == "gronnliste" {
@@ -5320,6 +5387,9 @@ funksjon start() -> heltall {
             }
         } fang (e) { }
     }
+    la oppgjeve_rot = miljo_hent("NORSCODE_ROOT")
+    la ekte_rot = nc_installert_rot(oppgjeve_rot)
+    hvis ekte_rot != oppgjeve_rot { miljo_sett("NORSCODE_ROOT", ekte_rot) }
 
     hvis run_cmd != "" {
         cmd = run_cmd

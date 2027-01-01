@@ -2,9 +2,13 @@
 //
 // Denne fila eig release-reglane. Native CLI gir miljøverdiane
 // NORSCODE_RELEASE_VERSION og NORSCODE_ROOT.
+//
+// Pakken er for plattforma ho blir bygd på og heiter
+// norscode-language-<versjon>-<plattform>.tar. `nc update` finn utgåvene på
+// dette namnet, og norscode-utgave.json i rota seier kva som er installert.
 
 bruk std.sha256 som sha256_bytes
-bruk std.zip som zip
+bruk tools.release_arkiv som arkiv_straum
 bruk std.runtime_filesystem som native_fs
 bruk tools.embed_release_ncb som embed
 bruk tools.materialize_runtime_payloads som payloads
@@ -102,6 +106,81 @@ funksjon native_root() -> tekst {
     returner r
 }
 
+// Vertsplattforma i same skrivemåte som `nc bygg-native --target`.
+funksjon plattform() -> tekst {
+    la os = ""
+    la arch = ""
+    prøv {
+        la info = builtin.system_info()
+        os = tekst(info["system"])
+        arch = tekst(info["machine"])
+    } fang (e) { returner "" }
+    la arm = arch == "arm64" eller arch == "aarch64"
+    hvis os == "Darwin" og arm { returner "macos-arm64" }
+    hvis os == "Linux" og arm { returner "linux-arm64" }
+    hvis os == "Linux" og (arch == "x86_64" eller arch == "amd64") { returner "linux-x86_64" }
+    returner ""
+}
+
+la _PAKKEROT = ""
+la _PLATTFORM = ""
+
+// Store filer ein installasjon ikkje brukar. Stage0-seedane høyrer til
+// kjeldetreet (den installerte runtimen er dist/norscode_native), og
+// codegen-binærar for andre vertar kan ikkje køyrast her.
+funksjon utelat(rel: tekst, vert: tekst) -> boolsk {
+    hvis builtin.starts_with(rel, "bootstrap/stage0/") eller builtin.starts_with(rel, "bootstrap/candidates/") { returner sann }
+    hvis builtin.starts_with(rel, "runtime/history/") { returner sann }
+    hvis builtin.starts_with(rel, "bootstrap/native_codegen_") {
+        la på = builtin.index_of(rel, "_on_")
+        hvis på < 0 { returner vert != "linux-x86_64" }
+        returner ikkje builtin.starts_with(builtin.slice(rel, på + 4, lengde(rel)), vert + ".")
+    }
+    la ikon = "frontend/assets/icons/"
+    hvis builtin.starts_with(rel, ikon) {
+        la namn = builtin.slice(rel, lengde(ikon), lengde(rel))
+        hvis builtin.starts_with(namn, "norscode.iconset/") { returner sann }
+        for stor i ["norscode-logo-1800.png", "norscode-logo-1600.png", "norscode-preview.png",
+                    "norscode-mark-1024.png", "norscode-logo.svg", "norscode-logo-dark.svg"] {
+            hvis namn == stor { returner sann }
+        }
+    }
+    returner usann
+}
+
+// Versjonsstempel: norscode-utgave.json, og version-linja i norcode.toml som
+// `nc --version` les.
+funksjon stempl(staging: tekst, versjon: tekst, vert: tekst) -> bool {
+    prøv {
+        builtin.fil_skriv(staging + "/norscode-utgave.json",
+            "{\"abi\": \"norscode-utgave-v1\", \"versjon\": \"" + versjon + "\", \"plattform\": \"" + vert + "\"}\n")
+        la ut: liste_tekst = []
+        la stempla = usann
+        for l i builtin.split(builtin.fil_les(staging + "/norcode.toml"), "\n") {
+            hvis ikkje stempla og builtin.starts_with(l, "version") {
+                legg_til(ut, "version = \"" + versjon + "\"")
+                stempla = sann
+            } ellers { legg_til(ut, l) }
+        }
+        hvis ikkje stempla { returner usann }
+        builtin.fil_skriv(staging + "/norcode.toml", builtin.join(ut, "\n"))
+        returner sann
+    } fang (e) { returner usann }
+    returner usann
+}
+
+// Versjonen blir ein del av filnamn og JSON.
+funksjon gyldig_versjon(versjon: tekst) -> boolsk {
+    hvis versjon == "" eller lengde(versjon) > 64 { returner usann }
+    la lov = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"
+    la i = 0
+    mens i < lengde(versjon) {
+        hvis builtin.index_of(lov, builtin.slice(versjon, i, i + 1)) < 0 { returner usann }
+        i = i + 1
+    }
+    returner builtin.slice(versjon, 0, 1) != "." og builtin.slice(versjon, 0, 1) != "-"
+}
+
 funksjon kopier_tre_native(src: tekst, dest: tekst) -> bool {
     prøv { builtin.mkdir_p(dest) } fang (e) { returner usann }
     // native_list tek rot + relativ sti og avviser absolutte relativ-stiar; src er absolutt
@@ -119,6 +198,10 @@ funksjon kopier_tre_native(src: tekst, dest: tekst) -> bool {
         la full = filer[i]
         la rel = builtin.slice(full, lengde(src) + 1, lengde(full))
         la mål = dest + "/" + rel
+        hvis _PAKKEROT != "" og utelat(builtin.slice(full, lengde(_PAKKEROT) + 1, lengde(full)), _PLATTFORM) {
+            i = i + 1
+            fortsett
+        }
         prøv { builtin.mkdir_p(forelder_sti(mål)) } fang (e) { returner usann }
         hvis ikkje kopier_fil_native(full, mål) { returner usann }
         i = i + 1
@@ -127,6 +210,9 @@ funksjon kopier_tre_native(src: tekst, dest: tekst) -> bool {
 }
 
 funksjon slett_tre_native(sti: tekst) -> bool {
+    // Fil eller lenkje går med éin gong; ei lenkje skal aldri følgjast.
+    la delar = native_fs.native_sti_rot_relativ(sti)
+    hvis native_fs.native_slett(tekst(delar["root"]), tekst(delar["relative"]))["status"] == "deleted" { returner sann }
     hvis ikkje fil_finst(sti) { returner sann }
     la namn = native_fs.native_list(sti, "")
     hvis namn["status"] == "ok" {
@@ -134,8 +220,7 @@ funksjon slett_tre_native(sti: tekst) -> bool {
         la i = 0
         mens i < lengde(barn) { hvis ikkje slett_tre_native(sti + "/" + barn[i]) { returner usann } i = i + 1 }
     }
-    prøv { builtin.fil_slett(sti) returner sann } fang (e) { returner usann }
-    returner usann
+    returner native_fs.native_slett_mappe(tekst(delar["root"]), tekst(delar["relative"]))["status"] == "deleted"
 }
 
 funksjon har_sluttmarkør(bytes, markør: tekst) -> bool {
@@ -169,22 +254,30 @@ funksjon krev_innebygd_ncb(sti: tekst) -> bool {
 }
 
 funksjon bygg_arkiv_norscode(staging: tekst, archive_path: tekst) -> bool {
-    // All katalogenumerering og binærpakking skjer i Norscode.
-    la ark = zip.ny_tar()
-    la filer = native_filer_i_tre(staging, "")
-    la i = 0
-    mens i < lengde(filer) {
-        la rel = filer[i]
-        la full = staging + "/" + rel
-        prøv {
-            zip.tar_legg_til_bytes(ark, rel, builtin.fil_les_binær(full))
-        } fang (e) {
-            linje("Klarte ikkje lese releasefil som bytes: " + rel)
-            returner usann
-        }
-        i = i + 1
+    // All katalogenumerering og binærpakking skjer i Norscode, blokk for blokk.
+    // bin/* og nc/nor/nl i rota er same binær som dist/norscode_native og blir lenkjer, ikkje kopiar.
+    la lenker: ordbok_tekst = {}
+    for namn i ["nc", "nor", "nl", "bootstrap"] {
+        hvis fil_finst(staging + "/bin/" + namn) { lenker["bin/" + namn] = "../dist/norscode_native" }
     }
-    returner zip.tar_skriv_gzip(ark, archive_path)
+    for namn i ["nc", "nor", "nl"] {
+        hvis fil_finst(staging + "/" + namn) { lenker[namn] = "dist/norscode_native" }
+    }
+    // std/*.nors er alias for std/*.no; som lenkjer sparar dei om lag 5 MB.
+    for namn i native_filer_i_tre(staging + "/std", "") {
+        hvis builtin.ends_with(namn, ".nors") {
+            la delar = builtin.split(builtin.slice(namn, 0, lengde(namn) - 5), "/")
+            lenker["std/" + namn] = delar[lengde(delar) - 1] + ".no"
+        }
+    }
+    la resultat = arkiv_straum.pakk(staging, native_filer_i_tre(staging, ""), lenker, archive_path)
+    hvis resultat["status"] != "ok" {
+        linje("Pakkefeil: " + tekst(resultat["error"]))
+        returner usann
+    }
+    linje("Pakka " + tekst(resultat["filer"]) + " filer, " +
+        tekst_fra_heiltall(heltall_fra_tekst(tekst(resultat["bytes"])) / 1048576) + " MB")
+    returner sann
 }
 
 funksjon trim_linje(t: tekst) -> tekst {
@@ -327,7 +420,9 @@ funksjon rens_eksterne_ncb_artefaktar(staging: tekst) -> bool {
 funksjon sha256_skriv(arkiv: tekst) -> bool {
     la sha = ""
     prøv {
-        sha = sha256_bytes.hash_bytes(builtin.fil_les_binær(arkiv))
+        // Den native primitiven tek store pakkar på sekund; rein Norscode er reserve.
+        sha = arkiv_straum.sha256_fil(arkiv)
+        hvis sha == "" { sha = sha256_bytes.hash_bytes(builtin.fil_les_binær(arkiv)) }
     } fang (e) {
         linje("Klarte ikkje berekne SHA256 i Norscode")
         returner usann
@@ -346,7 +441,10 @@ funksjon sha256_skriv(arkiv: tekst) -> bool {
 }
 
 funksjon bygg_innebygd_runtime(root: tekst) -> bool {
-    la base = root + "/dist/norscode_native"
+    // Utgåva kan få ei ferskare køyretid enn den som byggjer henne: Linux
+    // x86_64-stage0 er eldre enn kjelda og kontrollerer ikkje TLS-sertifikat.
+    la base = env("NORSCODE_RELEASE_RUNTIME")
+    hvis base == "" { base = root + "/dist/norscode_native" }
     la out = root + "/dist/norscode_native_embedded"
     // J1c/F1.2: vm og vm-executor blir genererte frå kjelde når dei manglar. Den tidlegare
     // standard-«compiler»-payloaden (bootstrap/kompiler.ncb.json, ein 795 B mini-bunt som
@@ -402,6 +500,11 @@ funksjon bygg_release(root: tekst, versjon: tekst) -> heiltall {
         linje("bruk: nc package-release <versjon>")
         returner 1
     }
+    hvis ikkje krev(gyldig_versjon(versjon), "Ugyldig versjon: " + versjon) { returner 1 }
+    la vert = plattform()
+    hvis ikkje krev(vert != "", "Plattforma har ingen utgåvepakke") { returner 1 }
+    _PAKKEROT = root
+    _PLATTFORM = vert
 
     la dist = root + "/dist"
     hvis ikkje krev(fil_finst(dist + "/norscode_native"), "Manglar distribusjonsbinær: " + dist + "/norscode_native") {
@@ -429,7 +532,7 @@ funksjon bygg_release(root: tekst, versjon: tekst) -> heiltall {
     hvis ikkje bygg_innebygd_runtime(root) { returner 1 }
 
     la release_dir = root + "/release-artifacts"
-    la archive_name = "norscode-language-" + versjon + ".tar.gz"
+    la archive_name = "norscode-language-" + versjon + "-" + vert + ".tar"
     la archive_path = release_dir + "/" + archive_name
     hvis ikkje lag_katalog_native(release_dir) {
         linje("Klarte ikkje lage release-artifacts")
@@ -483,6 +586,12 @@ funksjon bygg_release(root: tekst, versjon: tekst) -> heiltall {
         returner 1
     }
 
+    hvis ikkje stempl(staging, versjon, vert) {
+        linje("Klarte ikkje stemple versjonen i releasepakken")
+        slett_tre_native(staging)
+        returner 1
+    }
+
     hvis ikkje bygg_arkiv_norscode(staging, archive_path) {
         linje("Klarte ikkje bygge releasearkiv i Norscode")
         slett_tre_native(staging)
@@ -504,5 +613,8 @@ funksjon start() -> heiltall {
         root = tekst(builtin.system_info()["cwd"])
     }
     la versjon = env("NORSCODE_RELEASE_VERSION")
+    // Git-taggen heiter v1.2.3, versjonen 1.2.3.
+    hvis lengde(versjon) > 1 og builtin.starts_with(versjon, "v") og
+       builtin.index_of("0123456789", builtin.slice(versjon, 1, 2)) >= 0 { versjon = builtin.slice(versjon, 1, lengde(versjon)) }
     returner bygg_release(root, versjon)
 }

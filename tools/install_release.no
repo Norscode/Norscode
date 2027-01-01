@@ -3,12 +3,21 @@
 // Denne fila eig installasjonsreglane. Native CLI gir miljøverdiane
 // NORSCODE_INSTALL_ARCHIVE, NORSCODE_INSTALL_PREFIX og NORSCODE_ROOT; POSIX-
 // shell og tekstkommandoar er ikkje del av installasjonsflyta.
+//
+// Oppsett under <prefix>:
+//   releases/<utgåve>/   kvar installert utgåve, urørt etter utpakking
+//   current              lenkje til den aktive utgåva
+//   previous             lenkje til den førre, brukt av rull_tilbake
+//   bin/nc, std, …       lenkjer gjennom current
+// Å aktivere ei utgåve er eitt atomisk rename av `current`. Ein avbroten
+// installasjon etterlet difor alltid anten den gamle eller den nye utgåva heil.
 
 bruk std.path som path
 bruk std.sha256 som sha256_bytes
 bruk std.zip som zip
 bruk std.runtime_filesystem som native_fs
 bruk tools.process_runner som prosess
+bruk tools.release_arkiv som arkiv_straum
 
 funksjon linje(melding: tekst) -> heiltall {
     skriv(melding + "\n")
@@ -79,7 +88,15 @@ funksjon lag_katalog_native(sti: tekst) -> bool {
     returner usann
 }
 
+funksjon _slett_post(sti: tekst) -> bool {
+    la delar = native_fs.native_sti_rot_relativ(sti)
+    returner native_fs.native_slett(tekst(delar["root"]), tekst(delar["relative"]))["status"] == "deleted"
+}
+
 funksjon slett_tre_native(sti: tekst) -> bool {
+    // Fil eller lenkje går med éin gong. Ei lenkje skal aldri følgjast: `current`
+    // peikar på ei utgåve som skal overleve at lenkja forsvinn.
+    hvis _slett_post(sti) { returner sann }
     hvis ikkje fil_finst(sti) { returner sann }
     la listing = native_fs.native_list(sti, "")
     hvis listing["status"] == "ok" {
@@ -87,8 +104,8 @@ funksjon slett_tre_native(sti: tekst) -> bool {
         la i = 0
         mens i < lengde(barn) { hvis trim_linje(barn[i]) != "" og ikkje slett_tre_native(sti + "/" + trim_linje(barn[i])) { returner usann } i = i + 1 }
     }
-    prøv { builtin.fil_slett(sti) returner sann } fang (e) { returner usann }
-    returner usann
+    la delar = native_fs.native_sti_rot_relativ(sti)
+    returner native_fs.native_slett_mappe(tekst(delar["root"]), tekst(delar["relative"]))["status"] == "deleted"
 }
 
 funksjon forelder_sti(sti: tekst) -> tekst {
@@ -146,6 +163,8 @@ funksjon materialiser_entry(src: tekst, dest: tekst) -> bool {
 }
 
 funksjon sha256_for(sti: tekst) -> tekst {
+    la rask = arkiv_straum.sha256_fil(sti)
+    hvis rask != "" { returner rask }
     prøv { returner sha256_bytes.hash_bytes(builtin.fil_les_binær(sti)) } fang (e) { returner "" }
     returner ""
 }
@@ -159,11 +178,13 @@ funksjon basename_utan_tar_gz(sti: tekst) -> tekst {
     hvis builtin.ends_with(namn, ".tar.gz") {
         returner builtin.slice(namn, 0, lengde(namn) - 7)
     }
+    hvis builtin.ends_with(namn, ".tar") { returner builtin.slice(namn, 0, lengde(namn) - 4) }
     returner namn
 }
 
 funksjon mirror_entries() -> liste_tekst {
     returner [
+        "bootstrap",
         "compiler",
         "dist",
         "docs",
@@ -189,15 +210,16 @@ funksjon mirror_entries() -> liste_tekst {
 funksjon verifiser_sha(arkiv: tekst) -> bool {
     la sha_fil = arkiv + ".sha256"
     hvis ikkje fil_finst(sha_fil) {
-        returner sann
+        linje("Manglar sjekksum: " + sha_fil)
+        returner usann
     }
-    la expected = les_sha256(sha_fil)
+    la expected = arkiv_straum.tolk_sha256(les_sha256(sha_fil))
     la actual = sha256_for(arkiv)
     hvis actual == "" {
         linje("Fann ikkje verktøy for SHA256-verifisering")
         returner usann
     }
-    hvis expected != actual {
+    hvis expected == "" eller expected != actual {
         linje("SHA256-avvik for releasepakken")
         returner usann
     }
@@ -221,6 +243,149 @@ funksjon speil_rot(prefix: tekst, current_link: tekst) -> bool {
     returner sann
 }
 
+// Utgåvenamnet blir eit katalognamn og eit lenkjemål.
+funksjon gyldig_utgåve(namn: tekst) -> boolsk {
+    returner arkiv_straum.trygg_namn(namn) og ikkje builtin.contains(namn, "/") og ikkje builtin.starts_with(namn, ".")
+}
+
+funksjon _merke(mappe: tekst) -> tekst {
+    prøv {
+        la namn = trim(builtin.fil_les(mappe + "/.norscode-installert"))
+        hvis gyldig_utgåve(namn) { returner namn }
+    } fang (e) { }
+    returner ""
+}
+funksjon aktiv_utgåve(prefix: tekst) -> tekst { returner _merke(prefix + "/current") }
+funksjon førre_utgåve(prefix: tekst) -> tekst { returner _merke(prefix + "/previous") }
+
+funksjon utgåver(prefix: tekst) -> liste_tekst {
+    la ut: liste_tekst = []
+    la listing = native_fs.native_list(prefix + "/releases", "")
+    hvis listing["status"] != "ok" { returner ut }
+    for namn i builtin.split(tekst(listing["data"]), "\n") {
+        hvis trim(namn) != "" og _merke(prefix + "/releases/" + trim(namn)) == trim(namn) { legg_til(ut, trim(namn)) }
+    }
+    returner ut
+}
+
+// Éin installasjon om gongen. rename av ein katalog over ein ikkje-tom katalog
+// feilar atomisk, så låsen kan ikkje takast av to. Ein lås eldre enn ein time
+// kjem frå ein avbroten prosess og blir overteken.
+funksjon ta_lås(prefix: tekst) -> bool {
+    la ny = ".lås-" + builtin.random_hex(8)
+    prøv {
+        builtin.mkdir_p(prefix + "/" + ny)
+        builtin.fil_skriv(prefix + "/" + ny + "/start", tekst_fra_heiltall(builtin.tid_ms()))
+    } fang (e) { returner usann }
+    hvis native_fs.native_erstatt_fil_atomisk(prefix, ny, ".lås")["status"] == "replaced" { returner sann }
+    la start = 0
+    prøv { start = heltall_fra_tekst(trim(builtin.fil_les(prefix + "/.lås/start"))) } fang (e) { start = 0 }
+    hvis start > 0 og builtin.tid_ms() - start > 3600000 {
+        slett_tre_native(prefix + "/.lås")
+        hvis native_fs.native_erstatt_fil_atomisk(prefix, ny, ".lås")["status"] == "replaced" { returner sann }
+    }
+    slett_tre_native(prefix + "/" + ny)
+    returner usann
+}
+funksjon slepp_lås(prefix: tekst) -> bool { returner slett_tre_native(prefix + "/.lås") }
+
+// Byt `rel` atomisk til ei lenkje mot `mål` (relativt til mappa lenkja ligg i).
+// Ein vanleg katalog frå det eldre kopi-oppsettet blir flytta til sides først.
+funksjon byt_lenkje(prefix: tekst, rel: tekst, mål: tekst) -> bool {
+    la mappe = ""
+    la delar = builtin.split(rel, "/")
+    hvis lengde(delar) == 2 { mappe = delar[0] + "/" }
+    la ny = mappe + ".ny-" + builtin.random_hex(8)
+    hvis native_fs.native_erstatt_symbolsk_lenke(prefix, ny, mål)["status"] != "ok" { returner usann }
+    hvis native_fs.native_erstatt_fil_atomisk(prefix, ny, rel)["status"] == "replaced" { returner sann }
+    la gammal = mappe + ".gammal-" + builtin.random_hex(8)
+    hvis native_fs.native_erstatt_fil_atomisk(prefix, rel, gammal)["status"] != "replaced" {
+        _slett_post(prefix + "/" + ny)
+        returner usann
+    }
+    hvis native_fs.native_erstatt_fil_atomisk(prefix, ny, rel)["status"] != "replaced" {
+        native_fs.native_erstatt_fil_atomisk(prefix, gammal, rel)
+        _slett_post(prefix + "/" + ny)
+        returner usann
+    }
+    slett_tre_native(prefix + "/" + gammal)
+    returner sann
+}
+
+// Gjer ei ferdig installert utgåve aktiv og hugs den gamle som `previous`.
+funksjon aktiver(prefix: tekst, namn: tekst) -> bool {
+    la gammal = aktiv_utgåve(prefix)
+    la mappe = prefix + "/releases/" + namn
+    hvis ikkje gyldig_utgåve(namn) eller _merke(mappe) != namn { returner usann }
+    hvis ikkje byt_lenkje(prefix, "current", "releases/" + namn) { returner usann }
+    hvis gammal != "" og gammal != namn og _merke(prefix + "/releases/" + gammal) == gammal {
+        byt_lenkje(prefix, "previous", "releases/" + gammal)
+    }
+    hvis ikkje lag_katalog_native(prefix + "/bin") { returner usann }
+    for cli i ["nc", "nor", "nl", "bootstrap"] {
+        hvis fil_finst(mappe + "/bin/" + cli) og ikkje byt_lenkje(prefix, "bin/" + cli, "../current/bin/" + cli) { returner usann }
+    }
+    for entry i mirror_entries() {
+        hvis fil_finst(mappe + "/" + entry) og ikkje byt_lenkje(prefix, entry, "current/" + entry) { returner usann }
+    }
+    returner sann
+}
+
+// Køyr den utpakka runtimen før ho blir aktiv: fangar feil plattform og skade.
+funksjon prøvekøyr(mappe: tekst) -> bool {
+    prøv {
+        // Absolutt sti: prosessen byter katalog før han startar binæren.
+        la full = mappe
+        hvis ikkje builtin.starts_with(full, "/") { full = tekst(builtin.system_info()["cwd"]) + "/" + full }
+        la r = prosess.køyr(full + "/dist/norscode_native", ["version"], full, {"NORSCODE_ROOT": full}, 60000)
+        hvis prosess.ok(r) og builtin.contains(tekst(r["stdout"]), "Norscode") { returner sann }
+        prosess.skriv_resultat(r)
+    } fang (e) { linje(tekst(e)) }
+    returner usann
+}
+
+// Byt til den førre utgåva. Køyrd to gonger er ein tilbake der ein starta.
+funksjon rull_tilbake(prefix: tekst) -> heiltall {
+    hvis ikkje ta_lås(prefix) {
+        linje("Ein annan installasjon er i gang i " + prefix)
+        returner 1
+    }
+    la kode = _rull_tilbake(prefix)
+    slepp_lås(prefix)
+    returner kode
+}
+funksjon _rull_tilbake(prefix: tekst) -> heiltall {
+    la førre = førre_utgåve(prefix)
+    hvis førre == "" {
+        linje("Det finst inga tidlegare utgåve å gå tilbake til")
+        returner 1
+    }
+    hvis ikkje prøvekøyr(prefix + "/releases/" + førre) {
+        linje("Den førre utgåva startar ikkje; beheld den aktive")
+        returner 1
+    }
+    hvis ikkje aktiver(prefix, førre) {
+        linje("Klarte ikkje aktivere " + førre)
+        returner 1
+    }
+    linje("Aktiv versjon: " + førre)
+    returner 0
+}
+
+// Slett utgåver installerte her, bortsett frå den aktive og den førre.
+funksjon rydd(prefix: tekst) -> heiltall {
+    la aktiv = aktiv_utgåve(prefix)
+    la førre = førre_utgåve(prefix)
+    la tal = 0
+    hvis aktiv == "" { returner 0 }
+    for namn i utgåver(prefix) {
+        hvis namn != aktiv og namn != førre {
+            hvis slett_tre_native(prefix + "/releases/" + namn) { linje("Fjerna " + namn) tal = tal + 1 }
+        }
+    }
+    returner tal
+}
+
 funksjon installer(arkiv: tekst, prefix: tekst) -> heiltall {
     hvis arkiv == "" {
         linje("bruk: nc install-release <release.tar.gz> [--prefix <mappe>]")
@@ -237,71 +402,78 @@ funksjon installer(arkiv: tekst, prefix: tekst) -> heiltall {
     hvis ikkje verifiser_sha(arkiv) {
         returner 1
     }
-
-    la install_root = prefix + "/releases"
-    la current_link = prefix + "/current"
-    la staging = prefix + "/.staging-" + tekst_fra_heltall(builtin.tid_ms())
-    hvis ikkje lag_katalog_native(staging) {
-        linje("Klarte ikkje lage staging-mappe")
+    hvis ikkje gyldig_utgåve(basename_utan_tar_gz(arkiv)) {
+        linje("Ugyldig namn på releasepakken: " + arkiv)
         returner 1
     }
-
-    hvis ikkje lag_katalog_native(install_root) {
+    hvis ikkje lag_katalog_native(prefix + "/releases") {
         linje("Klarte ikkje lage installasjonsmappe")
-        slett_tre_native(staging)
         returner 1
     }
-    hvis ikkje zip.tar_pakk_ut(arkiv, staging) {
-        linje("Klarte ikkje pakke ut release i Norscode")
-        slett_tre_native(staging)
+    hvis ikkje ta_lås(prefix) {
+        linje("Ein annan installasjon er i gang i " + prefix)
         returner 1
     }
+    la staging = prefix + "/.staging-" + builtin.random_hex(8)
+    la kode = _installer_låst(arkiv, prefix, staging)
+    slett_tre_native(staging)
+    slepp_lås(prefix)
+    returner kode
+}
 
+funksjon pakk_ut(arkiv: tekst, staging: tekst) -> bool {
+    hvis ikkje lag_katalog_native(staging) { returner usann }
+    hvis builtin.ends_with(arkiv, ".tar") {
+        la r = arkiv_straum.pakk_ut(arkiv, staging)
+        hvis r["status"] != "ok" { linje(tekst(r["error"])) }
+        returner r["status"] == "ok"
+    }
+    hvis ikkje zip.tar_pakk_ut(arkiv, staging) { returner usann }
+    for cli i ["bin/nc", "bin/nor", "bin/nl", "bin/bootstrap", "dist/norscode_native"] {
+        hvis fil_finst(staging + "/" + cli) { native_fs.native_sett_modus_sti(staging + "/" + cli, 493) }
+    }
+    returner sann
+}
+
+funksjon _installer_låst(arkiv: tekst, prefix: tekst, staging: tekst) -> heiltall {
+    la current_link = prefix + "/current"
+    la version_name = basename_utan_tar_gz(arkiv)
+    la target_rel = "releases/" + version_name
+    la target_dir = prefix + "/" + target_rel
+    hvis ikkje pakk_ut(arkiv, staging) {
+        linje("Klarte ikkje pakke ut release i Norscode")
+        returner 1
+    }
     hvis ikkje executable_finst(staging + "/bin/nc") {
         linje("Releasepakken manglar bin/nc")
-        slett_tre_native(staging)
         returner 1
     }
     hvis ikkje executable_finst(staging + "/dist/norscode_native") {
         linje("Releasepakken manglar dist/norscode_native")
-        slett_tre_native(staging)
+        returner 1
+    }
+    hvis ikkje prøvekøyr(staging) {
+        linje("Den nye runtimen startar ikkje på denne maskina; ingenting er endra")
+        returner 1
+    }
+    prøv { builtin.fil_skriv(staging + "/.norscode-installert", version_name + "\n") } fang (e) {
+        linje("Klarte ikkje merke utgåva")
         returner 1
     }
 
-    la version_name = basename_utan_tar_gz(arkiv)
-    la target_dir = install_root + "/" + version_name
-
-    slett_tre_native(target_dir)
-    hvis ikkje lag_katalog_native(target_dir) {
-        linje("Klarte ikkje lage versjonsmappe")
-        slett_tre_native(staging)
-        returner 1
-    }
-    hvis ikkje zip.tar_pakk_ut(arkiv, target_dir) {
+    // Same utgåve om att: flytt den gamle til sides, og tilbake om bytet feilar.
+    la stagingnamn = builtin.slice(staging, lengde(prefix) + 1, lengde(staging))
+    la til_sides = ".gammal-" + builtin.random_hex(8)
+    la fanst = native_fs.native_erstatt_fil_atomisk(prefix, target_rel, til_sides)["status"] == "replaced"
+    hvis native_fs.native_erstatt_fil_atomisk(prefix, stagingnamn, target_rel)["status"] != "replaced" {
+        hvis fanst { native_fs.native_erstatt_fil_atomisk(prefix, til_sides, target_rel) }
         linje("Klarte ikkje materialisere release i Norscode")
-        slett_tre_native(staging)
         returner 1
     }
+    hvis fanst { slett_tre_native(prefix + "/" + til_sides) }
 
-    slett_tre_native(current_link)
-    hvis ikkje kopier_tre_native(target_dir, current_link) {
+    hvis ikkje aktiver(prefix, version_name) og ikkje aktiver_som_kopi(prefix, current_link, target_dir) {
         linje("Klarte ikkje materialisere aktiv release")
-        slett_tre_native(staging)
-        returner 1
-    }
-    hvis ikkje lag_katalog_native(prefix + "/bin") {
-        linje("Klarte ikkje lage bin-mappe")
-        slett_tre_native(staging)
-        returner 1
-    }
-
-    materialiser_entry(current_link + "/bin/nc", prefix + "/bin/nc")
-    materialiser_entry(current_link + "/bin/nor", prefix + "/bin/nor")
-    materialiser_entry(current_link + "/bin/nl", prefix + "/bin/nl")
-    materialiser_entry(current_link + "/bin/bootstrap", prefix + "/bin/bootstrap")
-
-    hvis ikkje speil_rot(prefix, current_link) {
-        slett_tre_native(staging)
         returner 1
     }
 
@@ -315,10 +487,24 @@ funksjon installer(arkiv: tekst, prefix: tekst) -> heiltall {
         }
     }
 
-    slett_tre_native(staging)
     linje("Installert release: " + target_dir)
     linje("Aktiv versjon: " + current_link)
     returner 0
+}
+
+// Reserve for filsystem utan symbolske lenkjer: `current` og rota er kopiar.
+funksjon aktiver_som_kopi(prefix: tekst, current_link: tekst, target_dir: tekst) -> bool {
+    hvis native_fs.native_erstatt_symbolsk_lenke(prefix, ".lenkjeprøve", "releases")["status"] == "ok" {
+        // Lenkjer verkar, så feilen er ein annan; ikkje skjul han med ein kopi.
+        _slett_post(prefix + "/.lenkjeprøve")
+        returner usann
+    }
+    slett_tre_native(current_link)
+    hvis ikkje kopier_tre_native(target_dir, current_link) eller ikkje lag_katalog_native(prefix + "/bin") { returner usann }
+    for cli i ["nc", "nor", "nl", "bootstrap"] {
+        materialiser_entry(current_link + "/bin/" + cli, prefix + "/bin/" + cli)
+    }
+    returner speil_rot(prefix, current_link)
 }
 
 funksjon start() -> heiltall {
