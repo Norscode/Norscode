@@ -52,7 +52,9 @@ og codegen-endringane må vere rebygde. Dette dokumentet SCOPER kva loopen skal 
     metadata, alle `__main__.*`, og tekstkonstantar som er lik eit funksjonsnamn) —
     full tabell sprengjer det faste 448 KiB-datasegmentet på x86-64;
   - `ncb_call_fn` på ARM64 løyser eksakt namn (deretter `web.`/`helpdesk.` →
-    `__main__.`) og har ingen aritetsvakt.
+    `__main__.`), har ingen aritetsvakt, og når berre funksjonar som er nåbare frå
+    entry, metadata-namna eller `__main__.*` (ein bibliotekfunksjon som berre er nemnd
+    som tekstkonstant er pruna → «Ukjent selfhost-funksjon»).
 - **`heltall`/`heltall_fra_tekst` på x86-64** kastar no «Ugyldig heiltall: …» for
   ugyldig tekst som VM og ARM64 (før: 0), og `heltall(<heiltal>)` segfaultar ikkje
   lenger. Regresjon: `tests/fixtures/aot_heiltall_paritet.no` i same test.
