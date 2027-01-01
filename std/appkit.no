@@ -1,0 +1,316 @@
+// Direkte AppKit frå native Norscode på macOS ARM64.
+// Ingen VM-/HTML-reserveveg. Context er eige, hovudtrådseigd RW-minne.
+bruk std.native_sys som sys
+funksjon _alloc(n: heiltall) -> heiltall {
+    la p = builtin.sys6(sys._nr("mmap"),0,n,3,sys._flagg("MAP_PRIVATE") | sys._flagg("MAP_ANONYMOUS"),-1,0)
+    hvis p <= 0 { kast "AppKit: kunne ikkje allokere descriptor" }
+    returner p
+}
+funksjon _free(p: heiltall,n: heiltall) {
+    hvis builtin.sys6(sys._nr("munmap"),p,n,0,0,0,0) != 0 { kast "AppKit: munmap feila" }
+}
+funksjon _live(s) {
+    hvis ikkje s["alive"] { kast "AppKit: context er lukka" }
+}
+funksjon _cstr(p: heiltall,value: tekst) {
+    la i = 0
+    mens i < lengde(value) {
+        la byte = builtin.char_code(builtin.slice(value,i,i+1))
+        hvis byte == 0 { kast "AppKit: NUL i tekst" }
+        builtin.raw_store8(p+i,byte) i = i+1
+    }
+    builtin.raw_store8(p+lengde(value),0)
+}
+funksjon _invoke(s,op: heiltall) -> heiltall {
+    _live(s)
+    la p = s["address"] builtin.raw_store64(p,op)
+    la result = builtin.appkit_operation(p)
+    la status = builtin.raw_load64(p+144)
+    hvis status != 0 { kast "AppKit ABI-feil: "+tekst(status) }
+    returner result
+}
+funksjon ny() {
+    hvis builtin.native_target() != "macos-arm64" { kast "AppKit krev native macos-arm64" }
+    la p = _alloc(4096)
+    builtin.raw_store64(p+8,p+160)
+    la s = {"address":p,"alive":sann}
+    prøv { _invoke(s,0) } fang (e) { s["alive"] = usann _free(p,4096) kast e }
+    returner s
+}
+funksjon klasse(s,name: tekst) -> heiltall {
+    _live(s)
+    hvis lengde(name)>2047 { kast "AppKit: klassenamn for langt" }
+    la p = s["address"] _cstr(p+512,name) builtin.raw_store64(p+16,p+512)
+    la result = _invoke(s,1)
+    hvis result == 0 { kast "AppKit: ukjend klasse: "+name }
+    returner result
+}
+// Send heiltals-/objektargument og evt. éin double eller ein fire-double NSRect.
+funksjon send(s,receiver: heiltall,selector: tekst,args,fp) -> heiltall {
+    _live(s)
+    hvis lengde(selector)>2047 eller lengde(args)>6 eller (lengde(fp)!=0 og lengde(fp)!=1 og lengde(fp)!=4) { kast "AppKit: ugyldig metodesignatur" }
+    la p = s["address"] _cstr(p+512,selector)
+    builtin.raw_store64(p+16,receiver) builtin.raw_store64(p+24,p+512)
+    builtin.raw_store64(p+32,lengde(args)) builtin.raw_store64(p+88,lengde(fp))
+    la i = 0 mens i < 6 {
+        la value = 0 hvis i < lengde(args) { value = args[i] }
+        builtin.raw_store64(p+40+i*8,value) i = i+1
+    }
+    i = 0 mens i < 4 {
+        la bits = 0 hvis i < lengde(fp) { bits = builtin.desimal_til_bits(fp[i]) }
+        builtin.raw_store64(p+96+i*8,bits) i = i+1
+    }
+    returner _invoke(s,2)
+}
+funksjon streng(s,value: tekst) -> heiltall {
+    _live(s)
+    hvis lengde(value)>8388608 { kast "AppKit: tekst over 8 MiB" }
+    la p = _alloc(lengde(value)+1)
+    la result = 0
+    prøv { _cstr(p,value) result = send(s,klasse(s,"NSString"),"stringWithUTF8String:",[p],[]) }
+    fang (e) { _free(p,lengde(value)+1) kast e }
+    _free(p,lengde(value)+1)
+    hvis result == 0 { kast "AppKit: ugyldig UTF-8" }
+    returner result
+}
+funksjon les_tekst(s,object: heiltall) -> tekst {
+    la p = send(s,object,"UTF8String",[],[])
+    hvis p == 0 { kast "AppKit: ingen UTF-8-verdi" }
+    la chars = [] la i = 0
+    mens i <= 8388608 {
+        la byte = builtin.raw_load8(p+i)
+        hvis byte == 0 { returner builtin.join(chars,"") }
+        legg_til(chars,builtin.chr(byte)) i = i+1
+    }
+    kast "AppKit: tekst over 8 MiB"
+}
+funksjon vindu(s,title: tekst,width: desimaltall,height: desimaltall) -> heiltall {
+    hvis width <= 0 eller height <= 0 { kast "AppKit: ugyldig vindusstorleik" }
+    la name = streng(s,title)
+    la window = send(s,klasse(s,"NSWindow"),"alloc",[],[])
+    window = send(s,window,"initWithContentRect:styleMask:backing:defer:",[15,2,0],[0.0,0.0,width,height])
+    hvis window == 0 { kast "AppKit: vindu-init feila" }
+    send(s,window,"setReleasedWhenClosed:",[0],[])
+    send(s,window,"setTitle:",[name],[])
+    returner window
+}
+funksjon lukk(s) {
+    _live(s) _invoke(s,3)
+    la p = s["address"] s["alive"] = usann s["address"] = 0
+    _free(p,4096)
+}
+
+funksjon selector(s,name: tekst) -> heiltall {
+    _live(s)
+    hvis lengde(name)>2047 { kast "AppKit: selectornamn for langt" }
+    la p = s["address"] _cstr(p+512,name) builtin.raw_store64(p+16,p+512)
+    returner _invoke(s,4)
+}
+funksjon applikasjon(s) -> heiltall {
+    returner send(s,klasse(s,"NSApplication"),"sharedApplication",[],[])
+}
+funksjon editor(s,window: heiltall,width: desimaltall,height: desimaltall) -> heiltall {
+    la view = send(s,_invoke(s,6),"alloc",[],[])
+    view = send(s,view,"initWithFrame:",[],[0.0,0.0,width,height])
+    hvis view == 0 { kast "AppKit: editor-init feila" }
+    send(s,view,"setRichText:",[0],[])
+    send(s,view,"setAllowsUndo:",[1],[])
+    send(s,view,"setAutoresizingMask:",[18],[])
+    send(s,window,"setContentView:",[view],[])
+    send(s,window,"makeFirstResponder:",[view],[])
+    send(s,view,"release",[],[])
+    returner view
+}
+funksjon menyhandling(s,menu: heiltall,title: tekst,action: tekst,key: tekst,modifiers: heiltall) -> heiltall {
+    la sel = 0 hvis action != "" { sel = selector(s,action) }
+    la item = send(s,klasse(s,"NSMenuItem"),"alloc",[],[])
+    item = send(s,item,"initWithTitle:action:keyEquivalent:",[streng(s,title),sel,streng(s,key)],[])
+    hvis item == 0 { kast "AppKit: menyhandling-init feila" }
+    send(s,item,"setKeyEquivalentModifierMask:",[modifiers],[])
+    send(s,menu,"addItem:",[item],[]) send(s,item,"release",[],[])
+    returner item
+}
+funksjon standardmeny(s,app: heiltall) {
+    la root = send(s,klasse(s,"NSMenu"),"alloc",[],[])
+    root = send(s,root,"init",[],[])
+    send(s,app,"setMainMenu:",[root],[])
+    for spec i [["Norscode",[["Avslutt","terminate:","q",1048576]]],
+                  ["Rediger",[["Angre","undo:","z",1048576],["Gjer om","redo:","z",1179648],
+                    ["Klipp ut","cut:","x",1048576],["Kopier","copy:","c",1048576],
+                    ["Lim inn","paste:","v",1048576],["Marker alt","selectAll:","a",1048576]]]] {
+        la item = menyhandling(s,root,spec[0],"","",0)
+        la menu = send(s,klasse(s,"NSMenu"),"alloc",[],[])
+        menu = send(s,menu,"init",[],[])
+        send(s,item,"setSubmenu:",[menu],[])
+        for row i spec[1] { menyhandling(s,menu,row[0],row[1],row[2],row[3]) }
+        send(s,menu,"release",[],[])
+    }
+    send(s,root,"release",[],[])
+}
+funksjon vis(s,app: heiltall,window: heiltall) {
+    send(s,app,"setActivationPolicy:",[0],[])
+    hvis ikkje har_nokkel(s,"launched") {
+        send(s,app,"finishLaunching",[],[]) s["launched"] = sann
+    }
+    send(s,window,"center",[],[]) send(s,window,"makeKeyAndOrderFront:",[0],[])
+    send(s,app,"activate",[],[])
+}
+funksjon neste_hendelse(s,app: heiltall,vent: bool) -> heiltall {
+    _live(s)
+    la name = "distantPast" hvis vent { name = "distantFuture" }
+    la deadline = send(s,klasse(s,"NSDate"),name,[],[])
+    la mode = builtin.raw_load64(s["address"]+160+32)
+    returner send(s,app,"nextEventMatchingMask:untilDate:inMode:dequeue:",[-1,deadline,mode,1],[])
+}
+funksjon behandle_hendelse(s,app: heiltall,event: heiltall) {
+    hvis event != 0 { send(s,app,"sendEvent:",[event],[]) }
+    send(s,app,"updateWindows",[],[])
+}
+funksjon hendelse_innan(s,app: heiltall,sekund: desimaltall) -> heiltall {
+    _live(s)
+    hvis sekund < 0.0 eller sekund > 60.0 eller sekund != sekund { kast "AppKit: ugyldig hendelsesfrist" }
+    la deadline = send(s,klasse(s,"NSDate"),"dateWithTimeIntervalSinceNow:",[],[sekund])
+    la mode = builtin.raw_load64(s["address"]+160+32)
+    returner send(s,app,"nextEventMatchingMask:untilDate:inMode:dequeue:",[-1,deadline,mode,1],[])
+}
+funksjon _panel_mappe(s,panel: heiltall,mappe: tekst) {
+    hvis mappe == "" { returner }
+    hvis ikkje builtin.starts_with(mappe,"/") { kast "AppKit: dialogmappe må vere absolutt" }
+    la url = send(s,klasse(s,"NSURL"),"fileURLWithPath:",[streng(s,mappe)],[])
+    hvis url == 0 { kast "AppKit: ugyldig dialogmappe" }
+    send(s,panel,"setDirectoryURL:",[url],[])
+}
+funksjon _panel_resultat(s,panel: heiltall) {
+    la response = send(s,panel,"runModal",[],[])
+    hvis response == 0 { returner {"status":"cancelled","path":""} }
+    hvis response != 1 { kast "AppKit: filveljar avbraut med status "+tekst(response) }
+    la url = send(s,panel,"URL",[],[])
+    hvis url == 0 eller send(s,url,"isFileURL",[],[]) == 0 { kast "AppKit: filveljar gav inga lokal fil" }
+    la path = les_tekst(s,send(s,url,"path",[],[]))
+    hvis ikkje builtin.starts_with(path,"/") { kast "AppKit: filveljar gav ikkje absolutt sti" }
+    returner {"status":"selected","path":path}
+}
+// Dialogane vel ein sti. Dei les, skriv eller slettar aldri dokumentet.
+funksjon vel_fil(s,title: tekst,mappe: tekst) {
+    la panel = send(s,klasse(s,"NSOpenPanel"),"openPanel",[],[])
+    hvis panel == 0 { kast "AppKit: NSOpenPanel manglar" }
+    send(s,panel,"setTitle:",[streng(s,title)],[])
+    send(s,panel,"setCanChooseFiles:",[1],[]) send(s,panel,"setCanChooseDirectories:",[0],[])
+    send(s,panel,"setAllowsMultipleSelection:",[0],[]) send(s,panel,"setResolvesAliases:",[0],[])
+    _panel_mappe(s,panel,mappe)
+    returner _panel_resultat(s,panel)
+}
+funksjon vel_lagringsfil(s,title: tekst,namn: tekst,mappe: tekst) {
+    la panel = send(s,klasse(s,"NSSavePanel"),"savePanel",[],[])
+    hvis panel == 0 { kast "AppKit: NSSavePanel manglar" }
+    send(s,panel,"setTitle:",[streng(s,title)],[])
+    send(s,panel,"setNameFieldStringValue:",[streng(s,namn)],[])
+    _panel_mappe(s,panel,mappe)
+    returner _panel_resultat(s,panel)
+}
+
+// Tilbodet blir rekna i .no før AppKit ber om det. Callbacken les berre
+// ein behalden NSArray for same editor; han reentrerer ikkje No/GC.
+funksjon _fullforingsområde(items) {
+    la range=null la with_edit=0
+    for item i items {
+        hvis builtin.type(item["label"])!="tekst" { kast "AppKit: fullføringsforslag krev tekstlabel" }
+        la edit=item["textEdit"]
+        hvis edit!=null {
+            hvis edit["newText"]!=item["label"] { kast "AppKit: fullføring støttar reine tekstforslag" }
+            la r=edit["range"]
+            hvis r==null eller r["start"]==null eller r["end"]==null { kast "AppKit: ugyldig fullføringsområde" }
+            for pos i [r["start"],r["end"]] {
+                for key i ["line","character"] {
+                    la kind=builtin.type(pos[key])
+                    hvis kind!="heiltall" og kind!="heltall" { kast "AppKit: tekstposisjon krev heiltal" }
+                    hvis pos[key]<0 { kast "AppKit: negativ tekstposisjon" }
+                }
+            }
+            hvis r["start"]["line"]!=r["end"]["line"] eller r["end"]["character"]<r["start"]["character"] { kast "AppKit: ugyldig fullføringsområde" }
+            hvis range==null { range=r }
+            ellers {
+                for side i ["start","end"] {
+                    for key i ["line","character"] {
+                        hvis range[side][key]!=r[side][key] { kast "AppKit: forslag har ulike erstatningsområde" }
+                    }
+                }
+            }
+            with_edit=with_edit+1
+        }
+    }
+    hvis with_edit!=0 og with_edit!=lengde(items) { kast "AppKit: forslag manglar erstatningsområde" }
+    returner range
+}
+funksjon konfigurer_fullforing(s,editor: heiltall,items) {
+    _live(s)
+    la range=_fullforingsområde(items)
+    hvis send(s,editor,"isKindOfClass:",[_invoke(s,6)],[])==0 { kast "AppKit: fullføring krev editor oppretta av std.appkit" }
+    la array=send(s,klasse(s,"NSMutableArray"),"array",[],[])
+    for item i items {
+        la label=item["label"]
+        hvis builtin.type(label)!="tekst" { kast "AppKit: fullføringsforslag krev tekstlabel" }
+        send(s,array,"addObject:",[streng(s,label)],[])
+    }
+    la cache=send(s,klasse(s,"NSMutableDictionary"),"dictionary",[],[])
+    send(s,cache,"setObject:forKey:",[editor,streng(s,"view")],[])
+    send(s,cache,"setObject:forKey:",[array,streng(s,"items")],[])
+    hvis range!=null {
+        hvis range["start"]["line"]!=range["end"]["line"] { kast "AppKit: fullføring må erstatte innan éi linje" }
+        la source=les_tekst(s,send(s,editor,"string",[],[]))
+        la begin=_utf16_position(source,range["start"]["line"],range["start"]["character"])
+        la end=_utf16_position(source,range["end"]["line"],range["end"]["character"])
+        hvis end<begin { kast "AppKit: ugyldig fullføringsområde" }
+        la number=klasse(s,"NSNumber")
+        la location=send(s,number,"numberWithUnsignedLongLong:",[begin],[])
+        la length=send(s,number,"numberWithUnsignedLongLong:",[end-begin],[])
+        send(s,cache,"setObject:forKey:",[location,streng(s,"location")],[])
+        send(s,cache,"setObject:forKey:",[length,streng(s,"length")],[])
+    }
+    la delegate=_invoke(s,5)
+    send(s,delegate,"setRepresentedObject:",[cache],[])
+    send(s,editor,"setDelegate:",[delegate],[])
+}
+funksjon _utf16_position(source: tekst,line: heiltall,column: heiltall) -> heiltall {
+    hvis line<0 eller column<0 { kast "AppKit: negativ tekstposisjon" }
+    la i=0 la row=0 la absolute=0
+    mens i<lengde(source) og row<line {
+        la c=builtin.slice(source,i,i+1)
+        la byte=builtin.char_code(c) la width=1 la step=1
+        hvis byte>=240 { width=4 step=2 } ellers hvis byte>=224 { width=3 } ellers hvis byte>=192 { width=2 }
+        i=i+width absolute=absolute+step
+        hvis c=="\r" {
+            hvis builtin.slice(source,i,i+1)=="\n" { i=i+1 absolute=absolute+1 }
+            row=row+1
+        } ellers hvis c=="\n" { row=row+1 }
+    }
+    hvis row!=line { kast "AppKit: tekstlinje finst ikkje" }
+    la units=0
+    mens i<lengde(source) og units<column {
+        la c=builtin.slice(source,i,i+1) hvis c=="\n" eller c=="\r" { bryt }
+        la byte=builtin.char_code(c) la width=1 la step=1
+        hvis byte>=240 { width=4 step=2 } ellers hvis byte>=224 { width=3 } ellers hvis byte>=192 { width=2 }
+        hvis units+step>column { kast "AppKit: posisjon deler eit UTF-16-par" }
+        units=units+step absolute=absolute+step i=i+width
+    }
+    hvis units!=column { kast "AppKit: tekstkolonne finst ikkje" }
+    returner absolute
+}
+funksjon fjern_fullforing(s,editor: heiltall) {
+    _live(s)
+    la delegate=builtin.raw_load64(s["address"]+160+48)
+    hvis delegate!=0 og send(s,editor,"delegate",[],[])==delegate {
+        send(s,editor,"setDelegate:",[0],[]) send(s,delegate,"setRepresentedObject:",[0],[])
+    }
+}
+funksjon fullforing_status(s,editor: heiltall) {
+    _live(s)
+    la delegate=builtin.raw_load64(s["address"]+160+48)
+    hvis delegate==0 eller send(s,editor,"delegate",[],[])!=delegate { returner {"final":usann,"movement":0} }
+    la cache=send(s,delegate,"representedObject",[],[])
+    hvis cache==0 { returner {"final":usann,"movement":0} }
+    hvis send(s,cache,"objectForKey:",[streng(s,"view")],[])!=editor { returner {"final":usann,"movement":0} }
+    la final=send(s,cache,"objectForKey:",[streng(s,"final")],[])
+    la movement=send(s,cache,"objectForKey:",[streng(s,"movement")],[])
+    returner {"final":send(s,final,"boolValue",[],[])!=0,"movement":send(s,movement,"longLongValue",[],[])}
+}

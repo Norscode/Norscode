@@ -1,0 +1,70 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+bruk tests.test_tls_server_after_finished som flow
+funksjon ticket() -> liste_heiltall { returner [4,0,0,14,0,0,0,60,0,0,0,0,0,0,1,7,0,0] }
+funksjon start() -> heiltall {
+    la c = {"fase":"etablert","rolle":"klient","peer_verified":sann}
+    assert(tls.post_handshake(c,ticket())) assert_eq(lengde(c["postbuf"]),0)
+    for ctx i [{},{"fase":"vent_flight","rolle":"klient"},{"fase":"avslutta","rolle":"klient"},{"fase":"etablert","rolle":"ukjent"},{"fase":"etablert","rolle":"tenar"}] {
+        assert(ikkje tls.post_handshake(ctx,ticket())) assert_eq(ctx["fase"],"feil") assert(ikkje ctx["peer_verified"])
+    }
+    la s = {"fase":"etablert","rolle":"tenar","peer_verified":sann}
+    assert(ikkje tls.post_handshake(s,[4,0,0,14])) assert_eq(lengde(s["postbuf"]),0)
+    skriv("M2 TLS post-handshake role rules OK\n")
+    returner 0
+}
+funksjon setup(root,cert,ss,client,cs) -> ordbok {
+    la ctx = flow.setup(root,cert,ss,client,cs,sann)
+    assert_eq(tls.motta(ctx["s"],ctx["flight"])["status"],"ferdig") returner ctx
+}
+funksjon encrypted(sender, client: boolsk, seq: heiltall, data, kind: heiltall) -> liste_heiltall {
+    la key = hvis client da sender["ck_ap"] ellers sender["sk_ap"]
+    returner rec.krypter_post(key["key"],key["iv"],seq,kind,data)
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la ss: liste_heiltall = [] la cs: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(ss,i+33) legg_til(cs,i+65) i = i+1 }
+    la root = ca.cert("Root","Root",ca.ca(-1,sann),[],ed.public_key(r),r)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la client = ca.cert("Alice","Root",purpose.leaf_extensions(2,sann),[],ed.public_key(cs),r)
+    for mode i [0,1,2,3,4,5,8,9] {
+        la ctx = setup(root,cert,ss,client,cs) la c = ctx["c"] la s = ctx["s"]
+        la bytes: liste_heiltall = [] la receiver = c
+        hvis mode == 0 { bytes = tls._saman(encrypted(s,usann,0,ticket(),22),encrypted(s,usann,1,[65],23)) }
+        hvis mode == 1 {
+            la t = ticket()
+            bytes = tls._saman(encrypted(s,usann,0,tls._slice(t,0,7),22),encrypted(s,usann,1,tls._slice(t,7,lengde(t)),22))
+            bytes = tls._saman(bytes,encrypted(s,usann,2,[65],23))
+        }
+        hvis mode == 2 { receiver = s bytes = encrypted(c,sann,0,ticket(),22) }
+        hvis mode == 3 { receiver = s bytes = encrypted(c,sann,0,[4,0,0,14],22) }
+        hvis mode == 4 { receiver = s bytes = tls._saman(tls.key_update(c,usann),tls.krypter_app(c,[65])) }
+        hvis mode == 5 { bytes = tls._saman(tls.key_update(s,usann),tls.krypter_app(s,[65])) }
+        hvis mode == 8 {
+            bytes = encrypted(s,usann,0,tls._saman(ticket(),[24,0,0,1,0]),22)
+            tls._oppdater_app_nøkkel(s,sann)
+            bytes = tls._saman(bytes,tls.krypter_app(s,[65]))
+        }
+        hvis mode == 9 { receiver = s bytes = encrypted(c,sann,0,tls._saman(ticket(),[24,0,0,1,0]),22) }
+        la old_key = builtin.json_stringify(receiver["c_ap"])
+        la result = tls.motta_app(receiver,bytes)
+        hvis mode == 2 eller mode == 3 eller mode == 9 {
+            assert_eq(result["status"],"feil") assert_eq(lengde(result["meldingar"]),0)
+            assert_eq(receiver["fase"],"feil") assert(ikkje receiver["peer_verified"])
+            assert_eq(lengde(receiver["postbuf"]),0) assert_eq(builtin.json_stringify(receiver["c_ap"]),old_key)
+            assert_eq(tls.motta_app(receiver,[])["status"],"feil")
+        } ellers {
+            assert_eq(result["status"],"ok") assert_eq(lengde(result["meldingar"]),1)
+            assert_eq(result["meldingar"][0]["plaintext"][0],65)
+            assert(receiver["peer_verified"]) assert_eq(lengde(receiver["postbuf"]),0)
+            hvis mode == 0 { assert_eq(receiver["seq_r"],2) }
+            hvis mode == 1 { assert_eq(receiver["seq_r"],3) }
+            hvis mode == 4 eller mode == 5 eller mode == 8 { assert_eq(receiver["seq_r"],1) }
+        }
+    }
+    skriv("M2 TLS authenticated post-handshake direction OK\n")
+    returner 0
+}

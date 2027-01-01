@@ -1,0 +1,210 @@
+# ecdsa_p384.no - ECDSA-verifikasjon på NIST P-384 (secp384r1) i rein Norscode.
+# Berre verifikasjon. Trengst for CA-sertifikat signerte med ecdsa-with-SHA384,
+# t.d. kjeda til github.com (Sectigo Public Server Authentication Root E46).
+# Ikkje konstanttid (verifikasjon over offentlege data).
+#
+# Feltelement er 48 byte big-endian, så alle lineære operasjonar held seg på små
+# heiltal, og kvadrat og invers går rett til det native modexp-atomet. Produktet
+# er 4ab = (a+b)^2 - (a-b)^2; faktoren 4 blir teken inn i inversen av nemnaren
+# (sjå _slutt). Det gjev 0,1–0,2 s per signatur i native kode, mot ~6 s med
+# std.bigint i Jacobian-form.
+bruk std.bigint som bn
+
+funksjon _hex48(h: tekst) -> liste_heiltall {
+    la ut: liste_heiltall = []
+    la d = "0123456789abcdef"
+    la i = 0
+    mens i < 96 {
+        legg_til(ut, builtin.index_of(d, builtin.slice(h, i, i + 1)) * 16 + builtin.index_of(d, builtin.slice(h, i + 1, i + 2)))
+        i = i + 2
+    }
+    returner ut
+}
+la _P = _hex48("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+la _PM2 = _hex48("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffd")
+la _N = _hex48("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+la _B = _hex48("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+la _GX = _hex48("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")
+la _GY = _hex48("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+
+// Kurvekonstantane som 48 byte, for testar. Ein funksjon fordi ikkje alle køyrevegar
+// les modulvariablar gjennom eit alias (`ec._GX`).
+funksjon _konstantar() -> ordbok {
+    returner {"p": _P, "pm2": _PM2, "n": _N, "b": _B, "gx": _GX, "gy": _GY}
+}
+funksjon P() -> liste_heiltall { returner bn.fra_bytes(_P) }
+funksjon N() -> liste_heiltall { returner bn.fra_bytes(_N) }
+
+# ── Feltaritmetikk mod p ────────────────────────────────────────────────
+funksjon _mindre(a: liste_heiltall, b: liste_heiltall) -> boolsk {
+    la i = 0
+    mens i < 48 {
+        hvis a[i] != b[i] { returner a[i] < b[i] }
+        i = i + 1
+    }
+    returner usann
+}
+
+funksjon _add(a: liste_heiltall, b: liste_heiltall) -> liste_heiltall {
+    la ut = builtin.slice(a, 0, 48)
+    la mente = 0
+    la i = 47
+    mens i >= 0 {
+        la v = a[i] + b[i] + mente
+        ut[i] = v & 255
+        mente = v >> 8
+        i = i - 1
+    }
+    hvis mente == 1 eller ikkje _mindre(ut, _P) { returner _trekk(ut, _P) }
+    returner ut
+}
+
+# a - b mod 2^384 (rett når a >= b, eller når lånet svarar til ei mente utanfor).
+funksjon _trekk(a: liste_heiltall, b: liste_heiltall) -> liste_heiltall {
+    la ut = builtin.slice(a, 0, 48)
+    la lån = 0
+    la i = 47
+    mens i >= 0 {
+        la v = a[i] - b[i] - lån
+        hvis v < 0 { v = v + 256 lån = 1 } ellers { lån = 0 }
+        ut[i] = v
+        i = i - 1
+    }
+    returner ut
+}
+
+funksjon _sub(a: liste_heiltall, b: liste_heiltall) -> liste_heiltall {
+    hvis _mindre(a, b) { returner _trekk(_P, _trekk(b, a)) }
+    returner _trekk(a, b)
+}
+
+funksjon _opphøgd(a: liste_heiltall, e: liste_heiltall) -> liste_heiltall {
+    returner bn.til_bytes(bn.modexp(bn.fra_bytes(a), bn.fra_bytes(e), bn.fra_bytes(_P)), 48)
+}
+
+# Atomet gjev berre signifikante byte; utan atom går vi via std.bigint.
+funksjon _atom(a: liste_heiltall, e: liste_heiltall) -> liste_heiltall {
+    la r: liste_heiltall = []
+    prøv { r = builtin.bn_modexp_bytes(a, e, _P) } fang (feil) { r = [] }
+    hvis r == null { returner _opphøgd(a, e) }
+    hvis lengde(r) == 48 { returner r }
+    returner _opphøgd(a, e)
+}
+funksjon _sqr(a: liste_heiltall) -> liste_heiltall { returner _atom(a, [2]) }
+funksjon _inv(a: liste_heiltall) -> liste_heiltall { returner _atom(a, _PM2) }
+funksjon _fire_ab(a: liste_heiltall, b: liste_heiltall) -> liste_heiltall {
+    returner _sub(_sqr(_add(a, b)), _sqr(_sub(a, b)))
+}
+// k*a mod p for små k (høgst 64) i éi løkkje. q er kvotienten etter dei tre øvste
+// bytane, og -q*p blir lagt til som q*(komplementet av p) + q, så alt er positivt.
+funksjon _skaler(a: liste_heiltall, k: heiltall) -> liste_heiltall {
+    la ut = builtin.slice(a, 0, 48)
+    la q = ((a[0] * 65536 + a[1] * 256 + a[2]) * k) >> 24
+    la mente = q
+    la i = 47
+    mens i >= 0 {
+        la v = a[i] * k + q * (255 - _P[i]) + mente
+        ut[i] = v & 255
+        mente = v >> 8
+        i = i - 1
+    }
+    la over = mente - q
+    mens over > 0 eller ikkje _mindre(ut, _P) {
+        hvis _mindre(ut, _P) { over = over - 1 }
+        ut = _trekk(ut, _P)
+    }
+    returner ut
+}
+funksjon _er_null(a: liste_heiltall) -> boolsk {
+    for v i a { hvis v != 0 { returner usann } }
+    returner sann
+}
+
+# ── Affine punkt [x, y]; tom liste er punktet i det uendelege ────────────
+# Stigninga er t/n. Med m = 4t/(16n) = stigning/4 blir
+#   x3 = (4m)^2 - x1 - x2   og   y3 = 4*m*(x1 - x3) - y1
+# utan noka halvering.
+funksjon _slutt(t: liste_heiltall, n: liste_heiltall, x1: liste_heiltall, y1: liste_heiltall, x2: liste_heiltall) -> liste {
+    la m = _fire_ab(t, _inv(_skaler(n, 16)))
+    la x3 = _sub(_sub(_sqr(_skaler(m, 4)), x1), x2)
+    returner [x3, _sub(_fire_ab(m, _sub(x1, x3)), y1)]
+}
+
+funksjon _dobling(pt: liste) -> liste {
+    hvis lengde(pt) == 0 { returner [] }
+    la x: liste_heiltall = pt[0]
+    la y: liste_heiltall = pt[1]
+    hvis _er_null(y) { returner [] }
+    la ein = _trekk(x, x)
+    ein[47] = 1
+    la xx = _sub(_sqr(x), ein)                      # x^2 - 1
+    returner _slutt(_skaler(xx, 3), _skaler(y, 2), x, y, x)
+}
+
+funksjon _addisjon(p1: liste, p2: liste) -> liste {
+    hvis lengde(p1) == 0 { returner p2 }
+    hvis lengde(p2) == 0 { returner p1 }
+    la x1: liste_heiltall = p1[0]
+    la y1: liste_heiltall = p1[1]
+    la x2: liste_heiltall = p2[0]
+    la y2: liste_heiltall = p2[1]
+    la n = _sub(x2, x1)
+    la t = _sub(y2, y1)
+    hvis _er_null(n) {
+        hvis _er_null(t) { returner _dobling(p1) }
+        returner []
+    }
+    returner _slutt(t, n, x1, y1, x2)
+}
+
+# y^2 = x^3 - 3x + b, med begge koordinatane i [0, p-1]. Rekna som
+# 4y^2 = 4x(x^2 - 3) + 4b.
+funksjon på_kurva(x: liste_heiltall, y: liste_heiltall) -> boolsk {
+    hvis lengde(x) != 48 eller lengde(y) != 48 { returner usann }
+    hvis ikkje _mindre(x, _P) eller ikkje _mindre(y, _P) { returner usann }
+    la tre = _trekk(x, x)
+    tre[47] = 3
+    la høgre = _add(_fire_ab(x, _sub(_sqr(x), tre)), _skaler(_B, 4))
+    la venstre = _skaler(_sqr(y), 4)
+    returner ikkje _mindre(venstre, høgre) og ikkje _mindre(høgre, venstre)
+}
+
+funksjon _bit(k: liste_heiltall, i: heiltall) -> heiltall { returner (k[47 - i / 8] >> (i % 8)) & 1 }
+
+# u1*G + u2*Q med felles dobling (Shamir).
+funksjon _dobbel_skalar(u1: liste_heiltall, u2: liste_heiltall, q: liste) -> liste {
+    la g: liste = [_GX, _GY]
+    la gq = _addisjon(g, q)
+    la r: liste = []
+    la i = 383
+    mens i >= 0 {
+        r = _dobling(r)
+        la b1 = _bit(u1, i)
+        la b2 = _bit(u2, i)
+        hvis b1 == 1 og b2 == 1 { r = _addisjon(r, gq) }
+        ellers hvis b1 == 1 { r = _addisjon(r, g) }
+        ellers hvis b2 == 1 { r = _addisjon(r, q) }
+        i = i - 1
+    }
+    returner r
+}
+
+# qx,qy = offentleg nøkkel, hash_bn = digest (høgst 48 byte), r,s = signatur; alle
+# bigint som i std.ecdsa_p256. Returnerer sann berre om signaturen er gyldig.
+funksjon ecdsa_verify(qx: liste_heiltall, qy: liste_heiltall, hash_bn: liste_heiltall, r: liste_heiltall, s: liste_heiltall) -> boolsk {
+    la n = N()
+    hvis bn.cmp(r, [1]) < 0 eller bn.cmp(r, n) >= 0 { returner usann }
+    hvis bn.cmp(s, [1]) < 0 eller bn.cmp(s, n) >= 0 { returner usann }
+    hvis bn.cmp(qx, P()) >= 0 eller bn.cmp(qy, P()) >= 0 { returner usann }
+    la x = bn.til_bytes(qx, 48)
+    la y = bn.til_bytes(qy, 48)
+    hvis ikkje på_kurva(x, y) { returner usann }
+    la w = bn.modexp(s, bn.sub(n, [2]), n)
+    la u1 = bn.til_bytes(bn.modulo(bn.mul(hash_bn, w), n), 48)
+    la u2 = bn.til_bytes(bn.modulo(bn.mul(r, w), n), 48)
+    la punkt = _dobbel_skalar(u1, u2, [x, y])
+    hvis lengde(punkt) == 0 { returner usann }
+    returner bn.cmp(bn.modulo(bn.fra_bytes(punkt[0]), n), r) == 0
+}
+
+funksjon status() { returner { "abi": "norscode-ecdsa-p384-v1", "kurve": "secp384r1", "hash": "sha384" } }

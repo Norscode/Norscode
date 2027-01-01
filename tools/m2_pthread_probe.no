@@ -1,0 +1,239 @@
+// To verkelege macOS OS-traadar bak felles sperre, emittert utan C/asm/linkar.
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk tools.process_runner som prosess
+bruk std.runtime_filesystem som fs
+bruk selfhost.native_execution.arm64_worker_context som worker_ctx
+bruk tools.m2_worker_transfer_main som transfer_main
+bruk tools.m2_worker_task_main som task_main
+bruk tools.m2_worker_reuse_main som reuse_main
+
+funksjon emit(a, w: heiltall) { legg_til(a["words"], w) }
+funksjon label(a, namn: tekst) { a["labels"][namn] = lengde(a["words"])*4 }
+funksjon jump(a, namn: tekst, form: tekst, reg: heiltall) {
+    legg_til(a["patches"], [lengde(a["words"]), namn, form, reg])
+    emit(a, 0)
+}
+funksjon mov(a, dst: heiltall, src: heiltall) { emit(a, 0xAA0003E0 | (src << 16) | dst) }
+funksjon imm(a, reg: heiltall, n: heiltall) {
+    emit(a, 0xD2800000 | ((n & 65535) << 5) | reg)
+    hvis n > 65535 { emit(a, 0xF2A00000 | (((n >> 16) & 65535) << 5) | reg) }
+}
+funksjon add(a, dst: heiltall, src: heiltall, n: heiltall) { emit(a, 0x91000000 | (n << 10) | (src << 5) | dst) }
+funksjon load(a, dst: heiltall, base: heiltall, off: heiltall) { emit(a, 0xF9400000 | ((off/8) << 10) | (base << 5) | dst) }
+funksjon store(a, src: heiltall, base: heiltall, off: heiltall) { emit(a, 0xF9000000 | ((off/8) << 10) | (base << 5) | src) }
+funksjon call_os(a, slot: heiltall) { load(a, 16, 19, slot*8) emit(a, 0xD63F0200) }
+funksjon cmp(a, l: heiltall, r: heiltall) { emit(a, 0xEB00001F | (r << 16) | (l << 5)) }
+funksjon append_bytes(a, bytes) {
+    hvis lengde(bytes) % 4 != 0 { kast "pthread-probe: worker er ikkje instruksjonsjustert" }
+    // Straumlesing: listeindeksering i hosted tolkar kan vere O(n).
+    la word = 0
+    la shift = 0
+    for b i bytes {
+        word = word | (b << shift)
+        shift = shift+8
+        hvis shift == 32 { emit(a, word) word = 0 shift = 0 }
+    }
+}
+funksjon lag_kode() -> liste_heiltall {
+    returner lag_kode_for("primitive")
+}
+funksjon lag_kode_for(kind: tekst) -> liste_heiltall {
+    hvis kind != "primitive" og kind != "worker-gc" og kind != "worker-oom" { kast "pthread-probe: ukjend worker-kind" }
+    la first = []
+    la second = []
+    hvis kind != "primitive" {
+        first = worker_ctx.program(828928688128, 101, kind == "worker-oom")
+        second = worker_ctx.program(833223655424, 202, kind == "worker-oom")
+    }
+    returner lag_kode_med_workers(kind, first, second)
+}
+
+// Separat kandidatgrense: rå worker-bilete; opnar ikkje std.tråd-dispatch.
+funksjon lag_kode_med_workers(kind: tekst, first, second) -> liste_heiltall {
+    hvis kind != "primitive" og (lengde(first) == 0 eller lengde(second) == 0) { kast "pthread-probe: tom worker" }
+    la reuse = kind == "task-reuse" eller kind == "task-dispatch"
+    la a = {"words": [], "labels": {}, "patches": []}
+    emit(a, 0xA9BA7BFD) emit(a, 0x910003FD)
+    emit(a, 0xA90153F3) emit(a, 0xA9025BF5) emit(a, 0xA90363F7)
+    emit(a, 0xA9046BF9)
+    // ADR peikar paa seg sjoelv; DATA blir lappa etter endeleg kodestorleik.
+    la pc = 768 + lengde(a["words"])*4
+    emit(a, 0x10000013)
+    la data_patch = lengde(a["words"])
+    imm(a, 20, 16384-pc) emit(a, 0x8B140273)
+    add(a, 20, 19, 128) add(a, 21, 20, 32) add(a, 22, 20, 96) add(a, 23, 20, 16)
+    store(a, 23, 21, 0) store(a, 23, 22, 0)
+    load(a, 9, 19, 16) store(a, 9, 21, 16) store(a, 9, 22, 16)
+    call_os(a, 2) mov(a, 24, 0)
+    imm(a, 25, 8)
+    hvis ikkje reuse { label(a, "cycle") }
+    add(a, 23, 20, 16) imm(a, 9, 0)
+    store(a, 9, 20, 16)
+    store(a, 9, 21, 8) store(a, 9, 22, 8)
+    store(a, 9, 21, 24) store(a, 9, 22, 24)
+    hvis builtin.starts_with(kind, "transfer") { transfer_main.init(a, kind) }
+    hvis builtin.starts_with(kind, "task") og ikkje reuse { task_main.init(a, kind) }
+    mov(a, 0, 20) imm(a, 1, 0) jump(a, "worker", "adr", 2) mov(a, 3, 21)
+    call_os(a, 0) jump(a, "fail-zero", "cbnz32", 0)
+    add(a, 0, 20, 8) imm(a, 1, 0)
+    hvis kind == "primitive" { jump(a, "worker", "adr", 2) } ellers { jump(a, "worker2", "adr", 2) }
+    mov(a, 3, 22)
+    call_os(a, 0) jump(a, "fail-one", "cbnz32", 0)
+    hvis reuse {
+        label(a, "cycle")
+        store(a, 31, 21, 8) store(a, 31, 22, 8)
+        reuse_main.select_for(a, usann, kind == "task-dispatch")
+        // Publiser fyrst etter at begge meldingane og fullføringsfelta er klare.
+        add(a, 23, 20, 16) emit(a, 0x889FFEF9) // stlr w25,[x23]
+        label(a, "reuse-done")
+        add(a, 0, 21, 8) emit(a, 0xC8DFFC09)
+        imm(a, 10, 100001) cmp(a, 9, 10) jump(a, "reuse-done", "ne", 0)
+        add(a, 0, 22, 8) emit(a, 0xC8DFFC09)
+        cmp(a, 9, 10) jump(a, "reuse-done", "ne", 0)
+    } ellers {
+    label(a, "barrier")
+    add(a, 0, 21, 24) emit(a, 0xC8DFFC09) // ldar x9,[x0]
+    jump(a, "barrier", "cbz64", 9)
+    add(a, 0, 22, 24) emit(a, 0xC8DFFC0A)
+    jump(a, "barrier", "cbz64", 10)
+    imm(a, 9, 1) emit(a, 0x889FFEE9) // stlr w9,[x23]
+    load(a, 0, 20, 0) imm(a, 1, 0) call_os(a, 1) mov(a, 23, 0)
+    load(a, 0, 20, 8) imm(a, 1, 0) call_os(a, 1)
+    emit(a, 0xAA0002F7) // orr x23,x23,x0
+    jump(a, "fail-join", "cbnz64", 23)
+    }
+    hvis reuse { imm(a, 10, 100001) } ellers { imm(a, 10, 100000) }
+    load(a, 9, 21, 8) cmp(a, 9, 10) jump(a, "fail-count", "ne", 0)
+    load(a, 9, 22, 8) cmp(a, 9, 10) jump(a, "fail-count", "ne", 0)
+    load(a, 9, 21, 24) load(a, 10, 22, 24)
+    cmp(a, 9, 10) jump(a, "fail-id", "eq", 0)
+    cmp(a, 9, 24) jump(a, "fail-id", "eq", 0)
+    cmp(a, 10, 24) jump(a, "fail-id", "eq", 0)
+    hvis builtin.starts_with(kind, "transfer") { transfer_main.validate(a, kind) }
+    hvis reuse {
+        imm(a, 9, 8) cmp(a, 25, 9) jump(a, "reuse-save-ids", "eq", 0)
+        load(a, 9, 21, 24) load(a, 10, 19, 320) cmp(a, 9, 10) jump(a, "fail-id", "ne", 0)
+        load(a, 9, 22, 24) load(a, 10, 19, 328) cmp(a, 9, 10) jump(a, "fail-id", "ne", 0)
+        label(a, "reuse-save-ids")
+        load(a, 9, 21, 24) store(a, 9, 19, 320)
+        load(a, 9, 22, 24) store(a, 9, 19, 328)
+    }
+    hvis reuse { reuse_main.select_for(a, sann, kind == "task-dispatch") }
+    ellers hvis builtin.starts_with(kind, "task") { task_main.validate(a, kind) }
+    emit(a, 0xF1000739) jump(a, "cycle", "ne", 0)
+    hvis reuse {
+        load(a, 0, 20, 0) imm(a, 1, 0) call_os(a, 1) mov(a, 23, 0)
+        load(a, 0, 20, 8) imm(a, 1, 0) call_os(a, 1)
+        emit(a, 0xAA0002F7) jump(a, "fail-join", "cbnz64", 23)
+    }
+    imm(a, 0, 1) jump(a, "message", "adr", 1) imm(a, 2, 25) imm(a, 16, 4)
+    emit(a, 0xD4001001)
+    imm(a, 0, 42) jump(a, "done", "b", 0)
+    hvis builtin.starts_with(kind, "transfer") eller builtin.starts_with(kind, "task") { label(a, "fail-transfer") imm(a, 0, 16) jump(a, "done", "b", 0) }
+    label(a, "fail-zero") imm(a, 0, 11) jump(a, "done", "b", 0)
+    label(a, "fail-one")
+    hvis reuse { imm(a, 9, 9) } ellers { imm(a, 9, 1) } emit(a, 0x889FFEE9)
+    load(a, 0, 20, 0) imm(a, 1, 0) call_os(a, 1)
+    imm(a, 0, 12) jump(a, "done", "b", 0)
+    label(a, "fail-join") imm(a, 0, 13) jump(a, "done", "b", 0)
+    label(a, "fail-count") imm(a, 0, 14) jump(a, "done", "b", 0)
+    label(a, "fail-id") imm(a, 0, 15)
+    label(a, "done")
+    emit(a, 0xA94153F3) emit(a, 0xA9425BF5) emit(a, 0xA94363F7) emit(a, 0xA9446BF9) emit(a, 0xA8C67BFD) emit(a, 0xD65F03C0)
+    label(a, "worker")
+    hvis kind == "primitive" {
+    emit(a, 0xA9BE7BFD) emit(a, 0xA90153F3) mov(a, 19, 0)
+    load(a, 16, 19, 16) emit(a, 0xD63F0200)
+    add(a, 9, 19, 24) emit(a, 0xC89FFD20) // stlr x0,[x9]
+    load(a, 20, 19, 0)
+    label(a, "worker-wait") emit(a, 0x88DFFE89) jump(a, "worker-wait", "cbz32", 9)
+    imm(a, 9, 0) imm(a, 10, 100000)
+    label(a, "worker-loop") add(a, 9, 9, 1) emit(a, 0xF100054A) jump(a, "worker-loop", "ne", 0)
+    store(a, 9, 19, 8) imm(a, 0, 0)
+    emit(a, 0xA94153F3) emit(a, 0xA8C27BFD) emit(a, 0xD65F03C0)
+    } ellers {
+        append_bytes(a, first)
+        label(a, "worker2")
+        append_bytes(a, second)
+    }
+    label(a, "message")
+    returner finalize_program(a, pc, data_patch)
+}
+funksjon finalize_program(a, pc: heiltall, data_patch: heiltall) -> liste_heiltall {
+    la words = a["words"]
+    la data_off = macho.data_offset(lengde(words)*4 + 25)
+    la data_delta = data_off - pc
+    hvis data_delta <= 65535 {
+        words[data_patch] = 0xD2800014 | (data_delta << 5)
+    } ellers {
+        // Store callback-bilete: ADR direkte til DATA, deretter mov x19,x20.
+        // Den vesle primitive kandidaten held fram med identiske byte.
+        la adr_delta = data_off-(pc+4)
+        hvis adr_delta > 1048575 {
+            // Store eigarbilete: __DATA er sidejustert. ADRP ved den opphavlege
+            // ADR-en når DATA også utanfor ±1 MiB; dei to neste orda blir NOP.
+            la pages = data_off/4096 - pc/4096
+            hvis pages > 1048575 { kast "pthread-probe: DATA er utanfor ADRP-rekkjevidde" }
+            words[data_patch-1] = 0x90000013 | ((pages & 3) << 29) | (((pages >> 2) & 524287) << 5)
+            words[data_patch] = 0xD503201F words[data_patch+1] = 0xD503201F
+        } ellers {
+            words[data_patch] = 0x10000014 | ((adr_delta & 3) << 29) | (((adr_delta >> 2) & 524287) << 5)
+            words[data_patch+1] = 0xAA1403F3
+        }
+    }
+    for p i a["patches"] {
+        la delta = a["labels"][p[1]] - p[0]*4
+        la form = p[2]
+        la w = 0
+        hvis form == "adr" { w = 0x10000000 | ((delta & 3) << 29) | (((delta >> 2) & 524287) << 5) | p[3] }
+        ellers hvis form == "b" { w = 0x14000000 | ((delta/4) & 67108863) }
+        ellers hvis form == "bl" { w = 0x94000000 | ((delta/4) & 67108863) }
+        ellers hvis form == "ne" { w = 0x54000001 | (((delta/4) & 524287) << 5) }
+        ellers hvis form == "eq" { w = 0x54000000 | (((delta/4) & 524287) << 5) }
+        ellers {
+            w = 0x34000000
+            hvis form == "cbz64" eller form == "cbnz64" { w = 0xB4000000 }
+            hvis form == "cbnz64" eller form == "cbnz32" { w = w | 0x01000000 }
+            w = w | (((delta/4) & 524287) << 5) | p[3]
+        }
+        words[p[0]] = w
+    }
+    la kode: liste_heiltall = []
+    for w i words {
+        la i = 0
+        mens i < 4 { legg_til(kode, (w >> (i*8)) & 255) i = i+1 }
+    }
+    for c i builtin.split("M2 pthread OS threads OK\n", "") {
+        legg_til(kode, builtin.char_code(c))
+    }
+    returner kode
+}
+funksjon start() -> heiltall {
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { skriv("pthread-probe: krev macOS ARM64\n") returner 2 }
+    la root = tekst(info["cwd"])
+    fs.native_lag_mappe(root, "build/m2")
+    la temp = fs.native_tempområde(root + "/build/m2", "pthread-")
+    hvis temp["status"] != "created" { returner 2 }
+    la ut = root + "/build/m2/" + tekst(temp["relative"])
+    la bin = ut + "/probe"
+    la kode = lag_kode()
+    macho.skriv_program(bin, kode, ["_pthread_create", "_pthread_join", "_pthread_self"])
+    fil_skriv(ut + "/manifest.tsv", "schema\tnorscode-m2-pthread-os-v1\ntarget\tmacos-arm64\ncycles\t8\nthreads_per_cycle\t2\nsteps_per_thread\t100000\ncallback_kind\temitted-native-primitive; no NcVal heap\nos_boundary\t/usr/lib/libSystem.B.dylib: pthread_create,pthread_join,pthread_self\n")
+    la hashar = "path\tsha256\n"
+    for fil i ["dist/norscode_native", "selfhost/native_execution/macho_arm64_emitter.no", "selfhost/native_execution/macho_arm64_imports.no", "selfhost/native_execution/arm64_gc.no", "selfhost/native_execution/arm64_worker_context.no", "tools/m2_pthread_probe.no"] {
+        hashar = hashar + fil + "\t" + builtin.sha256_bytes(builtin.fil_les_binær(root + "/" + fil)) + "\n"
+    }
+    hashar = hashar + bin + "\t" + builtin.sha256_bytes(builtin.fil_les_binær(bin)) + "\n"
+    fil_skriv(ut + "/hashes.tsv", hashar)
+    la r = prosess.køyr(bin, [], root, {}, 5000)
+    fil_skriv(ut + "/stdout.log", tekst(r["stdout"]))
+    fil_skriv(ut + "/stderr.log", tekst(r["stderr"]))
+    fil_skriv(ut + "/result.tsv", "status\texit\n" + tekst(r["status"]) + "\t" + tekst(r["exit_code"]) + "\n")
+    skriv("pthread-bevis: " + ut + "\n")
+    prosess.skriv_resultat(r)
+    hvis r["status"] != "ferdig" eller tekst(r["exit_code"]) != "42" { returner 1 }
+    hvis tekst(r["stdout"]) != "M2 pthread OS threads OK\n" eller tekst(r["stderr"]) != "" { returner 1 }
+    skriv("[OK] 8 livsloep i same prosess, to OS-traadar bak felles sperre; 100000 steg kvar, join og ulike pthread-ID-ar\n")
+    returner 0
+}

@@ -41,7 +41,7 @@ Verifiser:
 ## Installer release
 
 ```bash
-./bin/nc install-release release-artifacts/norscode-language-<versjon>.tar.gz --prefix /srv/norscode
+./bin/nc install-release release-artifacts/norscode-language-<versjon>-<plattform>.tar --prefix /srv/norscode
 ```
 
 Verifiser:

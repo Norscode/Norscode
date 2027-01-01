@@ -1,0 +1,159 @@
+bruk tools.materialize_runtime_payloads som payload
+bruk tools.process_runner som process
+bruk tools.nc_test som runner
+bruk std.runtime.process_abi som abi
+bruk std.runtime_filesystem som fs
+bruk std.filops som filops
+funksjon ready_files(root: tekst) -> liste_tekst {
+    la result = []
+    la listing = fs.native_list(root,"")
+    assert_eq(listing["status"],"ok")
+    for name i builtin.split(listing["data"],"\n") {
+        hvis builtin.starts_with(name,"ready-") { legg_til(result,name) }
+    }
+    returner result
+}
+funksjon program(value: tekst) -> tekst {
+    returner "funksjon køyr_ncb() -> heiltall { la d = {} d[\"value\"] = \""+value+"\" returner 0 }\nfunksjon køyr_funksjon() -> heiltall { returner 0 }\nfunksjon vm_runtime_init() -> heiltall { returner 0 }\nfunksjon start() -> heiltall { returner 0 }\n"
+}
+funksjon start() -> heiltall {
+    la repo = tekst(builtin.system_info()["cwd"])
+    la temp = fs.native_tempområde(repo+"/build/m2","payload-publication-") assert_eq(temp["status"],"created")
+    la out = repo+"/build/m2/"+temp["relative"]
+    la root = out+"/fixture"
+    assert(filops.lag_katalogar(root+"/selfhost")) assert(filops.lag_katalogar(root+"/tools"))
+    fil_skriv(root+"/selfhost/vm.no",program("old"))
+    fil_skriv(root+"/tools/materialize_runtime_payloads.no",fil_les(repo+"/tools/materialize_runtime_payloads.no"))
+    la normalizer = builtin.replace(fil_les(repo+"/tools/ncb_normalize_builtin_aliases_v802.no"),"funksjon start() -> heiltall","funksjon normalize_original() -> heiltall")
+    normalizer = normalizer+"\nfunksjon start() -> heiltall {\n la root = miljo_hent(\"NORSCODE_ROOT\")\n la path = miljo_hent(\"NORSCODE_NCB_NORMALIZE_IN\")\n la saved = fil_les(path)\n fil_skriv(path,\"partial\")\n fil_skriv(root+\"/ready-\"+builtin.sha256(path),path)\n la deadline = builtin.tid_ms()+20000\n mens ikkje fil_finnes(root+\"/release\") og builtin.tid_ms() < deadline { builtin.vent.sov(5) }\n hvis ikkje fil_finnes(root+\"/release\") { returner 1 }\n fil_skriv(path,saved)\n returner normalize_original()\n}\n"
+    fil_skriv(root+"/tools/ncb_normalize_builtin_aliases_v802.no",normalizer)
+    la native = repo+"/bin/nc"
+    fil_skriv(root+"/release","seed")
+    assert(payload.materialiser(root,native,"vm",sann))
+    la target = payload.ut_sti(root,"vm")
+    la old = fil_les(target) la old_marker = fil_les(target+".srchash")
+    for name i ready_files(root) { filops.slett_fil(root+"/"+name) }
+    filops.slett_fil(root+"/release")
+    fil_skriv(root+"/selfhost/vm.no",program("new"))
+    la children = []
+    la checks = 0
+    prøv {
+        la i = 0
+        mens i < 2 {
+            la env = {"NORSCODE_CMD":"run","NORSCODE_FILE":repo+"/tools/fixtures/m2_payload_builder_worker.no","NC_PAYLOAD_BUILD_ROOT":root,"NC_PAYLOAD_BUILD_NATIVE":native,"NORSCODE_VM_FAST":"1"}
+            env["NORSCODE_ROOT"] = repo
+            env["NORSCODE_VM_CAPABILITIES"] = "env.read,env.write,process.exec,disk.read,disk.write"
+            env["NORSCODE_VM_TARGET_CAPABILITIES"] = env["NORSCODE_VM_CAPABILITIES"]
+            env["NORSCODE_VM_DISK_ROOT"] = repo+",.,/tmp,/private/tmp"
+            env["NORSCODE_VM_TARGET_DISK_ROOT"] = env["NORSCODE_VM_DISK_ROOT"]
+            la req = abi.async_spawn_request(native,[],repo,"",30000,1048576)
+            abi.sett_environment(req,env) abi.sett_sandbox(req,"none",8589934592,128,sann)
+            la child = builtin.process_operation(req) assert_eq(child["status"],"kjorer")
+            legg_til(children,child) i = i+1
+        }
+        la deadline = builtin.tid_ms()+15000
+        mens lengde(ready_files(root)) < 2 og builtin.tid_ms() < deadline {
+            assert_eq(fil_les(target),old)
+            checks = checks+1 builtin.vent.sov(10)
+        }
+        la ready = ready_files(root) assert_eq(lengde(ready),2)
+        // Both real normalizer children are paused with partial PRIVATE files.
+        for name i ready { assert_eq(fil_les(fil_les(root+"/"+name)),"partial") }
+        assert_eq(fil_les(target),old) assert_eq(fil_les(target+".srchash"),old_marker)
+        assert_eq(payload.sikre_vurdering(root,"vm",sann)[0],"ok")
+        fil_skriv(root+"/release","publish")
+        la publishing = sann
+        la publish_checks = 0
+        la publish_deadline = builtin.tid_ms()+10000
+        mens publishing og builtin.tid_ms() < publish_deadline {
+            la data = fil_les(target)
+            assert_eq(payload.payload_rolle_feil(data,"vm"),"")
+            la decision = payload.sikre_vurdering(root,"vm",sann)
+            assert(decision[0] == "ok" eller decision[0] == "generer")
+            publish_checks = publish_checks+1
+            publishing = usann
+            for child i children {
+                la state = builtin.process_operation(abi.async_operation("poll",tekst(child["handle"])))
+                hvis state["status"] == "kjorer" { publishing = sann }
+            }
+            hvis publishing { builtin.vent.sov(2) }
+        }
+        assert(ikkje publishing)
+        la done = []
+        for child i children {
+            la result = runner.vent_native_async(child,30000)
+            legg_til(done,result)
+        }
+        la n = 0
+        for result i done {
+            fil_skriv(out+"/writer-"+tekst(n)+".stdout",result[1]) fil_skriv(out+"/writer-"+tekst(n)+".stderr",result[2])
+            fil_skriv(out+"/writer-"+tekst(n)+".process.json",result[3])
+            assert_eq(result[0],"0") n = n+1
+        }
+        assert(fil_les(target) != old)
+        assert(payload.er_oppdatert(root,"vm",payload.kjeldehash(root,"vm")))
+        assert_eq(payload.sikre_vurdering(root,"vm",sann)[0],"ok")
+        // Kill one child at the exact payload/marker boundary; no grandchildren.
+        la crash_stage = root+"/bootstrap/precompiled/crash-stage"
+        assert(filops.lag_katalogar(crash_stage))
+        la changed = builtin.json_parse_raw(fil_les(target)) changed["crash_probe"] = "new-generation"
+        fil_skriv(crash_stage+"/input.json",builtin.json_stringify(changed))
+        la crash_env = runner.runtime_miljø(repo)
+        crash_env["NORSCODE_CMD"] = "run" crash_env["NORSCODE_FILE"] = repo+"/tools/fixtures/m2_payload_interrupted_writer.no"
+        crash_env["NC_PAYLOAD_BUILD_ROOT"] = root
+        crash_env["NORSCODE_VM_CAPABILITIES"] = "env.read,env.write,process.exec,disk.read,disk.write"
+        crash_env["NORSCODE_VM_TARGET_CAPABILITIES"] = crash_env["NORSCODE_VM_CAPABILITIES"]
+        crash_env["NORSCODE_VM_TARGET_DISK_ROOT"] = crash_env["NORSCODE_VM_DISK_ROOT"]
+        la crash_req = abi.async_spawn_request(native,[],repo,"",30000,1048576)
+        abi.sett_environment(crash_req,crash_env) abi.sett_sandbox(crash_req,"none",8589934592,128,sann)
+        la crash_child = builtin.process_operation(crash_req) assert_eq(crash_child["status"],"kjorer")
+        legg_til(children,crash_child)
+        la crash_deadline = builtin.tid_ms()+10000
+        mens ikkje fil_finnes(root+"/crash-ready") og builtin.tid_ms() < crash_deadline { builtin.vent.sov(5) }
+        assert(fil_finnes(root+"/crash-ready"))
+        builtin.process_operation(abi.async_signal_request(tekst(crash_child["handle"]),15))
+        la crashed = runner.vent_native_async(crash_child,30000)
+        fil_skriv(out+"/crash.process.json",crashed[3]) assert_eq(crashed[0],"143")
+        assert_eq(payload.sikre_vurdering(root,"vm",sann)[0],"generer")
+        assert_eq(payload.sikre_vurdering(root,"vm",usann)[0],"generer")
+        fil_skriv(crash_stage+"/input.json",builtin.json_stringify(changed))
+        assert(payload.publiser_staging(root,"vm",crash_stage+"/input.json",crash_stage+"/marker",payload.kjeldehash(root,"vm"),native))
+        assert_eq(payload.sikre_vurdering(root,"vm",sann)[0],"ok")
+        // Mutate source while a real compiler result is paused in normalization.
+        la retained = fil_les(target) la retained_marker = fil_les(target+".srchash")
+        for name i ready_files(root) { filops.slett_fil(root+"/"+name) }
+        filops.slett_fil(root+"/release")
+        la drift_env = crash_env
+        drift_env["NORSCODE_FILE"] = repo+"/tools/fixtures/m2_payload_builder_worker.no"
+        drift_env["NC_PAYLOAD_BUILD_NATIVE"] = native
+        la drift_req = abi.async_spawn_request(native,[],repo,"",30000,1048576)
+        abi.sett_environment(drift_req,drift_env) abi.sett_sandbox(drift_req,"none",8589934592,128,sann)
+        la drift_child = builtin.process_operation(drift_req) assert_eq(drift_child["status"],"kjorer")
+        legg_til(children,drift_child)
+        la drift_deadline = builtin.tid_ms()+10000
+        mens lengde(ready_files(root)) < 1 og builtin.tid_ms() < drift_deadline { builtin.vent.sov(5) }
+        assert_eq(lengde(ready_files(root)),1)
+        fil_skriv(root+"/selfhost/vm.no",program("changed-after-compile"))
+        fil_skriv(root+"/release","drift")
+        la drift_result = runner.vent_native_async(drift_child,30000)
+        fil_skriv(out+"/drift.stdout",drift_result[1]) fil_skriv(out+"/drift.process.json",drift_result[3])
+        assert_eq(drift_result[0],"1")
+        assert(builtin.contains(drift_result[1],"kjeldene endra seg under payload-bygg"))
+        assert_eq(fil_les(target),retained) assert_eq(fil_les(target+".srchash"),retained_marker)
+        assert_eq(payload.sikre_vurdering(root,"vm",usann)[0],"generer")
+        fil_skriv(root+"/selfhost/vm.no",program("new"))
+        fil_skriv(out+"/verdict.json",builtin.json_stringify({"accepted":sann,"writers":2,"source_drift_rejected":sann,"partial_private_files":2,"interrupted_writer_exit":143,"incomplete_pair_rejected":sann,"repair_accepted":sann,"reader_checks":checks,"publish_reader_checks":publish_checks,"final_payload_sha256":payload.hash_fil(target)}))
+    } endeleg {
+        fil_skriv(root+"/release","cleanup")
+        la cleanup_index = 0
+        for child i children {
+            prøv {
+                la rest = builtin.process_operation(abi.async_operation("read",tekst(child["handle"])))
+                la closed = builtin.process_operation(abi.async_operation("close",tekst(child["handle"])))
+                fil_skriv(out+"/cleanup-"+tekst(cleanup_index)+".json",builtin.json_stringify({"read":rest,"close":closed}))
+            } fang (e) {}
+            cleanup_index = cleanup_index+1
+        }
+    }
+    skriv("Payload publication: "+out+"\n") returner 0
+}

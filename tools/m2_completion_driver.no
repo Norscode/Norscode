@@ -1,0 +1,114 @@
+// Run local completion gates in dependency order. Never promote a seed.
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+funksjon step(root: tekst, out: tekst, id: tekst, tool: tekst, env, timeout: heiltall) {
+    fil_append(out+"/progress.tsv",id+"\trunning\n")
+    skriv("[completion] "+id+" running\n")
+    la host = root+"/bin/nc"
+    hvis finnes_nøkkel(env,"NC_COMPLETION_HOST") og env["NC_COMPLETION_HOST"] != "" {
+        host = tekst(env["NC_COMPLETION_HOST"])
+        assert(builtin.starts_with(host,"/") og fil_finnes(host))
+    }
+    fil_skriv(out+"/"+id+".host.json",builtin.json_stringify({"path":host,"sha256":builtin.sha256_bytes(builtin.fil_les_binær(host))}))
+    la result = process.køyr_med_grenser(host,["run",tool],root,env,timeout,12884901888,1024)
+    fil_skriv(out+"/"+id+".stdout",tekst(result["stdout"]))
+    fil_skriv(out+"/"+id+".stderr",tekst(result["stderr"]))
+    fil_skriv(out+"/"+id+".process.json",builtin.json_stringify({"status":result["status"],"exit_code":result["exit_code"],"wall_ms":process.veggtid_ms(result),"peak_memory_bytes":process.minnetopp_bytes(result)}))
+    fil_append(out+"/progress.tsv",id+"\t"+tekst(result["status"])+":"+tekst(result["exit_code"])+"\n")
+    hvis ikkje process.ok(result) eller tekst(result["stderr"]) != "" {
+        fil_skriv(out+"/verdict.json",builtin.json_stringify({"local_suites_accepted":usann,"failed_stage":id,"m2_complete":usann}))
+        kast "completion gate failed: "+id+"; raw evidence: "+out
+    }
+    returner result
+}
+funksjon output_path(root: tekst, stdout: tekst, prefix: tekst) -> tekst {
+    la found = ""
+    for line i builtin.split(stdout,"\n") {
+        hvis builtin.starts_with(line,prefix) {
+            assert_eq(found,"")
+            found = builtin.slice(line,lengde(prefix),lengde(line))
+        }
+    }
+    la suffix = builtin.index_of(found," target=")
+    hvis suffix >= 0 { found = builtin.slice(found,0,suffix) }
+    suffix = builtin.index_of(found," VM_HOSTED=")
+    hvis suffix >= 0 { found = builtin.slice(found,0,suffix) }
+    assert(builtin.starts_with(found,root+"/build/m2/"))
+    returner found
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la manifest = miljo_hent("NC_COMPLETION_CODEGEN")
+    hvis ikkje builtin.starts_with(manifest,"/") eller ikkje fil_finnes(manifest) { kast "NC_COMPLETION_CODEGEN requires an existing absolute qualified manifest" }
+    la temp = fs.native_tempområde(root+"/build/m2","completion-") assert_eq(temp["status"],"created")
+    la out = root+"/build/m2/"+temp["relative"]
+    skriv("completion evidence: "+out+"\n")
+    fil_skriv(out+"/progress.tsv","stage\tstatus\n")
+    fil_skriv(out+"/verdict.json",builtin.json_stringify({"local_suites_accepted":usann,"failed_stage":"incomplete","m2_complete":usann}))
+    fil_skriv(out+"/driver.sha256",builtin.sha256_bytes(builtin.fil_les_binær(root+"/tools/m2_completion_driver.no")))
+    fil_skriv(out+"/codegen-qualified.json",fil_les(manifest))
+    la env = {"NORSCODE_ROOT":root,"NORSCODE_CMD":"","NORSCODE_FILE":"","NORSCODE_CODEGEN_MANIFEST":manifest,
+        "NORSCODE_VM_HOSTED":"0","NORSCODE_NCB_BINARY":"0","NORSCODE_GC_ALLOC":"1","NORSCODE_VM_FAST":"1","NORSCODE_ENABLE_EXEC_PROSESS":"1","NC_TEST_CACHE":"0"}
+    env["NC_CLI_BOOTSTRAP_CODEGEN"] = ""
+    la bootstrap_host = miljo_hent("NC_COMPLETION_BOOTSTRAP_HOST")
+    hvis bootstrap_host == "" { bootstrap_host = root+"/bin/nc" }
+    assert(builtin.starts_with(bootstrap_host,"/") og fil_finnes(bootstrap_host))
+    env["NC_COMPLETION_HOST"] = bootstrap_host
+    env["NC_CLI_BOOTSTRAP_HOST"] = bootstrap_host
+    env["NORSCODE_VM_MAX_TAIL_CALLS"] = ""
+    env["NORSCODE_VM_MAX_FRAMES"] = ""
+    env["NORSCODE_M2_TEST_TIMEOUT_SECONDS"] = ""
+    env["NORSCODE_M2_TIMEOUT_MS"] = ""
+    la built = step(root,out,"cli-build","tools/m2_cli_candidate.no",env,6000000)
+    la candidate_dir = output_path(root,tekst(built["stdout"]),"CLI-kandidat: ")
+    la candidate = candidate_dir+"/nc" assert(fil_finnes(candidate))
+    fil_skriv(out+"/candidate.tsv","path\t"+candidate+"\nsha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(candidate))+"\n")
+    env["NC_CLI_CANDIDATE"] = candidate
+    env["NORSCODE_M2_CLI"] = candidate
+    env["NC_NATIVE"] = candidate
+    env["NORSCODE_M2_NATIVE_AREA"] = ""
+    env["NORSCODE_M2_AREA"] = ""
+    env["NORSCODE_M2_RUNTIME_AREA"] = ""
+    env["NORSCODE_M2_BUILD_FRONT"] = "embedded-cli"
+    step(root,out,"cli-smoke","tools/m2_cli_candidate_check.no",env,1800000)
+    step(root,out,"cli-loader","tools/m2_cli_loader_check.no",env,1800000)
+    env["NC_TEST_VM_FAST"] = "1"
+    step(root,out,"embedded-stack-fast","tools/m2_embedded_stack_gate.no",env,900000)
+    env["NC_TEST_VM_FAST"] = "0"
+    step(root,out,"embedded-stack-shadow","tools/m2_embedded_stack_gate.no",env,1800000)
+    // Gen1 may have been prepared by the old seed; compare source-built Gen2/Gen3.
+    env["NC_CLI_BOOTSTRAP_HOST"] = candidate
+    la second = step(root,out,"cli-generation2","tools/m2_cli_candidate.no",env,6000000)
+    la second_dir = output_path(root,tekst(second["stdout"]),"CLI-kandidat: ")
+    env["NC_CLI_BOOTSTRAP_HOST"] = second_dir+"/nc"
+    la third = step(root,out,"cli-generation3","tools/m2_cli_candidate.no",env,6000000)
+    la third_dir = output_path(root,tekst(third["stdout"]),"CLI-kandidat: ")
+    env["NC_CLI_PREVIOUS_DIR"] = second_dir env["NC_CLI_NEXT_DIR"] = third_dir
+    step(root,out,"cli-fixedpoint","tools/m2_cli_fixedpoint.no",env,900000)
+    env["NC_CLI_CANDIDATE"] = third_dir+"/nc"
+    env["NORSCODE_M2_CLI"] = third_dir+"/nc" env["NC_NATIVE"] = third_dir+"/nc"
+    // Use the verified fixed-point CLI for long-lived gate controllers too.
+    // NC_NATIVE selects test children; it does not replace the controller host.
+    env["NC_COMPLETION_HOST"] = third_dir+"/nc"
+    fil_append(out+"/candidate.tsv","final_path\t"+third_dir+"/nc\nfinal_sha256\t"+builtin.sha256_bytes(builtin.fil_les_binær(third_dir+"/nc"))+"\n")
+    step(root,out,"final-cli-smoke","tools/m2_cli_candidate_check.no",env,1800000)
+    step(root,out,"final-cli-loader","tools/m2_cli_loader_check.no",env,1800000)
+    step(root,out,"binary-buffers","tools/m2_binary_buffer_gate.no",env,900000)
+    step(root,out,"memory-registry","tools/m2_memory_registry_gate.no",env,900000)
+    env["NC_TEST_VM_FAST"] = "1"
+    la native = step(root,out,"native-all","tools/m2_native_gate.no",env,21600000)
+    env["NC_NATIVE_EVIDENCE"] = output_path(root,tekst(native["stdout"]),"M2 native-bevis: ")
+    step(root,out,"native-summary","tools/m2_native_summary.no",env,900000)
+    // Sequential profiles: some legacy fixtures have fixed filenames.
+    la fast = step(root,out,"source-fast","tools/m2_runtime_gate.no",env,21600000)
+    env["NC_RUNTIME_EVIDENCE"] = output_path(root,tekst(fast["stdout"]),"M2-bevis: ")
+    step(root,out,"source-fast-summary","tools/m2_runtime_summary.no",env,900000)
+    env["NC_TEST_VM_FAST"] = "0"
+    la shadow = step(root,out,"source-shadow","tools/m2_runtime_gate.no",env,21600000)
+    env["NC_RUNTIME_EVIDENCE"] = output_path(root,tekst(shadow["stdout"]),"M2-bevis: ")
+    step(root,out,"source-shadow-summary","tools/m2_runtime_summary.no",env,900000)
+    fil_skriv(out+"/verdict.json",builtin.json_stringify({"local_suites_accepted":sann,"failed_stage":"","m2_complete":usann,
+        "scope":"local gates only; platform, security and durability closure still required"}))
+    skriv("Local gates accepted; M2 closure remains a separate decision: "+out+"\n")
+    returner 0
+}

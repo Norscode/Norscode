@@ -6,8 +6,14 @@ funksjon _gyldig(s: ordbok_tekst) -> bool {
     returner har_nokkel(s, "aktiv") og har_nokkel(s, "_neste_id")
 }
 
+funksjon _open(s: ordbok_tekst) -> bool {
+    hvis ikkje _gyldig(s) { returner usann }
+    returner ikkje har_nokkel(s, "_stengt") eller s["_stengt"] != "sann"
+}
+
 funksjon ny() -> ordbok_tekst {
     la s: ordbok_tekst = {}
+    s["_stengt"] = "usann"
     s["aktiv"] = "sann"
     s["_neste_id"] = "0"
     s["_neste_future_id"] = "0"
@@ -45,7 +51,7 @@ funksjon enter(s: ordbok_tekst, delay_ms: heltall, prioritet: heltall,
 
 funksjon enterabs(s: ordbok_tekst, tid_ms: heltall, prioritet: heltall,
                   fn_namn: tekst, args: ordbok_tekst) -> tekst {
-    hvis ikkje _gyldig(s) eller fn_namn == "" { returner "" }
+    hvis ikkje _open(s) eller fn_namn == "" { returner "" }
     la id = _ny_id(s)
     s[_event_nokkel(id)] = "aktiv"
     s[_felt_nokkel(id, "tid")] = tekst_fra_heltall(tid_ms)
@@ -169,8 +175,9 @@ funksjon _kall_trygt(fn_namn: tekst, args: ordbok_tekst) -> ordbok_tekst {
 funksjon _koyr_event(s: ordbok_tekst, event: ordbok_tekst) -> bool {
     la id = event["id"]
     hvis ikkje har_nokkel(s, _event_nokkel(id)) { returner usann }
-    la svar = _kall_trygt(event["fn"], event["args"])
     hvis ikkje cancel(s, id) { returner usann }
+    hvis event["future"] != "" { future_kjorer(s, event["future"]) }
+    la svar = _kall_trygt(event["fn"], event["args"])
     hvis event["future"] != "" {
         hvis svar["status"] == "ferdig" { future_fullfor(s, event["future"], svar["resultat"]) }
         ellers { future_avvis(s, event["future"], svar["feil"]) }
@@ -213,8 +220,30 @@ funksjon stopp(s: ordbok_tekst) -> bool {
     returner sann
 }
 
-funksjon start(s: ordbok_tekst) -> bool {
+// Permanent stenging. stopp/start er framleis berre pause/gjenopptaking.
+funksjon shutdown(s: ordbok_tekst) -> bool {
     hvis ikkje _gyldig(s) { returner usann }
+    hvis ikkje _open(s) { returner sann }
+    s["_stengt"] = "sann"
+    s["aktiv"] = "usann"
+    la ks = nøkler(s)
+    for k i ks {
+        hvis tekst_starter_med(k,"future:") {
+            la id = builtin.slice(k,7,lengde(k))
+            hvis future_status(s,id) == "kjorer" { future_avvis(s,id,"ShutdownFeil: scheduler stengt") }
+            ellers { future_kanseller(s,id) }
+        }
+    }
+    ks = nøkler(s)
+    for k i ks {
+        hvis _er_event_nokkel(k) { cancel(s,builtin.slice(k,6,lengde(k))) }
+        hvis _er_io_nokkel(k) { io_kanseller(s,builtin.slice(k,3,lengde(k)),"shutdown") }
+    }
+    returner sann
+}
+
+funksjon start(s: ordbok_tekst) -> bool {
+    hvis ikkje _open(s) { returner usann }
     s["aktiv"] = "sann"
     returner sann
 }
@@ -282,7 +311,7 @@ funksjon _future_synkroniser(s: ordbok_tekst, id: tekst) -> bool {
 }
 
 funksjon future_ny(s: ordbok_tekst) -> tekst {
-    hvis ikkje _gyldig(s) { returner "" }
+    hvis ikkje _open(s) { returner "" }
     la n = heltall_fra_tekst(s["_neste_future_id"]) + 1
     s["_neste_future_id"] = tekst_fra_heltall(n)
     la id = "future_" + tekst_fra_heltall(n)
@@ -386,6 +415,8 @@ funksjon opprett_oppgave(s: ordbok_tekst, delay_ms: heltall, prioritet: heltall,
 funksjon vent_future(s: ordbok_tekst, id: tekst, timeout_ms: heltall) {
     la start_tid = _no_ms()
     mens ikkje future_er_ferdig(s, id) {
+        # Ukjende futures kan ikkje fullførast eller avvisast ved timeout.
+        hvis ikkje future_finnes(s, id) { returner "" }
         run_ferdig(s)
         hvis timeout_ms >= 0 og _no_ms() - start_tid >= timeout_ms {
             future_avvis(s, id, "timeout")
@@ -427,7 +458,7 @@ funksjon io_registrer(s: ordbok_tekst, kind: tekst, poll_fn: tekst,
 funksjon io_registrer_med_cleanup(s: ordbok_tekst, kind: tekst, poll_fn: tekst,
                                   args: ordbok_tekst, timeout_ms: heiltall,
                                   cleanup_fn: tekst, cleanup_args: ordbok_tekst) -> tekst {
-    hvis ikkje _gyldig(s) eller poll_fn == "" { returner "" }
+    hvis ikkje _open(s) eller poll_fn == "" { returner "" }
     la n = heltall_fra_tekst(s["_neste_io_id"]) + 1
     s["_neste_io_id"] = tekst_fra_heltall(n)
     la id = "io_" + tekst_fra_heltall(n)
@@ -448,8 +479,10 @@ funksjon io_registrer_med_cleanup(s: ordbok_tekst, kind: tekst, poll_fn: tekst,
 funksjon _io_cleanup(s: ordbok_tekst, id: tekst, reason: tekst) -> bool {
     hvis ikkje har_nokkel(s, _io_nokkel(id)) { returner usann }
     la cleanup_fn = s[_io_felt(id, "cleanup_fn")]
-    hvis cleanup_fn == "" { returner sann }
     la cleanup_args = s[_io_felt(id, "cleanup_args")]
+    // Ta registreringa ut før brukarcallbacken kan gå inn i scheduleren att.
+    io_fjern(s, id)
+    hvis cleanup_fn == "" { returner sann }
     cleanup_args["cleanup_reason"] = reason
     prøv {
         builtin.ncb_call_fn(cleanup_fn, cleanup_args)
@@ -461,7 +494,7 @@ funksjon _io_cleanup(s: ordbok_tekst, id: tekst, reason: tekst) -> bool {
 funksjon io_kanseller(s: ordbok_tekst, id: tekst, reason: tekst) -> bool {
     hvis ikkje har_nokkel(s, _io_nokkel(id)) { returner usann }
     _io_cleanup(s, id, reason)
-    returner io_fjern(s, id)
+    returner sann
 }
 
 funksjon io_fjern(s: ordbok_tekst, id: tekst) -> bool {
@@ -495,12 +528,14 @@ funksjon _io_poll_batch(s: ordbok_tekst, ks: liste_tekst) -> heiltall {
         la k = ks[i]
         hvis _er_io_nokkel(k) {
             la id = builtin.slice(k, 3, lengde(k))
-            s[_io_felt(id, "batch_ready")] = "-1"
-            la events = _io_native_events(s[_io_felt(id, "kind")])
-            la args = s[_io_felt(id, "args")]
-            hvis events > 0 og har_nokkel(args, "handle") og har_nokkel(args["handle"], "handle") {
-                legg_til(ids, id)
-                legg_til(items, {"handle": args["handle"]["handle"], "events": tekst_fra_heiltall(events)})
+            hvis ikkje future_er_ferdig(s, s[_io_felt(id, "future")]) {
+                s[_io_felt(id, "batch_ready")] = "-1"
+                la events = _io_native_events(s[_io_felt(id, "kind")])
+                la args = s[_io_felt(id, "args")]
+                hvis events > 0 og har_nokkel(args, "handle") og har_nokkel(args["handle"], "handle") {
+                    legg_til(ids, id)
+                    legg_til(items, {"handle": args["handle"]["handle"], "events": tekst_fra_heiltall(events)})
+                }
             }
         }
         i = i + 1
@@ -527,18 +562,33 @@ funksjon _io_poll_batch(s: ordbok_tekst, ks: liste_tekst) -> heiltall {
 
 funksjon _io_poll_ein(s: ordbok_tekst, id: tekst) -> bool {
     hvis ikkje har_nokkel(s, _io_nokkel(id)) { returner usann }
+    hvis s[_io_nokkel(id)] != "aktiv" { returner usann }
     la future_id = s[_io_felt(id, "future")]
-    hvis future_er_ferdig(s, future_id) { io_fjern(s, id)  returner sann }
+    hvis future_er_ferdig(s, future_id) {
+        la status = future_status(s, future_id)
+        hvis status == "feil" eller status == "kansellert" { _io_cleanup(s, id, status) }
+        ellers { io_fjern(s, id) }
+        returner sann
+    }
     la timeout_ms = heltall_fra_tekst(s[_io_felt(id, "timeout_ms")])
     hvis timeout_ms >= 0 og _no_ms() - heltall_fra_tekst(s[_io_felt(id, "start_ms")]) >= timeout_ms {
-        _io_cleanup(s, id, "timeout")
         future_avvis(s, future_id, "TimeoutFeil: I/O " + s[_io_felt(id, "kind")])
+        _io_cleanup(s, id, "timeout")
         io_fjern(s, id)
         returner sann
     }
     hvis s[_io_felt(id, "batch_ready")] == "0" { returner usann }
+    s[_io_nokkel(id)] = "polling"
     prøv {
         la svar = builtin.ncb_call_fn(s[_io_felt(id, "poll_fn")], s[_io_felt(id, "args")])
+        hvis ikkje har_nokkel(s, _io_nokkel(id)) { returner sann }
+        # Callbacken kan ha avslutta futuren før han returnerer poll-svaret.
+        hvis future_er_ferdig(s, future_id) {
+            la status = future_status(s, future_id)
+            hvis status == "feil" eller status == "kansellert" { _io_cleanup(s, id, status) }
+            ellers { io_fjern(s, id) }
+            returner sann
+        }
         hvis svar["status"] == "ferdig" eller svar["status"] == "klar" {
             future_fullfor(s, future_id, svar["resultat"])
             io_fjern(s, id)
@@ -546,14 +596,25 @@ funksjon _io_poll_ein(s: ordbok_tekst, id: tekst) -> bool {
         }
         hvis svar["status"] == "feil" {
             future_avvis(s, future_id, tekst(svar["feil"]))
+            _io_cleanup(s, id, "feil")
             io_fjern(s, id)
             returner sann
         }
     } fang (e) {
+        # Eit seinare unntak skal ikkje overstyre fullført resultat eller cleanup.
+        hvis ikkje har_nokkel(s, _io_nokkel(id)) { returner sann }
+        hvis future_er_ferdig(s, future_id) {
+            la status = future_status(s, future_id)
+            hvis status == "feil" eller status == "kansellert" { _io_cleanup(s, id, status) }
+            ellers { io_fjern(s, id) }
+            returner sann
+        }
         future_avvis(s, future_id, tekst(e))
+        _io_cleanup(s, id, "feil")
         io_fjern(s, id)
         returner sann
     }
+    hvis har_nokkel(s, _io_nokkel(id)) { s[_io_nokkel(id)] = "aktiv" }
     returner usann
 }
 

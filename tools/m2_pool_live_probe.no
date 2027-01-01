@@ -1,0 +1,70 @@
+bruk selfhost.native_execution.arm64_pool_transport som transport
+bruk selfhost.native_execution.arm64_worker_mailbox som mailbox
+bruk selfhost.native_execution.arm64_worker_callback som worker
+bruk selfhost.native_execution.arm64_worker_task som wire
+bruk selfhost.native_execution.worker_dispatch_binding som dispatch
+bruk selfhost.native_execution.worker_task_binding som boundary
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk tools.m2_pool_live_main som main
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+funksjon start() -> heiltall {
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { returner 2 }
+    hvis miljo_hent("NORSCODE_GC_ALLOC") != "1" { returner 2 }
+    la root = tekst(info["cwd"])
+    fs.native_lag_mappe(root,"build/m2")
+    la temp = fs.native_tempområde(root+"/build/m2","pool-live-")
+    hvis temp["status"] != "created" { returner 2 }
+    la out = root+"/build/m2/"+temp["relative"]
+    skriv("pool-live-bevis: "+out+"\n")
+    for name i ["m2_pool_live","m2_worker_dispatch_boundary","m2_worker_task_boundary"] {
+        la r = process.køyr(root+"/bin/nc",["compile","tools/fixtures/"+name+".no","-o",out+"/"+name+".ncb.json"],root,{"NORSCODE_NCB_BINARY":"0"},30000)
+        fil_skriv(out+"/"+name+".compile.stdout",tekst(r["stdout"])) fil_skriv(out+"/"+name+".compile.stderr",tekst(r["stderr"]))
+        hvis ikkje process.ok(r) { process.skriv_resultat(r) returner 1 }
+    }
+    la ncb = builtin.json_parse_raw(fil_les(out+"/m2_pool_live.ncb.json"))
+    la dt = builtin.json_parse_raw(fil_les(out+"/m2_worker_dispatch_boundary.ncb.json"))
+    la ct = builtin.json_parse_raw(fil_les(out+"/m2_worker_task_boundary.ncb.json"))
+    la work_ncb = dispatch.bind(ncb,dt,["__main__.alpha","__main__.beta"])
+    la compiled = codegen.ncval_compile_worker(work_ncb,dispatch.BOUNDARY())
+    hvis compiled["ok"] != "sann" { kast tekst(compiled["error"]) }
+    compiled["task_boundary"] = wire.BOUNDARY_ABI()
+    la first = mailbox.program(worker.program_task(828928688128,compiled))
+    la second = mailbox.program(worker.program_task(833223655424,compiled))
+    la owner_ncb = boundary.bind(ncb,ct,"__main__.live")
+    la owner = transport.compile(owner_ncb,boundary.BOUNDARY())
+    owner["task_boundary"] = wire.BOUNDARY_ABI()
+    la coordinator = worker.program_task(837518622720,owner)
+    skriv("[pool live] image sizes="+tekst(lengde(first))+","+tekst(lengde(second))+","+tekst(lengde(coordinator))+"\n")
+    builtin.fil_skriv_binær(out+"/worker0.image",first)
+    builtin.fil_skriv_binær(out+"/worker1.image",second)
+    builtin.fil_skriv_binær(out+"/coordinator.image",coordinator)
+    fil_skriv(out+"/hashes.tsv","path\tsha256\n")
+    for path i ["dist/norscode_native","std/runtime/worker_pool_state.no","std/runtime/worker_pool_registry.no","std/runtime/worker_pool_driver.no","std/runtime/worker_pool_os.no","selfhost/native_execution/arm64_pool_transport.no","selfhost/native_execution/arm64_worker_mailbox.no","selfhost/native_execution/arm64_worker_callback.no","selfhost/native_execution/macho_arm64_codegen.no","selfhost/native_execution/arm64_gc.no","tools/m2_pool_live_main.no","tools/m2_pool_live_probe.no","tools/fixtures/m2_pool_live.no","tools/fixtures/m2_worker_dispatch_boundary.no","tools/fixtures/m2_worker_task_boundary.no","tools/fixtures/m2_worker_task.no","tools/m2_pthread_probe.no","selfhost/native_execution/worker_dispatch_binding.no","selfhost/native_execution/worker_task_binding.no","selfhost/native_execution/macho_arm64_imports.no"] {
+        fil_append(out+"/hashes.tsv",path+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(root+"/"+path))+"\n")
+    }
+    fil_skriv(out+"/manifest.tsv","schema\tnorscode-pool-live-v1\ntarget\tmacos-arm64\nworkers\t2; private heaps\ncoordinator\tcompiled Norscode; separate private heap\ntransport\tNCWV v2; release/acquire generations; real create/join\nstatus\texplicit AOT binding; builtin.thread_pool unchanged\n")
+    fil_skriv(out+"/results.tsv","case\tstatus\texit\taccepted\n")
+    la failures = 0
+    for mode i [0,1,2,3] {
+        la name = hvis mode == 0 da "live" ellers (hvis mode == 1 da "startup-failure" ellers (hvis mode == 2 da "clock-vectors" ellers "owner-retirement"))
+        skriv("[pool live] build "+name+"\n")
+        la path = out+"/"+name
+        la image = main.program_mode(first,second,coordinator,mode,work_ncb["worker_registry"])
+        skriv("[pool live] image bytes="+tekst(lengde(image))+"; sign\n")
+        macho.skriv_program(path,image,["_pthread_create","_pthread_join","_pthread_self","_clock_gettime_nsec_np"])
+        skriv("[pool live] run "+name+"\n")
+        fil_append(out+"/hashes.tsv",path+"\t"+builtin.sha256_bytes(builtin.fil_les_binær(path))+"\n")
+        la r = process.køyr(path,[],root,{},30000)
+        fil_skriv(path+".stdout",tekst(r["stdout"])) fil_skriv(path+".stderr",tekst(r["stderr"]))
+        la expected = hvis mode == 0 da "Norscode live pool driver OK\n" ellers (hvis mode == 1 da "Norscode pool startup cleanup OK\n" ellers (hvis mode == 2 da "Norscode pool clock vectors OK\n" ellers "Norscode pool owner retirement OK\n"))
+        la ok = r["status"] == "ferdig" og tekst(r["exit_code"]) == "42" og tekst(r["stdout"]) == expected og tekst(r["stderr"]) == ""
+        fil_append(out+"/results.tsv",name+"\t"+tekst(r["status"])+"\t"+tekst(r["exit_code"])+"\t"+tekst(ok)+"\n")
+        skriv("[pool live] "+name+" exit="+tekst(r["exit_code"])+" accepted="+tekst(ok)+"\n")
+        hvis ikkje ok { failures = failures+1 process.skriv_resultat(r) }
+    }
+    hvis failures > 0 { returner 1 }
+    returner 0
+}

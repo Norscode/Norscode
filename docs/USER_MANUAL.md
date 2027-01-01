@@ -138,6 +138,14 @@ Sjekk nye funksjonar utan C/Python:
 
 `feature-check` er den viktigaste kommandoen når du legg til ny Norscode-funksjonalitet. Han sjekkar aktiv flate og køyrer relevante kontroller utan å bruke gamle C- eller Python-steg.
 
+Vanleg `check` bevarer kompatibilitetskontrollen. Bruk `check --strict fil.no` for streng statisk typesjekk; interne feil i typesjekkaren stoppar kontrollen med diagnostikk. `feature-check fil.no` krev no denne strenge kontrollen for kvar oppgitt fil.
+
+Kvalifisering køyrer testar med `NC_TEST_QUALIFY=1`: tidsavbrot er feil, og hopp utanom eksplisitte lane-filter er feil. Eit godkjent unntak må oppgi både fil og grunn i `NC_TEST_ALLOWED_SKIPS="fil.no=grunn"` (kommaskilt ved fleire). Rapporterte lane-filter betyr at berre eit delutval er køyrt.
+
+`tools/differensial_sele.no` krev lik avslutningskode, stdout, stderr og innhald i lokale resultatfiler mellom VM og AOT. Avvik gir feil som standard. `NORSCODE_DIFF_STRICT=0` er berre ein diagnostisk modus og gir inga kvalifisering.
+
+Runtimearbeidet har separate portar: `./bin/nc run tools/m2_runtime_gate.no` testar utvalde kontraktar i kjelde-VM; `./bin/nc run tools/m2_native_gate.no` byggjer og køyrer nye native kandidatar. Rålogger, hashar og resultat blir lagra i `build/m2/`. Grøn kjeldeport beviser ikkje native parallellitet eller full plattformstøtte; sjå `docs/M2_STATUS.md` for opne blokkerar. Native-porten skal framleis feile når trådpoolen manglar.
+
 `./bin/nc run <fil.no>` køyrer også vanlege `bruk`/`importer`-program med bundla imports. Selfhost-kjerneimportar held fram på normal runtime-veg.
 
 Evaluer eit lite uttrykk direkte, eller start interaktiv REPL utan argument:

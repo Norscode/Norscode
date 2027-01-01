@@ -1,0 +1,77 @@
+// Prosesslokal atomic-v1 over den delte int64-kjernen.
+bruk std.runtime.shared_atomic_core som core
+bruk std.runtime.shared_atomic_os som os
+funksjon abi() { returner "norscode-atomic-v1" }
+funksjon handle(slot, generation) { returner "ncat1:"+tekst(slot)+":"+tekst(generation) }
+funksjon decimal(value, maximum) {
+    hvis builtin.type(value) != "tekst" eller value == "" { returner -1 }
+    la chars = builtin.split(value,"")
+    hvis lengde(chars) > 1 og chars[0] == "0" { returner -1 }
+    la result = 0
+    for ch i chars {
+        la digit = -1 la i = 0
+        for candidate i ["0","1","2","3","4","5","6","7","8","9"] { hvis ch == candidate { digit = i } i = i+1 }
+        hvis digit < 0 { returner -1 }
+        // Kontroller før multiplikasjon; også svært lange fiendtlege handtak er trygge.
+        hvis result > (maximum-digit)/10 { returner -1 }
+        result = result*10+digit
+        hvis result > maximum { returner -1 }
+    }
+    returner result
+}
+funksjon parse_handle(value) {
+    hvis builtin.type(value) != "tekst" { returner null }
+    la parts = builtin.split(value,":")
+    hvis lengde(parts) != 3 eller parts[0] != "ncat1" { returner null }
+    la slot = decimal(parts[1],core.capacity()-1) la generation = decimal(parts[2],core.limit())
+    hvis slot < 0 eller generation < 1 { returner null }
+    returner [slot,generation]
+}
+funksjon valid_order(order) { returner order == "relaxed" eller order == "acquire" eller order == "release" eller order == "acq_rel" eller order == "seq_cst" }
+funksjon orders(operation, order, failure) {
+    hvis ikkje valid_order(order) { returner usann }
+    hvis operation == "load" { returner order == "relaxed" eller order == "acquire" eller order == "seq_cst" }
+    hvis operation == "store" { returner order == "relaxed" eller order == "release" eller order == "seq_cst" }
+    hvis operation != "compare_exchange" { returner sann }
+    hvis failure == "relaxed" { returner sann }
+    hvis failure == "acquire" { returner order == "acquire" eller order == "acq_rel" eller order == "seq_cst" }
+    returner failure == "seq_cst" og order == "seq_cst"
+}
+// Returner status før noko OS-kall. Manglande ABI er kompatibelt med direkte builtin-kall.
+funksjon validate(req) {
+    hvis builtin.type(req) != "ordbok" { returner "invalid_request" }
+    hvis req["abi"] != null og req["abi"] != abi() { returner "invalid_request" }
+    la op = req["operation"]
+    hvis op != "create" og op != "load" og op != "store" og op != "exchange" og op != "fetch_add" og op != "compare_exchange" og op != "fence" og op != "destroy" { returner "unsupported_operation" }
+    la order = req["order"] hvis order == null { order = "seq_cst" }
+    la failure = req["failure_order"] hvis failure == null { failure = "seq_cst" }
+    hvis ikkje orders(op,order,failure) { returner "invalid_order" }
+    hvis op != "create" og op != "fence" og parse_handle(req["handle"]) == null { returner "invalid_handle" }
+    hvis (op == "create" eller op == "store" eller op == "exchange") og builtin.type(req["value"]) != "heltall" { returner "invalid_request" }
+    hvis op == "fetch_add" og builtin.type(req["delta"]) != "heltall" { returner "invalid_request" }
+    hvis op == "compare_exchange" og (builtin.type(req["expected"]) != "heltall" eller builtin.type(req["replacement"]) != "heltall") { returner "invalid_request" }
+    returner "ok"
+}
+funksjon response(status) { returner {"abi":abi(),"status":status,"backend":"norscode-shared-int64"} }
+funksjon request(req) {
+    la status = validate(req) hvis status != "ok" { returner response(status) }
+    la op = req["operation"]
+    hvis op == "fence" {
+        os.lock() prøv { returner response("ok") } endeleg { os.unlock() }
+    }
+    la codes = {"create":0,"load":1,"store":2,"exchange":3,"fetch_add":4,"compare_exchange":5,"destroy":6}
+    la slot = 0 la generation = 0
+    hvis op != "create" { la parsed = parse_handle(req["handle"]) slot = parsed[0] generation = parsed[1] }
+    la value = 0 la expected = 0
+    hvis op == "create" eller op == "store" eller op == "exchange" { value = req["value"] }
+    hvis op == "fetch_add" { value = req["delta"] }
+    hvis op == "compare_exchange" { value = req["replacement"] expected = req["expected"] }
+    la r = core.operate(codes[op],slot,generation,value,expected)
+    la statuses = ["ok","invalid_handle","invalid_request","version_exhausted","ok","arena_full"]
+    la out = response(statuses[r[0]])
+    hvis r[0] == 0 eller r[0] == 4 {
+        out["handle"] = handle(r[5],r[4]) out["observed"] = r[1] out["value"] = r[2] out["version"] = r[3]
+        hvis op == "compare_exchange" { out["success"] = hvis r[0] == 0 da "sann" ellers "usann" }
+    }
+    returner out
+}

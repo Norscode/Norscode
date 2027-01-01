@@ -1,0 +1,96 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.ed25519 som ed
+bruk std.x509_chain som chain
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+funksjon start() -> heiltall {
+    la s = {"rolle":"tenar","fase":"etablert","inbuf":[],"peer_verified":sann}
+    assert_eq(tls.motta_app(s,[23,3])["status"],"ventande")
+    assert_eq(tls.motta_app(s,[3,65,1])["status"],"feil")
+    assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+    skriv("M2 TLS server after Finished bounds OK\n")
+    returner 0
+}
+funksjon setup(root, server_cert, ss, client_cert, cs, mutual: boolsk) -> ordbok {
+    la opts = {"priv":cs,"hostname":"example.test","ca_der":root}
+    hvis mutual { opts["client_cert_der"] = client_cert opts["client_priv_seed"] = cs }
+    la c = tls.ny_klient(opts)
+    la s = tls.ny_tenar({"priv":ss,"cert_der":server_cert,"priv_seed":ss,"require_client_cert":mutual,"client_ca_der":root})
+    la sr = tls.motta(s,tls.start(c)) assert_eq(sr["status"],"ventande")
+    la cr = tls.motta(c,sr["ut"]) assert_eq(cr["status"],"ferdig")
+    returner {"c":c,"s":s,"flight":cr["ut"]}
+}
+funksjon app(c, seq: heiltall, data) -> liste_heiltall {
+    returner rec.krypter_post(c["ck_ap"]["key"],c["ck_ap"]["iv"],seq,23,data)
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la ss: liste_heiltall = [] la cs: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i+1) legg_til(ss,i+33) legg_til(cs,i+65) i = i+1 }
+    la root = ca.cert("Root","Root",ca.ca(-1,sann),[],ed.public_key(r),r)
+    la server_cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la client_cert = ca.cert("Alice","Root",purpose.leaf_extensions(2,sann),[],ed.public_key(cs),r)
+    for mode i [0,1,2,3,4,5,6,7,8,9] {
+        la cert = client_cert
+        hvis mode == 7 {
+            la pad: liste_heiltall = [] i = 0 mens i < 17000 { legg_til(pad,0) i = i+1 }
+            la body = chain._tlv(6,[42,3,4,5]) chain._legg(body,chain._tlv(4,pad))
+            la ext = purpose.leaf_extensions(2,sann) chain._legg(ext,chain._tlv(48,body))
+            cert = ca.cert("Alice","Root",ext,[],ed.public_key(cs),r)
+        }
+        la ctx = setup(root,server_cert,ss,cert,cs,mode != 8)
+        la c = ctx["c"] la s = ctx["s"] la flight = ctx["flight"]
+        la a = app(c,0,[65,0,255]) la b = app(c,1,[66]) la tail = tls._saman(a,b)
+        hvis mode == 1 { tail = tls._slice(a,0,2) }
+        hvis mode == 2 { tail = tls._saman(a,tls._slice(b,0,2)) }
+        hvis mode == 3 { tail = tls._saman(tls.key_update(c,usann),tls.krypter_app(c,[67])) }
+        hvis mode == 4 { b[lengde(b)-1] = b[lengde(b)-1] ^ 1 tail = tls._saman(a,b) }
+        hvis mode == 5 { tail = rec.krypter_post(c["ck_hs"]["key"],c["ck_hs"]["iv"],1,22,[20,0,0,0]) }
+        hvis mode == 6 {
+            la records = tls._split_records(flight)["records"] assert_eq(lengde(records),1)
+            la dec = rec.dekrypter_post(c["ck_hs"]["key"],c["ck_hs"]["iv"],0,records[0])
+            dec["plaintext"][lengde(dec["plaintext"])-1] = dec["plaintext"][lengde(dec["plaintext"])-1] ^ 1
+            flight = rec.krypter_post(c["ck_hs"]["key"],c["ck_hs"]["iv"],0,22,dec["plaintext"])
+        }
+        hvis mode == 7 { assert_eq(lengde(tls._split_records(flight)["records"]),2) }
+        hvis mode == 9 { tail = b }
+        la received = tls.motta(s,tls._saman(flight,tail))
+        hvis mode == 6 {
+            assert_eq(received["status"],"feil") assert(ikkje s["peer_verified"])
+            assert_eq(lengde(s["inbuf"]),0) assert_eq(lengde(tls.motta_app(s,[])["meldingar"]),0)
+        } ellers {
+            assert_eq(received["status"],"ferdig") assert_eq(lengde(s["inbuf"]),lengde(tail))
+            hvis mode != 8 { assert(s["peer_verified"]) } ellers { assert(ikkje s["peer_verified"]) }
+            la result = tls.motta_app(s,[])
+            hvis mode == 4 eller mode == 5 eller mode == 9 {
+                assert_eq(result["status"],"feil") assert_eq(lengde(result["meldingar"]),0)
+                assert_eq(s["fase"],"feil") assert(ikkje s["peer_verified"])
+                assert_eq(tls.motta_app(s,[])["status"],"feil")
+            } ellers {
+                hvis mode == 1 {
+                    assert_eq(result["status"],"ventande") result = tls.motta_app(s,tls._slice(a,2,lengde(a)))
+                    assert_eq(result["meldingar"][0]["plaintext"][2],255)
+                } ellers hvis mode == 2 {
+                    assert_eq(lengde(result["meldingar"]),1) assert_eq(lengde(s["inbuf"]),2)
+                    assert_eq(result["meldingar"][0]["plaintext"][0],65)
+                    result = tls.motta_app(s,tls._slice(b,2,lengde(b)))
+                    assert_eq(result["meldingar"][0]["plaintext"][0],66)
+                } ellers hvis mode == 3 {
+                    assert_eq(lengde(result["meldingar"]),1) assert_eq(result["meldingar"][0]["plaintext"][0],67)
+                    assert_eq(s["seq_r"],1)
+                } ellers {
+                    assert_eq(lengde(result["meldingar"]),2)
+                    assert_eq(result["meldingar"][0]["plaintext"][2],255) assert_eq(result["meldingar"][1]["plaintext"][0],66)
+                    assert_eq(s["seq_r"],2)
+                }
+                assert_eq(result["status"],"ok") assert_eq(lengde(s["inbuf"]),0)
+                assert_eq(tls.motta_app(s,[])["status"],"ventande")
+                c["seq_w"] = s["seq_r"]
+                assert_eq(tls.motta_app(s,tls.krypter_app(c,[70]))["meldingar"][0]["plaintext"][0],70)
+                assert_eq(tls.dekrypter_app(c,tls.krypter_app(s,[71]))["plaintext"][0],71)
+            }
+        }
+    }
+    skriv("M2 TLS server preserved after Finished records OK\n")
+    returner 0
+}

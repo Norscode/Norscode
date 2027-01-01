@@ -1,0 +1,62 @@
+// Bounded comparison of a retained pure-lane input with an explicit embedded VM.
+// This does not replay the nested source route or qualify the original failure.
+bruk tools.nc_test som runner
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+funksjon kontroller_input(manifest) -> bool {
+    hvis manifest["schema"] != "norscode-pure-failure-v1" eller manifest["stage"] != "run" { returner usann }
+    hvis ikkje manifest["input_saved"] { returner usann }
+    la input = tekst(manifest["input_copy"])
+    la expected = tekst(manifest["input_sha256"])
+    hvis ikkje builtin.starts_with(input,"/") eller lengde(expected) != 64 eller ikkje fil_finnes(input) { returner usann }
+    returner builtin.sha256_bytes(builtin.fil_les_binær(input)) == expected
+}
+funksjon effektiv_modus(source: tekst, requested: tekst) -> tekst {
+    hvis runner.treng_vm_bokhald(runner.basename(source)) { returner "0" }
+    returner requested
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la path = miljo_hent("NC_PURE_FAILURE_MANIFEST")
+    la cli = miljo_hent("NC_CLI_CANDIDATE")
+    hvis ikkje builtin.starts_with(path,"/") eller ikkje fil_finnes(path) eller ikkje builtin.starts_with(cli,"/") eller ikkje fil_finnes(cli) {
+        skriv("explicit absolute NC_PURE_FAILURE_MANIFEST and NC_CLI_CANDIDATE required\n") returner 2
+    }
+    la manifest = builtin.json_parse_raw(fil_les(path))
+    hvis ikkje kontroller_input(manifest) { skriv("retained run input missing or hash mismatch\n") returner 2 }
+    la temp = fs.native_tempområde(root+"/build/m2","pure-replay-") assert_eq(temp["status"],"created")
+    la out = root+"/build/m2/"+temp["relative"]
+    la input = out+"/input.ncb.json"
+    fil_skriv(input,fil_les(tekst(manifest["input_copy"])))
+    la input_hash = builtin.sha256_bytes(builtin.fil_les_binær(input))
+    assert_eq(input_hash,tekst(manifest["input_sha256"]))
+    la cli_hash = builtin.sha256_bytes(builtin.fil_les_binær(cli))
+    fil_skriv(out+"/original-manifest.json",builtin.json_stringify(manifest))
+    fil_skriv(out+"/manifest.json",builtin.json_stringify({"schema":"norscode-pure-failure-replay-v1","route":"explicit-candidate-direct-embedded","original_manifest":path,"cli":cli,"cli_sha256":cli_hash,"input_sha256":input_hash,"timeout_ms":30000}))
+    fil_skriv(out+"/results.tsv","requested_vm_fast\teffective_vm_fast\tstatus\texit_code\twall_ms\tpeak_rss_bytes\taccepted\n")
+    skriv("Pure failure comparison: "+out+"\n")
+    la errors = 0
+    for fast i ["0","1"] {
+        la environment = runner.runtime_miljø(root)
+        environment["NORSCODE_CMD"] = "" environment["NORSCODE_FILE"] = ""
+        la effective = effektiv_modus(tekst(manifest["source"]),fast)
+        environment["NORSCODE_VM_HOSTED"] = "0" environment["NORSCODE_VM_FAST"] = effective
+        environment["NORSCODE_VM_GC_THRESHOLD"] = "16"
+        hvis finnes_nøkkel(manifest["config"],"NORSCODE_VM_GC_THRESHOLD") { environment["NORSCODE_VM_GC_THRESHOLD"] = manifest["config"]["NORSCODE_VM_GC_THRESHOLD"] }
+        for key i ["NORSCODE_VM_MAX_TAIL_CALLS","NORSCODE_VM_MAX_FRAMES"] {
+            // Replay inherits no unrelated limits from its own parent.
+            environment[key] = ""
+            hvis finnes_nøkkel(manifest["config"],key) { environment[key] = manifest["config"][key] }
+        }
+        la res = process.køyr_med_grenser(cli,["run-ncb-pure",input],root,environment,30000,8589934592,128)
+        fil_skriv(out+"/fast-"+fast+".stdout",res["stdout"]) fil_skriv(out+"/fast-"+fast+".stderr",res["stderr"])
+        fil_skriv(out+"/fast-"+fast+".process.json",builtin.json_stringify(runner.prosessdetaljar(res,"sync")))
+        la accepted = process.ok(res) og res["stderr"] == ""
+        hvis ikkje accepted { errors = errors+1 }
+        fil_append(out+"/results.tsv",fast+"\t"+effective+"\t"+tekst(res["status"])+"\t"+tekst(res["exit_code"])+"\t"+tekst(process.veggtid_ms(res))+"\t"+tekst(process.minnetopp_bytes(res))+"\t"+tekst(accepted)+"\n")
+    }
+    la stable = builtin.sha256_bytes(builtin.fil_les_binær(cli)) == cli_hash og builtin.sha256_bytes(builtin.fil_les_binær(input)) == input_hash
+    fil_skriv(out+"/verdict.json",builtin.json_stringify({"stable":stable,"failed":errors,"accepted":stable og errors == 0}))
+    hvis ikkje stable eller errors != 0 { returner 1 }
+    returner 0
+}

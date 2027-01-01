@@ -1,18 +1,23 @@
 # x509_chain.no - X.509-kjedevalidering i rein Norscode (RFC 5280) over std.x509.
 # Signaturkjede via Ed25519 (RFC 8410, id-Ed25519 = 1.3.101.112). Metadata (issuer,
 # subject, gyldigheit, SAN, fingerprint) kjem frå den strukturerte std.x509-lesaren.
-# RSA/ECDSA-signaturverifikasjon og CRL/OCSP er dokumenterte oppfølgingspunkt.
+# I tillegg RSA (SHA-256/SHA-384) og ECDSA på P-256/P-384. CRL/OCSP er oppfølgingspunkt.
 bruk std.x509 som x509
+bruk std.x509_ip som ip
 bruk std.ed25519 som eddsa
 bruk std.rsa som rsa
 bruk std.ecdsa_p256 som ecdsa
+bruk std.ecdsa_p384 som ecdsa384
 bruk std.bigint som bn
 bruk std.sha256 som sha
+bruk std.sha512 som sha2
 
 # Signaturalgoritme-OID-ar (hex, uppercase).
 funksjon OID_ED25519() -> tekst { returner "2B6570" }
 funksjon OID_RSA_SHA256() -> tekst { returner "2A864886F70D01010B" }
+funksjon OID_RSA_SHA384() -> tekst { returner "2A864886F70D01010C" }
 funksjon OID_ECDSA_SHA256() -> tekst { returner "2A8648CE3D040302" }
+funksjon OID_ECDSA_SHA384() -> tekst { returner "2A8648CE3D040303" }
 
 # ================= DER-hjelparar =================
 funksjon _legg(dst: liste_heiltall, src: liste_heiltall) {
@@ -104,9 +109,10 @@ funksjon bygg_ed25519_cert(opts: ordbok) -> liste_heiltall {
     _legg(tbs_innhald, _tlv(48, validity))
     _legg(tbs_innhald, _cn_name(opts["subject_cn"]))
     _legg(tbs_innhald, _spki_ed25519(opts["subject_pub"]))
-    hvis lengde(opts["dns"]) > 0 {
-        _legg(tbs_innhald, _tlv(163, _tlv(48, _san_ext(opts["dns"]))))   # [3] EXPLICIT extensions
-    }
+    la extensions: liste_heiltall = []
+    hvis lengde(opts["dns"]) > 0 { _legg(extensions,_san_ext(opts["dns"])) }
+    hvis finnes_nøkkel(opts,"extensions") { _legg(extensions,opts["extensions"]) }
+    hvis lengde(extensions) > 0 { _legg(tbs_innhald,_tlv(163,_tlv(48,extensions))) }
     la tbs = _tlv(48, tbs_innhald)
     la sig = eddsa.sign(opts["issuer_seed"], tbs)
     la cert_innhald: liste_heiltall = []
@@ -118,7 +124,7 @@ funksjon bygg_ed25519_cert(opts: ordbok) -> liste_heiltall {
 
 # ================= DER-uttrekk for validering =================
 funksjon _walk(data: liste_heiltall, pos: heiltall, grense: heiltall) -> ordbok {
-    hvis pos + 2 > grense { returner {"ok": usann} }
+    hvis pos < 0 eller grense < 0 eller grense > lengde(data) eller pos + 2 > grense { returner {"ok": usann} }
     la tag = data[pos]
     la f = data[pos + 1]
     la header = 2
@@ -126,9 +132,14 @@ funksjon _walk(data: liste_heiltall, pos: heiltall, grense: heiltall) -> ordbok 
     hvis f < 128 { n = f }
     ellers {
         la tal = f & 127
-        hvis tal < 1 eller tal > 4 { returner {"ok": usann} }
+        hvis tal < 1 eller tal > 4 eller pos + 2 + tal > grense { returner {"ok": usann} }
+        hvis data[pos+2] == 0 { returner {"ok": usann} }
         la i = 0
-        mens i < tal { n = n * 256 + data[pos + 2 + i] i = i + 1 }
+        mens i < tal {
+            hvis n > 16777215 { returner {"ok": usann} }
+            n = n * 256 + data[pos + 2 + i] i = i + 1
+        }
+        hvis n < 128 { returner {"ok": usann} }
         header = 2 + tal
     }
     la start = pos + header
@@ -137,10 +148,33 @@ funksjon _walk(data: liste_heiltall, pos: heiltall, grense: heiltall) -> ordbok 
 }
 
 # Hent {ok, tbs, sig, sig_alg_oid, spki_pub} frå eit Ed25519-sertifikat (DER).
+# Konservativt sjølvutstedt-unntak: ikkje-tomme Name-TLV-ar må vere byteidentiske.
+# Lik tekstvising av DN er ikkje tilstrekkeleg. Semantisk DN-normalisering gjenstår.
+funksjon _self_issued(der: liste_heiltall, start: heiltall, slutt: heiltall) -> boolsk {
+    la p = start la count = 0 la issuer: liste_heiltall = []
+    mens p < slutt {
+        la node = _walk(der,p,slutt)
+        hvis ikkje node["ok"] { returner usann }
+        hvis p == start og node["tag"] == 160 { p = node["next"] fortsett }
+        p = node["next"] count = count+1
+        hvis count == 3 {
+            hvis node["tag"] != 48 eller node["start"] == node["end"] { returner usann }
+            la i = node["tag_pos"]
+            mens i < node["next"] { legg_til(issuer,der[i]) i = i+1 }
+        }
+        hvis count == 5 {
+            hvis node["tag"] != 48 eller node["start"] == node["end"] eller lengde(issuer) != node["next"]-node["tag_pos"] { returner usann }
+            la i = 0
+            mens i < lengde(issuer) { hvis issuer[i] != der[node["tag_pos"]+i] { returner usann } i = i+1 }
+            returner sann
+        }
+    }
+    returner usann
+}
 funksjon hent_felt(der: liste_heiltall) -> ordbok {
     la n = lengde(der)
     la cert = _walk(der, 0, n)
-    hvis ikkje cert["ok"] eller cert["tag"] != 48 { returner {"ok": usann, "grunn": "ikkje SEQUENCE"} }
+    hvis ikkje cert["ok"] eller cert["tag"] != 48 eller cert["next"] != n { returner {"ok": usann, "grunn": "ikkje eksakt SEQUENCE"} }
     la tbs = _walk(der, cert["start"], cert["end"])
     hvis ikkje tbs["ok"] eller tbs["tag"] != 48 { returner {"ok": usann, "grunn": "manglar TBS"} }
     # TBS-bytane inkl. tag+lengde er det signerte materialet.
@@ -149,22 +183,25 @@ funksjon hent_felt(der: liste_heiltall) -> ordbok {
     mens i < tbs["end"] { legg_til(tbs_bytes, der[i]) i = i + 1 }
     # sigAlg og signatur
     la sigalg = _walk(der, tbs["next"], cert["end"])
-    hvis ikkje sigalg["ok"] { returner {"ok": usann, "grunn": "manglar sigAlg"} }
+    hvis ikkje sigalg["ok"] eller sigalg["tag"] != 48 { returner {"ok": usann, "grunn": "manglar sigAlg"} }
     la alg_oid = _walk(der, sigalg["start"], sigalg["end"])
     la oid_hex = ""
+    hvis ikkje alg_oid["ok"] eller alg_oid["tag"] != 6 eller alg_oid["start"] == alg_oid["end"] { returner {"ok": usann, "grunn": "ugyldig sigAlg OID"} }
     hvis alg_oid["ok"] {
         la h = "0123456789ABCDEF"
         la k = alg_oid["start"]
         mens k < alg_oid["end"] { oid_hex = oid_hex + builtin.slice(h,(der[k]>>4)&15,((der[k]>>4)&15)+1) + builtin.slice(h,der[k]&15,(der[k]&15)+1) k = k + 1 }
     }
     la sigbit = _walk(der, sigalg["next"], cert["end"])
-    hvis ikkje sigbit["ok"] eller sigbit["tag"] != 3 { returner {"ok": usann, "grunn": "manglar signatur"} }
+    hvis ikkje sigbit["ok"] eller sigbit["tag"] != 3 eller sigbit["next"] != cert["end"] { returner {"ok": usann, "grunn": "manglar eksakt signatur"} }
+    hvis sigbit["end"]-sigbit["start"] < 2 eller der[sigbit["start"]] != 0 { returner {"ok": usann, "grunn": "ugyldig signatur-BIT-STRING"} }
     la sig: liste_heiltall = []
     i = sigbit["start"] + 1                            # hopp over ubrukte-bitar-byten
     mens i < sigbit["end"] { legg_til(sig, der[i]) i = i + 1 }
     # SPKI-offentleg nøkkel: gå gjennom TBS-felta i rekkjefølgje.
     la spki_pub = _hent_spki_pub(der, tbs["start"], tbs["end"])
-    returner {"ok": sann, "tbs": tbs_bytes, "sig": sig, "sig_alg_oid": oid_hex, "spki_pub": spki_pub}
+    hvis lengde(spki_pub) == 0 { returner {"ok": usann, "grunn": "ugyldig SPKI"} }
+    returner {"ok": sann, "tbs": tbs_bytes, "sig": sig, "sig_alg_oid": oid_hex, "spki_pub": spki_pub, "issuer_dn":_name_der(der,tbs["start"],tbs["end"],3), "subject_dn":_subject_der(der,tbs["start"],tbs["end"]), "self_issued":_self_issued(der,tbs["start"],tbs["end"])}
 }
 
 funksjon _hent_spki_pub(der: liste_heiltall, start: heiltall, slutt: heiltall) -> liste_heiltall {
@@ -180,8 +217,9 @@ funksjon _hent_spki_pub(der: liste_heiltall, start: heiltall, slutt: heiltall) -
         hvis felt == 6 og node["tag"] == 48 {
             # SPKI = SEQ { AlgId, BIT STRING pub }
             la alg = _walk(der, node["start"], node["end"])
+            hvis ikkje alg["ok"] eller alg["tag"] != 48 { returner [] }
             la bit = _walk(der, alg["next"], node["end"])
-            hvis bit["ok"] og bit["tag"] == 3 {
+            hvis bit["ok"] og bit["tag"] == 3 og bit["next"] == node["end"] og bit["end"]-bit["start"] >= 2 og der[bit["start"]] == 0 {
                 la ut: liste_heiltall = []
                 la i = bit["start"] + 1
                 mens i < bit["end"] { legg_til(ut, der[i]) i = i + 1 }
@@ -223,32 +261,47 @@ funksjon _verifiser_sig(iss: ordbok, sub: ordbok) -> ordbok {
         hvis eddsa.verify(iss["spki_pub"], sub["tbs"], sub["sig"]) { returner {"ok": sann} }
         returner {"ok": usann, "grunn": "Ed25519-signatur feila"}
     }
-    hvis oid == OID_RSA_SHA256() {
+    hvis oid == OID_RSA_SHA256() eller oid == OID_RSA_SHA384() {
         la pk = _parse_rsa_pubkey(iss["spki_pub"])
         hvis ikkje pk["ok"] { returner {"ok": usann, "grunn": "kunne ikkje lese RSA-nøkkel"} }
+        hvis oid == OID_RSA_SHA384() {
+            hvis rsa.rsa_verify_sha384(pk["n"], pk["e"], sub["tbs"], sub["sig"]) { returner {"ok": sann} }
+            returner {"ok": usann, "grunn": "RSA-SHA384-signatur feila"}
+        }
         hvis rsa.rsa_verify(pk["n"], pk["e"], sub["tbs"], sub["sig"]) { returner {"ok": sann} }
         returner {"ok": usann, "grunn": "RSA-SHA256-signatur feila"}
     }
-    hvis oid == OID_ECDSA_SHA256() {
+    hvis oid == OID_ECDSA_SHA256() eller oid == OID_ECDSA_SHA384() {
         la ek = _parse_ec_pubkey(iss["spki_pub"])
         hvis ikkje ek["ok"] { returner {"ok": usann, "grunn": "kunne ikkje lese EC-nøkkel"} }
         la rs = _parse_ecdsa_sig(sub["sig"])
         hvis ikkje rs["ok"] { returner {"ok": usann, "grunn": "kunne ikkje lese ECDSA-signatur"} }
-        la h = bn.fra_bytes(_sha256_bytes(sub["tbs"]))
-        hvis ecdsa.ecdsa_verify(ek["qx"], ek["qy"], h, rs["r"], rs["s"]) { returner {"ok": sann} }
-        returner {"ok": usann, "grunn": "ECDSA-P256-SHA256-signatur feila"}
+        la digest: liste_heiltall = []
+        hvis oid == OID_ECDSA_SHA384() { digest = sha2.sha384_bytes(sub["tbs"]) }
+        ellers { digest = _sha256_bytes(sub["tbs"]) }
+        // FIPS 186-4 §6.4: digesten blir avkorta til kurva si bitlengd.
+        hvis lengde(digest) > ek["storleik"] { digest = builtin.slice(digest, 0, ek["storleik"]) }
+        la h = bn.fra_bytes(digest)
+        la gyldig = usann
+        hvis ek["storleik"] == 48 { gyldig = ecdsa384.ecdsa_verify(ek["qx"], ek["qy"], h, rs["r"], rs["s"]) }
+        ellers { gyldig = ecdsa.ecdsa_verify(ek["qx"], ek["qy"], h, rs["r"], rs["s"]) }
+        hvis gyldig { returner {"ok": sann} }
+        returner {"ok": usann, "grunn": "ECDSA-signatur feila"}
     }
-    returner {"ok": usann, "grunn": "ustøtta signaturalgoritme " + oid + " (Ed25519 + RSA-SHA256 + ECDSA-P256; CRL/OCSP er oppfølgingspunkt)"}
+    returner {"ok": usann, "grunn": "ustøtta signaturalgoritme " + oid + " (Ed25519 + RSA-SHA256/384 + ECDSA-P256/P384; CRL/OCSP er oppfølgingspunkt)"}
 }
 
-# EC-offentleg nøkkel frå SPKI-BIT STRING (ukomprimert punkt 04||X||Y for P-256).
+# EC-offentleg nøkkel frå SPKI-BIT STRING: ukomprimert punkt 04||X||Y.
+# 65 byte er P-256, 97 byte er P-384; alt anna blir avvist.
 funksjon _parse_ec_pubkey(spki: liste_heiltall) -> ordbok {
-    hvis lengde(spki) != 65 eller spki[0] != 4 { returner {"ok": usann} }
+    la n = lengde(spki)
+    hvis (n != 65 og n != 97) eller spki[0] != 4 { returner {"ok": usann} }
+    la storleik = (n - 1) / 2
     la qx: liste_heiltall = [] la qy: liste_heiltall = []
     la i = 1
-    mens i < 33 { legg_til(qx, spki[i]) i = i + 1 }
-    mens i < 65 { legg_til(qy, spki[i]) i = i + 1 }
-    returner {"ok": sann, "qx": bn.fra_bytes(qx), "qy": bn.fra_bytes(qy)}
+    mens i <= storleik { legg_til(qx, spki[i]) i = i + 1 }
+    mens i < n { legg_til(qy, spki[i]) i = i + 1 }
+    returner {"ok": sann, "storleik": storleik, "qx": bn.fra_bytes(qx), "qy": bn.fra_bytes(qy)}
 }
 # ECDSA-Sig-Value DER: SEQUENCE { INTEGER r, INTEGER s }.
 funksjon _parse_ecdsa_sig(sig: liste_heiltall) -> ordbok {
@@ -294,11 +347,24 @@ funksjon host_i_sans(host: tekst, sans: liste_tekst) -> boolsk {
     mens i < lengde(sans) {
         la e = sans[i]
         hvis builtin.starts_with(e, "DNS:") {
-            hvis host_matcher(host, builtin.slice(e, 4, lengde(e))) { returner sann }
+            hvis ikkje ip.er_ip_host(host) og host_matcher(host, builtin.slice(e, 4, lengde(e))) { returner sann }
+        } ellers hvis builtin.starts_with(e, "IP:") {
+            hvis ip.matchar(host,builtin.slice(e, 3, lengde(e))) { returner sann }
         }
         i = i + 1
     }
     returner usann
+}
+
+# SAN-identitet har prioritet: eit anna DNS/IP-namn kan ikkje overstyrast av CN.
+# CN-fallback er framleis ein eksplisitt legacy-policy når DNS/IP-SAN manglar.
+funksjon host_identitet(host: tekst, sans: liste_tekst, cn: tekst) -> boolsk {
+    hvis host == "" { returner usann }
+    hvis host_i_sans(host,sans) { returner sann }
+    for san i sans {
+        hvis builtin.starts_with(san,"DNS:") eller builtin.starts_with(san,"IP:") { returner usann }
+    }
+    returner ikkje ip.er_ip_host(host) og cn != "" og host_matcher(host,cn)
 }
 
 # ISO-tid "YYYY-MM-DDTHH:MM:SSZ" samanlikning (leksikografisk = kronologisk).
@@ -319,12 +385,411 @@ funksjon _iso_leq(a: tekst, b: tekst) -> boolsk {
 # kjede: liste av DER-sertifikat (leaf først, ... anker sist).
 # trust_fp: liste av godkjende SHA-256-fingeravtrykk (hex, uppercase, utan kolon).
 # host: forventa vertsnamn. tid_iso: referansetid "YYYY-MM-DDTHH:MM:SSZ".
+funksjon _basic(data, start: heiltall, end: heiltall, out) -> boolsk {
+    la seq = _walk(data,start,end)
+    hvis ikkje seq["ok"] eller seq["tag"] != 48 eller seq["next"] != end { returner usann }
+    la p = seq["start"]
+    hvis p < seq["end"] og data[p] == 1 {
+        la flag = _walk(data,p,seq["end"])
+        hvis ikkje flag["ok"] eller flag["end"]-flag["start"] != 1 eller data[flag["start"]] != 255 { returner usann }
+        out["ca"] = sann p = flag["next"]
+    }
+    hvis p < seq["end"] {
+        la limit = _walk(data,p,seq["end"])
+        hvis ikkje limit["ok"] eller limit["tag"] != 2 eller limit["next"] != seq["end"] eller ikkje out["ca"] { returner usann }
+        la n = limit["end"]-limit["start"]
+        hvis n < 1 eller n > 4 eller (data[limit["start"]] & 128) != 0 { returner usann }
+        hvis n > 1 og data[limit["start"]] == 0 og (data[limit["start"]+1] & 128) == 0 { returner usann }
+        la value = 0 la i = limit["start"]
+        mens i < limit["end"] { value = value*256+data[i] i = i+1 }
+        out["path"] = value
+    }
+    returner sann
+}
+# DNS/IP blir tolka. Andre kjende GeneralName-former er berre avgrensa opaque
+# i ikkje-kritisk SAN; dei gir aldri TLS-identitet eller CN-fallback.
+# Avgrensa DN-profil: kjende DirectoryString-attributt med ASCII-verdiar.
+funksjon _dn_copy(data: liste_heiltall, start: heiltall, slutt: heiltall) -> liste_heiltall {
+    la out: liste_heiltall = [] la i = start
+    mens i < slutt { legg_til(out,data[i]) i = i+1 }
+    returner out
+}
+funksjon _dn_parse(data: liste_heiltall) -> ordbok {
+    la bad = {"ok":usann,"rdns":[]}
+    la name = _walk(data,0,lengde(data))
+    hvis ikkje name["ok"] eller name["tag"] != 48 eller name["next"] != lengde(data) { returner bad }
+    la rdns: liste = [] la p = name["start"]
+    mens p < name["end"] {
+        la rdn = _walk(data,p,name["end"])
+        hvis ikkje rdn["ok"] eller rdn["tag"] != 49 eller rdn["start"] == rdn["end"] { returner bad }
+        p = rdn["next"] la q = rdn["start"] la attrs: liste = []
+        mens q < rdn["end"] {
+            la attr = _walk(data,q,rdn["end"])
+            hvis ikkje attr["ok"] eller attr["tag"] != 48 { returner bad } q = attr["next"]
+            la oid = _walk(data,attr["start"],attr["end"])
+            hvis ikkje oid["ok"] eller oid["tag"] != 6 eller oid["end"]-oid["start"] != 3 { returner bad }
+            hvis data[oid["start"]] != 85 eller data[oid["start"]+1] != 4 { returner bad }
+            la id = data[oid["start"]+2]
+            hvis id != 3 og id != 6 og id != 7 og id != 8 og id != 10 og id != 11 { returner bad }
+            la value = _walk(data,oid["next"],attr["end"])
+            hvis ikkje value["ok"] eller (value["tag"] != 19 og value["tag"] != 12) eller value["next"] != attr["end"] { returner bad }
+            la text = "" la space = usann la i = value["start"]
+            mens i < value["end"] {
+                la byte = data[i]
+                hvis byte < 32 eller byte > 126 { returner bad }
+                hvis byte == 32 { hvis text != "" { space = sann } }
+                ellers {
+                    hvis space { text = text+" " space = usann }
+                    text = text+builtin.lower(builtin.chr(byte))
+                }
+                i = i+1
+            }
+            hvis text == "" { returner bad }
+            legg_til(attrs,{"oid":id,"value":text})
+        }
+        legg_til(rdns,attrs)
+    }
+    returner {"ok":sann,"rdns":rdns}
+}
+funksjon _dn_rdn_same(a: liste, b: liste) -> boolsk {
+    hvis lengde(a) != lengde(b) { returner usann }
+    la used = {}
+    for attr i a {
+        la found = usann la i = 0
+        mens i < lengde(b) {
+            hvis ikkje finnes_nøkkel(used,tekst(i)) og attr["oid"] == b[i]["oid"] og attr["value"] == b[i]["value"] {
+                used[tekst(i)] = sann found = sann bryt
+            }
+            i = i+1
+        }
+        hvis ikkje found { returner usann }
+    }
+    returner sann
+}
+funksjon _dn_within(name: liste, base: liste) -> boolsk {
+    hvis lengde(name) < lengde(base) { returner usann }
+    la i = 0
+    mens i < lengde(base) { hvis ikkje _dn_rdn_same(name[i],base[i]) { returner usann } i = i+1 }
+    returner sann
+}
+funksjon _dn_allowed(name: liste, c: ordbok) -> boolsk {
+    for rule i c["exclude"] { hvis rule["type"] == "DIR" og _dn_within(name,rule["base"]) { returner usann } }
+    la permitted = usann la covered = usann
+    for rule i c["permit"] {
+        hvis rule["type"] == "DIR" { permitted = sann hvis _dn_within(name,rule["base"]) { covered = sann } }
+    }
+    returner ikkje permitted eller covered
+}
+funksjon _name_der(der: liste_heiltall, start: heiltall, slutt: heiltall, wanted: heiltall) -> liste_heiltall {
+    la p = start la count = 0
+    mens p < slutt {
+        la node = _walk(der,p,slutt)
+        hvis ikkje node["ok"] { returner [] }
+        hvis p == start og node["tag"] == 160 { p = node["next"] fortsett }
+        p = node["next"] count = count+1
+        hvis count == wanted {
+            hvis node["tag"] != 48 { returner [] }
+            returner _dn_copy(der,node["tag_pos"],node["next"])
+        }
+    }
+    returner []
+}
+funksjon _subject_der(der: liste_heiltall, start: heiltall, slutt: heiltall) -> liste_heiltall {
+    returner _name_der(der,start,slutt,5)
+}
+// Bevar ukjende attributt berre ved identisk, strukturelt gyldig Name.
+funksjon _dn_shape(data: liste_heiltall) -> boolsk {
+    la name = _walk(data,0,lengde(data))
+    hvis ikkje name["ok"] eller name["tag"] != 48 eller name["next"] != lengde(data) eller name["start"] == name["end"] { returner usann }
+    la p = name["start"]
+    mens p < name["end"] {
+        la rdn = _walk(data,p,name["end"])
+        hvis ikkje rdn["ok"] eller rdn["tag"] != 49 eller rdn["start"] == rdn["end"] { returner usann }
+        p = rdn["next"] la q = rdn["start"]
+        mens q < rdn["end"] {
+            la attr = _walk(data,q,rdn["end"])
+            hvis ikkje attr["ok"] eller attr["tag"] != 48 { returner usann }
+            q = attr["next"]
+            la oid = _walk(data,attr["start"],attr["end"])
+            hvis ikkje oid["ok"] eller oid["tag"] != 6 eller oid["start"] == oid["end"] { returner usann }
+            la value = _walk(data,oid["next"],attr["end"])
+            hvis ikkje value["ok"] eller value["next"] != attr["end"] { returner usann }
+        }
+    }
+    returner sann
+}
+funksjon _dn_equal(a: liste_heiltall, b: liste_heiltall) -> boolsk {
+    hvis ikkje _dn_shape(a) eller ikkje _dn_shape(b) { returner usann }
+    la left = _dn_parse(a) la right = _dn_parse(b)
+    hvis left["ok"] og right["ok"] {
+        returner lengde(left["rdns"]) == lengde(right["rdns"]) og _dn_within(left["rdns"],right["rdns"])
+    }
+    hvis lengde(a) != lengde(b) { returner usann }
+    la i = 0
+    mens i < lengde(a) { hvis a[i] != b[i] { returner usann } i = i+1 }
+    returner sann
+}
+funksjon _san_valid(der: liste_heiltall, start: heiltall, slutt: heiltall, critical: boolsk, out: ordbok) -> boolsk {
+    la names = _walk(der,start,slutt)
+    hvis ikkje names["ok"] eller names["tag"] != 48 eller names["next"] != slutt eller names["start"] == names["end"] { returner usann }
+    la p = names["start"]
+    mens p < names["end"] {
+        la name = _walk(der,p,names["end"])
+        hvis ikkje name["ok"] eller name["start"] == name["end"] { returner usann }
+        p = name["next"] la tag = name["tag"]
+        hvis tag == 135 {
+            la n = name["end"]-name["start"]
+            hvis n != 4 og n != 16 { returner usann }
+        } ellers hvis tag == 164 {
+            la dn = _walk(der,name["start"],name["end"])
+            hvis ikkje dn["ok"] eller dn["tag"] != 48 eller dn["next"] != name["end"] eller dn["start"] == dn["end"] { returner usann }
+            la raw = _dn_copy(der,dn["tag_pos"],dn["next"])
+            hvis critical og ikkje _dn_parse(raw)["ok"] { returner usann }
+            legg_til(out["dir_sans"],raw)
+        } ellers hvis tag == 130 eller tag == 129 eller tag == 134 {
+            hvis critical og tag != 130 { returner usann }
+            la i = name["start"]
+            mens i < name["end"] {
+                hvis der[i] < 33 eller der[i] > 126 { returner usann }
+                i = i+1
+            }
+        } ellers {
+            hvis critical { returner usann }
+            hvis tag != 160 og tag != 163 og tag != 164 og tag != 165 og tag != 136 { returner usann }
+        }
+    }
+    returner sann
+}
+# Avgrensa nameConstraints: DNS-subtre og IP-nett. Ingen minimum/maximum.
+funksjon _nc_dns_valid(name: tekst) -> boolsk {
+    hvis lengde(name) < 1 eller lengde(name) > 253 { returner usann }
+    la label = 0 la last = 0 la i = 0
+    mens i < lengde(name) {
+        la c = builtin.char_code(builtin.lower(builtin.slice(name,i,i+1)))
+        hvis c == 46 {
+            hvis label == 0 eller last == 45 { returner usann }
+            label = 0
+        } ellers {
+            hvis ikkje ((c >= 97 og c <= 122) eller (c >= 48 og c <= 57) eller c == 45) { returner usann }
+            hvis label == 0 og c == 45 { returner usann }
+            label = label+1 hvis label > 63 { returner usann }
+        }
+        last = c i = i+1
+    }
+    returner label > 0 og last != 45
+}
+funksjon _nc_dns_match(name: tekst, base: tekst) -> boolsk {
+    hvis ikkje _nc_dns_valid(name) eller ikkje _nc_dns_valid(base) { returner usann }
+    la n = builtin.lower(name) la b = builtin.lower(base)
+    returner n == b eller builtin.ends_with(n,"."+b)
+}
+funksjon _nc_parse(der: liste_heiltall, start: heiltall, slutt: heiltall, out: ordbok) -> boolsk {
+    la seq = _walk(der,start,slutt)
+    hvis ikkje seq["ok"] eller seq["tag"] != 48 eller seq["next"] != slutt eller seq["start"] == seq["end"] { returner usann }
+    la p = seq["start"] la last = 159
+    mens p < seq["end"] {
+        la group = _walk(der,p,seq["end"])
+        hvis ikkje group["ok"] eller (group["tag"] != 160 og group["tag"] != 161) eller group["tag"] <= last eller group["start"] == group["end"] { returner usann }
+        last = group["tag"] p = group["next"]
+        la key = "permit" hvis last == 161 { key = "exclude" }
+        la q = group["start"]
+        mens q < group["end"] {
+            la subtree = _walk(der,q,group["end"])
+            hvis ikkje subtree["ok"] eller subtree["tag"] != 48 { returner usann } q = subtree["next"]
+            la base = _walk(der,subtree["start"],subtree["end"])
+            hvis ikkje base["ok"] eller base["next"] != subtree["end"] { returner usann }
+            hvis base["tag"] == 130 {
+                la name = "" la k = base["start"]
+                mens k < base["end"] { name = name+builtin.chr(der[k]) k = k+1 }
+                hvis ikkje _nc_dns_valid(name) { returner usann }
+                legg_til(out[key],{"type":"DNS","base":name,"mask":[]})
+            } ellers hvis base["tag"] == 164 {
+                la parsed = _dn_parse(_dn_copy(der,base["start"],base["end"]))
+                hvis ikkje parsed["ok"] eller lengde(parsed["rdns"]) == 0 { returner usann }
+                legg_til(out[key],{"type":"DIR","base":parsed["rdns"],"mask":[]})
+            } ellers hvis base["tag"] == 135 {
+                la n = base["end"]-base["start"]
+                hvis n != 8 og n != 32 { returner usann }
+                la size = 4 hvis n == 32 { size = 16 } la address: liste_heiltall = [] la mask: liste_heiltall = []
+                la k = 0 la zero = usann
+                mens k < size {
+                    legg_til(address,der[base["start"]+k])
+                    la m = der[base["start"]+size+k] legg_til(mask,m)
+                    la bit = 7
+                    mens bit >= 0 {
+                        hvis (m & (1 << bit)) == 0 { zero = sann }
+                        ellers hvis zero { returner usann }
+                        bit = bit-1
+                    }
+                    k = k+1
+                }
+                legg_til(out[key],{"type":"IP","base":address,"mask":mask})
+            } ellers { returner usann }
+        }
+    }
+    returner sann
+}
+funksjon _nc_rule(name: tekst, kind: tekst, rule: ordbok) -> boolsk {
+    hvis rule["type"] != kind { returner usann }
+    hvis kind == "DNS" { returner _nc_dns_match(name,rule["base"]) }
+    la address = ip.ip_bytes(name)
+    hvis lengde(address) == 0 eller lengde(address) != lengde(rule["base"]) { returner usann }
+    la i = 0
+    mens i < lengde(address) {
+        hvis (address[i] & rule["mask"][i]) != (rule["base"][i] & rule["mask"][i]) { returner usann }
+        i = i+1
+    }
+    returner sann
+}
+# Eitt wildcard-label representerer heile namnemengda, ikkje berre vald host.
+funksjon _nc_wildcard_ok(name: tekst, c: ordbok) -> boolsk {
+    la suffix = builtin.lower(builtin.slice(name,2,lengde(name)))
+    hvis ikkje _nc_dns_valid(suffix) { returner usann }
+    for rule i c["exclude"] {
+        hvis rule["type"] == "DNS" {
+            la base = builtin.lower(rule["base"])
+            hvis _nc_dns_match(suffix,base) { returner usann }
+            hvis builtin.ends_with(base,"."+suffix) {
+                la left = builtin.slice(base,0,lengde(base)-lengde(suffix)-1)
+                hvis left != "" og ikkje builtin.contains(left,".") { returner usann }
+            }
+        }
+    }
+    la permitted = usann la covered = usann
+    for rule i c["permit"] {
+        hvis rule["type"] == "DNS" {
+            permitted = sann
+            hvis _nc_dns_match(suffix,rule["base"]) { covered = sann }
+        }
+    }
+    returner ikkje permitted eller covered
+}
+funksjon _nc_name(name: tekst, kind: tekst, c: ordbok) -> boolsk {
+    hvis kind == "DNS" og builtin.starts_with(name,"*.") { returner _nc_wildcard_ok(name,c) }
+    la constrained = usann la permitted = usann la treff = usann
+    for rule i c["exclude"] {
+        hvis rule["type"] == kind { constrained = sann }
+        hvis _nc_rule(name,kind,rule) { returner usann }
+    }
+    for rule i c["permit"] {
+        hvis rule["type"] == kind { constrained = sann permitted = sann }
+        hvis _nc_rule(name,kind,rule) { treff = sann }
+    }
+    hvis constrained og kind == "DNS" og ikkje _nc_dns_valid(name) { returner usann }
+    hvis constrained og kind == "IP" og lengde(ip.ip_bytes(name)) == 0 { returner usann }
+    returner ikkje permitted eller treff
+}
+funksjon _nc_subject(meta: ordbok, fields: ordbok, c: ordbok, leaf: boolsk) -> boolsk {
+    la dir = usann
+    for rule i c["permit"] { hvis rule["type"] == "DIR" { dir = sann } }
+    for rule i c["exclude"] { hvis rule["type"] == "DIR" { dir = sann } }
+    hvis dir {
+        la subject = _dn_parse(fields["subject_dn"])
+        hvis ikkje subject["ok"] eller ikkje _dn_allowed(subject["rdns"],c) { returner usann }
+        for raw i fields["dir_sans"] {
+            la parsed = _dn_parse(raw)
+            hvis ikkje parsed["ok"] eller ikkje _dn_allowed(parsed["rdns"],c) { returner usann }
+        }
+    }
+    for san i meta["sans"] {
+        hvis builtin.starts_with(san,"DNS:") {
+            hvis ikkje _nc_name(builtin.slice(san,4,lengde(san)),"DNS",c) { returner usann }
+        } ellers hvis builtin.starts_with(san,"IP:") {
+            hvis ikkje _nc_name(builtin.slice(san,3,lengde(san)),"IP",c) { returner usann }
+        }
+    }
+    # Legacy DNS-CN må ikkje omgå ei DNS-avgrensing ved å utelate SAN.
+    hvis leaf og ikkje fields["san"] {
+        la cn = _cn_fra_subject(meta["subject"])
+        hvis cn != "" og ikkje _nc_name(cn,"DNS",c) { returner usann }
+    }
+    returner sann
+}
+funksjon ca_constraints(der: liste_heiltall) -> ordbok {
+    la out: ordbok = {"ok":usann,"basic":usann,"ca":usann,"usage":usann,"sign":usann,"digital":usann,"path":-1,"eku":usann,"server":usann,"client":usann,"any":usann,"san":usann,"nc":usann,"permit":[],"exclude":[],"subject_dn":[],"dir_sans":[]}
+    la outer = _walk(der,0,lengde(der))
+    hvis ikkje outer["ok"] eller outer["tag"] != 48 eller outer["next"] != lengde(der) { returner out }
+    la tbs = _walk(der,outer["start"],outer["end"])
+    hvis ikkje tbs["ok"] eller tbs["tag"] != 48 { returner out }
+    out["subject_dn"] = _subject_der(der,tbs["start"],tbs["end"])
+    la p = tbs["start"] la seen_block = usann la seen = {}
+    mens p < tbs["end"] {
+        la node = _walk(der,p,tbs["end"])
+        hvis ikkje node["ok"] { returner out }
+        p = node["next"]
+        hvis node["tag"] == 163 {
+            hvis seen_block { returner out } seen_block = sann
+            la seq = _walk(der,node["start"],node["end"])
+            hvis ikkje seq["ok"] eller seq["tag"] != 48 eller seq["next"] != node["end"] { returner out }
+            la q = seq["start"]
+            mens q < seq["end"] {
+                la ext = _walk(der,q,seq["end"])
+                hvis ikkje ext["ok"] eller ext["tag"] != 48 { returner out } q = ext["next"]
+                la oid = _walk(der,ext["start"],ext["end"])
+                hvis ikkje oid["ok"] eller oid["tag"] != 6 eller oid["end"] == oid["start"] { returner out }
+                la key = ""
+                la i = oid["start"]
+                mens i < oid["end"] { key = key+":"+tekst(der[i]) i = i+1 }
+                hvis finnes_nøkkel(seen,key) { returner out } seen[key] = sann
+                la value = _walk(der,oid["next"],ext["end"])
+                hvis ikkje value["ok"] { returner out }
+                la critical = usann
+                hvis value["tag"] == 1 {
+                    hvis value["end"]-value["start"] != 1 eller der[value["start"]] != 255 { returner out }
+                    critical = sann value = _walk(der,value["next"],ext["end"])
+                }
+                hvis ikkje value["ok"] eller value["tag"] != 4 eller value["next"] != ext["end"] { returner out }
+                hvis key == ":85:29:30" {
+                    out["nc"] = sann
+                    hvis ikkje _nc_parse(der,value["start"],value["end"],out) { returner out }
+                } ellers hvis key == ":85:29:17" {
+                    out["san"] = sann
+                    hvis ikkje _san_valid(der,value["start"],value["end"],critical,out) { returner out }
+                } ellers hvis key == ":85:29:19" {
+                    out["basic"] = sann
+                    hvis ikkje _basic(der,value["start"],value["end"],out) { returner out }
+                } ellers hvis key == ":85:29:15" {
+                    out["usage"] = sann
+                    la bits = _walk(der,value["start"],value["end"])
+                    hvis ikkje bits["ok"] eller bits["tag"] != 3 eller bits["next"] != value["end"] { returner out }
+                    la n = bits["end"]-bits["start"]
+                    hvis n < 2 eller n > 3 { returner out }
+                    la unused = der[bits["start"]]
+                    hvis unused < 0 eller unused > 7 eller (der[bits["end"]-1] & ((1 << unused)-1)) != 0 { returner out }
+                    out["sign"] = (der[bits["start"]+1] & 4) != 0
+                    out["digital"] = (der[bits["start"]+1] & 128) != 0
+                } ellers hvis key == ":85:29:37" {
+                    out["eku"] = sann
+                    la purposes = _walk(der,value["start"],value["end"])
+                    hvis ikkje purposes["ok"] eller purposes["tag"] != 48 eller purposes["next"] != value["end"] eller purposes["start"] == purposes["end"] { returner out }
+                    la ep = purposes["start"] la used = {}
+                    mens ep < purposes["end"] {
+                        la purpose = _walk(der,ep,purposes["end"])
+                        hvis ikkje purpose["ok"] eller purpose["tag"] != 6 eller purpose["start"] == purpose["end"] { returner out }
+                        ep = purpose["next"] la name = "" la k = purpose["start"]
+                        mens k < purpose["end"] { name = name+":"+tekst(der[k]) k = k+1 }
+                        hvis finnes_nøkkel(used,name) { returner out } used[name] = sann
+                        hvis name == ":43:6:1:5:5:7:3:1" { out["server"] = sann }
+                        hvis name == ":43:6:1:5:5:7:3:2" { out["client"] = sann }
+                        hvis name == ":85:29:37:0" { out["any"] = sann }
+                    }
+                } ellers hvis critical { returner out }
+            }
+        }
+    }
+    out["ok"] = sann returner out
+}
+
 funksjon valider_kjede(kjede: liste, trust_fp: liste_tekst, host: tekst, tid_iso: tekst) -> ordbok {
+    returner _valider_kjede(kjede,trust_fp,host,tid_iso,sann)
+}
+funksjon _valider_kjede(kjede: liste, trust_fp: liste_tekst, host: tekst, tid_iso: tekst, check_host: boolsk) -> ordbok {
     la n = lengde(kjede)
     hvis n < 1 { returner {"gyldig": usann, "grunn": "tom kjede"} }
     # Metadata + felt for kvart sertifikat.
     la meta: liste = []
     la felt: liste = []
+    la constraints: liste = []
     la i = 0
     mens i < n {
         la m = x509.les_der(kjede[i])
@@ -333,7 +798,35 @@ funksjon valider_kjede(kjede: liste, trust_fp: liste_tekst, host: tekst, tid_iso
         hvis ikkje f["ok"] { returner {"gyldig": usann, "grunn": "feltuttrekk feila for " + tekst(i)} }
         legg_til(meta, m)
         legg_til(felt, f)
+        la c = ca_constraints(kjede[i])
+        hvis ikkje c["ok"] { returner {"gyldig":usann,"grunn":"ugyldige/ustøtta utvidingar: "+tekst(i)} }
+        legg_til(constraints,c)
         i = i + 1
+    }
+    // Ankeret er eksplisitt tillitsinput, ikkje eit mellomsertifikat.
+    i = 1
+    mens i < n-1 {
+        la c = constraints[i]
+        hvis ikkje c["basic"] eller ikkje c["ca"] { returner {"gyldig":usann,"grunn":"mellomsertifikat er ikkje CA"} }
+        hvis c["usage"] og ikkje c["sign"] { returner {"gyldig":usann,"grunn":"CA manglar keyCertSign"} }
+        la below = 0 la j = 1
+        mens j < i { hvis ikkje felt[j]["self_issued"] { below = below+1 } j = j+1 }
+        hvis c["path"] >= 0 og below > c["path"] { returner {"gyldig":usann,"grunn":"CA pathLenConstraint overskride"} }
+        i = i+1
+    }
+    # Kvar CA avgrensar alle underliggjande identitetar, ikkje berre vald host.
+    i = 0
+    mens i < n {
+        la c = constraints[i]
+        hvis c["nc"] {
+            hvis i == 0 eller ikkje c["basic"] eller ikkje c["ca"] { returner {"gyldig":usann,"grunn":"nameConstraints krev CA over leaf"} }
+            la j = 0
+            mens j < i {
+                hvis (j == 0 eller ikkje felt[j]["self_issued"]) og ikkje _nc_subject(meta[j],constraints[j],c,j == 0) { returner {"gyldig":usann,"grunn":"nameConstraints avviser sertifikat "+tekst(j)} }
+                j = j+1
+            }
+        }
+        i = i+1
     }
     # Gyldigheitsperiode for kvart sertifikat.
     i = 0
@@ -345,19 +838,15 @@ funksjon valider_kjede(kjede: liste, trust_fp: liste_tekst, host: tekst, tid_iso
     }
     # Hostname mot leaf (SAN, fallback CN).
     la leaf = meta[0]
-    la host_ok = host_i_sans(host, leaf["sans"])
-    hvis ikkje host_ok {
-        # fallback: CN i subject
-        la cn = _cn_fra_subject(leaf["subject"])
-        hvis cn != "" og host_matcher(host, cn) { host_ok = sann }
-    }
-    hvis ikkje host_ok { returner {"gyldig": usann, "grunn": "vertsnamn matchar ikkje"} }
+    la cn = _cn_fra_subject(leaf["subject"])
+    hvis constraints[0]["san"] { cn = "" }
+    hvis check_host og ikkje host_identitet(host,leaf["sans"],cn) { returner {"gyldig": usann, "grunn": "vertsnamn matchar ikkje"} }
     # Signaturkjede: kvart sertifikat signert av neste sitt SPKI (Ed25519).
     i = 0
     mens i < n - 1 {
         la sub = felt[i]
         la iss = felt[i + 1]
-        hvis meta[i]["issuer"] != meta[i+1]["subject"] { returner {"gyldig": usann, "grunn": "issuer/subject-brot mellom " + tekst(i) + " og " + tekst(i+1)} }
+        hvis ikkje _dn_equal(sub["issuer_dn"],iss["subject_dn"]) { returner {"gyldig": usann, "grunn": "issuer/subject-brot mellom " + tekst(i) + " og " + tekst(i+1)} }
         la vr = _verifiser_sig(iss, sub)
         hvis ikkje vr["ok"] { returner {"gyldig": usann, "grunn": vr["grunn"] + " i " + tekst(i)} }
         i = i + 1
@@ -365,13 +854,44 @@ funksjon valider_kjede(kjede: liste, trust_fp: liste_tekst, host: tekst, tid_iso
     # Ankeret (siste) må vere sjølvsignert og i trust store.
     la anker = felt[n - 1]
     la anker_meta = meta[n - 1]
-    hvis anker_meta["issuer"] != anker_meta["subject"] { returner {"gyldig": usann, "grunn": "anker ikkje sjølvsignert"} }
+    hvis ikkje _dn_equal(anker["issuer_dn"],anker["subject_dn"]) { returner {"gyldig": usann, "grunn": "anker ikkje sjølvsignert"} }
     la avr = _verifiser_sig(anker, anker)
     hvis ikkje avr["ok"] { returner {"gyldig": usann, "grunn": "anker: " + avr["grunn"]} }
     hvis ikkje _fp_i_liste(anker_meta["fingerprint_sha256"], trust_fp) { returner {"gyldig": usann, "grunn": "anker ikkje i trust store"} }
     returner {"gyldig": sann, "grunn": "ok"}
 }
 
+// Berre formålskontroll; dette er ikkje signatur-/tillitsvalidering.
+funksjon tls_tenar_formål(kjede: liste) -> ordbok {
+    returner _tls_formål(kjede,"server")
+}
+funksjon tls_klient_formål(kjede: liste) -> ordbok { returner _tls_formål(kjede,"client") }
+funksjon _tls_formål(kjede: liste, role: tekst) -> ordbok {
+    hvis lengde(kjede) == 0 { returner {"ok":usann,"grunn":"tom kjede"} }
+    la count = lengde(kjede)-1
+    hvis count < 1 { count = 1 }
+    la i = 0
+    mens i < count {
+        la c = ca_constraints(kjede[i])
+        hvis ikkje c["ok"] { returner {"ok":usann,"grunn":"ugyldige/ustøtta utvidingar"} }
+        hvis c["eku"] og ikkje c[role] og ikkje c["any"] { returner {"ok":usann,"grunn":"EKU tillèt ikkje TLS-rolle: "+role} }
+        hvis i == 0 og c["usage"] og ikkje c["digital"] { returner {"ok":usann,"grunn":"TLS 1.3 leaf manglar digitalSignature"} }
+        i = i+1
+    }
+    returner {"ok":sann,"grunn":"ok"}
+}
+funksjon valider_tls_tenar(kjede: liste, trust_fp: liste_tekst, host: tekst, tid_iso: tekst) -> ordbok {
+    la purpose = tls_tenar_formål(kjede)
+    hvis ikkje purpose["ok"] { returner {"gyldig":usann,"grunn":purpose["grunn"]} }
+    returner valider_kjede(kjede,trust_fp,host,tid_iso)
+}
+
+// Klientidentitet er sertifikatsubjektet; applikasjonen avgjer autorisasjon.
+funksjon valider_tls_klient(kjede: liste, trust_fp: liste_tekst, tid_iso: tekst) -> ordbok {
+    la purpose = tls_klient_formål(kjede)
+    hvis ikkje purpose["ok"] { returner {"gyldig":usann,"grunn":purpose["grunn"]} }
+    returner _valider_kjede(kjede,trust_fp,"",tid_iso,usann)
+}
 funksjon _cn_fra_subject(subject: tekst) -> tekst {
     la delar = builtin.split(subject, ",")
     la i = 0
@@ -388,4 +908,4 @@ funksjon _fp_i_liste(fp: tekst, liste_fp: liste_tekst) -> boolsk {
     returner usann
 }
 
-funksjon status() { returner { "abi": "norscode-x509-chain-v1", "sig": "ed25519+rsa-sha256+ecdsa-p256", "oppfølging": "crl,ocsp" } }
+funksjon status() { returner { "abi": "norscode-x509-chain-v1", "sig": "ed25519+rsa-sha256/384+ecdsa-p256/p384", "oppfølging": "crl,ocsp" } }

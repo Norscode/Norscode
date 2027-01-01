@@ -1,0 +1,99 @@
+// std.oauth mot ein lokal leverandør (tråd på 127.0.0.1): koden blir bytt i eit
+// token, brukaren blir henta med Bearer, og eit feilsvar gjev unnatak. Modulen kalla
+// før http.post_with_headers / get_with_headers, som aldri har funnest i std.http.
+bruk std.oauth som oauth
+bruk std.html_router som router
+bruk std.socket som socket
+
+funksjon _hex_byte(v: heiltall) -> tekst {
+    la h = "0123456789abcdef"
+    returner builtin.slice(h, (v >> 4) & 15, ((v >> 4) & 15) + 1) + builtin.slice(h, v & 15, (v & 15) + 1)
+}
+
+funksjon _tekst_hex(t: tekst) -> tekst {
+    la deler: liste_tekst = []
+    la i: heiltall = 0
+    mens i < lengde(t) { legg_til(deler, _hex_byte(builtin.char_code(builtin.slice(t, i, i + 1)))) i = i + 1 }
+    returner builtin.join(deler, "")
+}
+
+funksjon _skriv_alt(h: ordbok_tekst, hex: tekst) -> tekst {
+    la frist = builtin.tid_ms() + 10000
+    la rest = hex
+    mens rest != "" og builtin.tid_ms() < frist {
+        la r = socket.native_skriv_hex(h, rest)
+        hvis tekst(r["status"]) == "ok" {
+            la n = heltall_fra_tekst(tekst(r["value"]))
+            hvis n <= 0 eller n * 2 >= lengde(rest) { rest = "" }
+            ellers { rest = builtin.slice(rest, n * 2, lengde(rest)) }
+        } ellers hvis tekst(r["status"]) != "ventende" { returner "skriv:" + tekst(r["status"]) }
+    }
+    hvis rest != "" { returner "skriv:timeout" }
+    returner "ok"
+}
+
+// Tenar-tråd: aksepter éi tilkopling, les førespurnaden, send svaret, lukk.
+funksjon tenar(args: ordbok_tekst) -> tekst {
+    la lh: ordbok_tekst = {}
+    lh["handle"] = args["listener_handle"]
+    la frist = builtin.tid_ms() + 15000
+    la peer = {"status": "ventende"}
+    mens tekst(peer["status"]) == "ventende" og builtin.tid_ms() < frist { peer = socket.native_aksepter(lh) }
+    hvis tekst(peer["status"]) != "connected" { returner "accept:" + tekst(peer["status"]) }
+    la req = ""
+    mens builtin.index_of(req, "0d0a0d0a") < 0 og builtin.tid_ms() < frist {
+        la r = socket.native_les_hex(peer, 4096)
+        hvis tekst(r["status"]) == "ok" { req = req + tekst(r["data_hex"]) }
+        ellers hvis tekst(r["status"]) != "ventende" { returner "les:" + tekst(r["status"]) }
+    }
+    hvis builtin.index_of(req, "0d0a0d0a") < 0 { returner "les:timeout" }
+    hvis builtin.index_of(req, _tekst_hex(args["venta"])) < 0 { socket.native_lukk(peer) returner "førespurnad manglar " + args["venta"] }
+    la s = _skriv_alt(peer, args["svar_hex"])
+    socket.native_lukk(peer)
+    returner s
+}
+
+funksjon kall(handling: tekst, venta: tekst, status: tekst, kropp: tekst) -> ordbok_tekst {
+    la l = socket.native_lytt("127.0.0.1", 0, 4)
+    assert_eq(tekst(l["status"]), "listening")
+    la rot = "http://127.0.0.1:" + tekst(l["port"])
+    la svar = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + tekst(lengde(kropp)) + "\r\nConnection: close\r\n\r\n" + kropp
+    la t = builtin.thread_spawn({"abi": "norscode-native-thread-v1", "operation": "spawn",
+        "fn": "__main__.tenar", "args": {"listener_handle": l["handle"], "svar_hex": _tekst_hex(svar), "venta": venta},
+        "name": "oauth-tenar", "stack_bytes": "262144"})
+    la cfg = oauth.github("id", "løyndom", "http://localhost/cb")
+    cfg["token_url"] = rot + "/token"
+    cfg["brukar_url"] = rot + "/user"
+    la ut: ordbok_tekst = {}
+    prøv {
+        hvis handling == "brukar" { ut = oauth.hent_brukar(cfg, {"access_token": "abc"}) }
+        ellers hvis handling == "forny" { ut = oauth.forny_token(cfg, "r1") }
+        ellers { ut = oauth.veksle_kode(cfg, "kode1") }
+    } fang (e) { ut["feil"] = tekst(e) }
+    la j = builtin.thread_join({"abi": "norscode-native-thread-v1", "operation": "join",
+        "handle": t["handle"], "thread_id": t["thread_id"], "timeout_ms": "15000"})
+    socket.native_lukk(l)
+    assert_eq(tekst(j["value"]), "ok")
+    returner ut
+}
+
+funksjon start() -> heiltall {
+    la token = kall("token", "POST /token", "200 OK", "{\"access_token\":\"abc\",\"token_type\":\"bearer\"}")
+    assert_eq(tekst(token["access_token"]), "abc")
+    la brukar = kall("brukar", "Bearer abc", "200 OK", "{\"id\":42,\"login\":\"ola\",\"name\":\"Ola\",\"email\":\"ola@example.com\"}")
+    assert_eq(tekst(brukar["provider_id"]), "42")
+    assert_eq(tekst(brukar["epost"]), "ola@example.com")
+    la avvist = kall("token", "code=kode1", "401 Unauthorized", "{\"error\":\"bad\"}")
+    assert(builtin.contains(tekst(avvist["feil"]), "401"))
+
+    // Skjemakoda svar, slik GitHub gjev når Accept ikkje blir følgd.
+    la fornya = kall("forny", "accept: application/json", "200 OK", "access_token=a%2Fb&token_type=bearer")
+    assert_eq(tekst(fornya["access_token"]), "a/b")
+    // GitHub svarar 200 på ein ugyldig kode, med feilen i kroppen.
+    la utan = kall("forny", "refresh_token=r1", "200 OK", "{\"error\":\"bad_refresh_token\"}")
+    assert(builtin.contains(tekst(utan["feil"]), "bad_refresh_token"))
+
+    assert(builtin.contains(router.route_page("/om", "Om", "Om oss", "<p>x</p>", ""), "rel=\"canonical\""))
+    skriv("test_oauth_loopback OK\n")
+    returner 0
+}

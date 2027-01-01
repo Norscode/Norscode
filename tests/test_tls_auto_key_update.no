@@ -1,0 +1,86 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.native_gap som transport
+bruk std.ed25519 som ed
+bruk tests.test_m2_tls_key_update som ku
+bruk tests.test_tls_record_rules som fixture
+bruk tests.test_tls_after_finished som handshake
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+
+funksjon unchanged(s,data) {
+    la saved = builtin.json_stringify(s) la rejected = usann
+    prøv { tls.krypter_app_med_oppdatering(s,data) } fang (e) { rejected = sann }
+    assert(rejected) assert_eq(builtin.json_stringify(s),saved)
+}
+funksjon check_pair(sender,receiver,rotate: boolsk) {
+    la old = builtin.json_stringify(sender["ck_ap"])
+    hvis sender["rolle"] == "tenar" { old = builtin.json_stringify(sender["sk_ap"]) }
+    la wire = tls.krypter_app_med_oppdatering(sender,[0,255,9])
+    la records = tls._split_records(wire)["records"]
+    la expected = hvis rotate da 2 ellers 1
+    assert_eq(lengde(records),expected)
+    for post i records {
+        la decoded = tls.dekrypter_app(receiver,post)
+        assert_eq(decoded["status"],"ok")
+        hvis decoded["type"] == 22 {
+            assert_eq(decoded["plaintext"][4],0)
+            assert(tls.post_handshake(receiver,decoded["plaintext"]))
+        } ellers {
+            assert_eq(decoded["type"],23) assert_eq(decoded["plaintext"][1],255)
+        }
+    }
+    assert_eq(sender["seq_w"],receiver["seq_r"])
+    assert(ikkje tls._flagg(sender,"key_update_pending"))
+    hvis rotate { assert_eq(sender["seq_w"],1) }
+    la name = hvis sender["rolle"] == "klient" da "ck_ap" ellers "sk_ap"
+    assert_eq(builtin.json_stringify(sender[name]),builtin.json_stringify(receiver[name]))
+    hvis rotate { assert(builtin.json_stringify(sender[name]) != old) }
+}
+funksjon start() -> heiltall {
+    for role i ["klient","tenar"] {
+        la opposite = hvis role == "klient" da "tenar" ellers "klient"
+        for mode i [0,1,2,3] {
+            la s = ku.peer(role) la r = ku.peer(opposite)
+            hvis mode == 1 eller mode == 3 { s["seq_w"] = rec.MAKS_SEKVENS() r["seq_r"] = rec.MAKS_SEKVENS() }
+            hvis mode == 2 eller mode == 3 { s["key_update_pending"] = sann }
+            check_pair(s,r,mode != 0)
+        }
+        la s = ku.peer(role) s["seq_w"] = rec.MAKS_SEKVENS() s["key_update_pending"] = sann
+        unchanged(s,[256]) unchanged(s,[-1])
+        s["seq_w"] = rec.MAKS_SEKVENS()+1 unchanged(s,[1])
+        s = ku.peer(role) s["write_closed"] = sann unchanged(s,[1])
+        s = ku.peer(role) s["fase"] = "feil" unchanged(s,[1])
+    }
+    skriv("M2 TLS automatic KeyUpdate stream rules OK\n")
+    returner 0
+}
+funksjon live() -> heiltall {
+    la rootseed = fixture.key(32) la ss = fixture.key(32) ss[0] = 70
+    la cs = fixture.key(32) cs[0] = 80
+    la root = ca.cert("Root","Root",ca.ca(-1,sann),[],ed.public_key(rootseed),rootseed)
+    la cert = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),rootseed)
+    la ctx = handshake.setup(root,cert,ss,cs) la c = ctx["c"] la s = ctx["s"]
+    la cr = tls.motta(c,ctx["flight"]) assert_eq(cr["status"],"ferdig")
+    assert_eq(tls.motta(s,cr["ut"])["status"],"ferdig")
+    for sender i [c,s] {
+        la receiver = hvis sender["rolle"] == "klient" da s ellers c
+        sender["seq_w"] = rec.MAKS_SEKVENS() receiver["seq_r"] = rec.MAKS_SEKVENS()
+        la result = tls.motta_app(receiver,tls.krypter_app_med_oppdatering(sender,[8]))
+        assert_eq(result["status"],"ok") assert_eq(lengde(result["meldingar"]),1)
+        assert_eq(result["meldingar"][0]["plaintext"][0],8)
+        assert_eq(sender["seq_w"],1) assert_eq(receiver["seq_r"],1)
+    }
+    # Test den faktiske sendebana mot ein ugyldig fd, utan nettverkstilkopling.
+    for rotating i [usann,sann] {
+        la state = ku.peer("klient")
+        hvis rotating { state["seq_w"] = rec.MAKS_SEKVENS() }
+        la result = transport._tls_send_app({"sess":state,"fd":-1},"test:invalid",[7])
+        assert_eq(result["status"],"feil") assert_eq(state["fase"],"feil")
+        assert(state["write_closed"]) assert(state["read_closed"])
+        assert(ikkje state["peer_verified"])
+        unchanged(state,[1])
+    }
+    skriv("M2 TLS automatic KeyUpdate lifecycle and send failure OK\n")
+    returner 0
+}

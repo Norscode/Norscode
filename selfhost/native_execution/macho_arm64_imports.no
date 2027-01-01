@@ -1,0 +1,191 @@
+// Norscode-eigde, avgrensa dyld-importar frå macOS libSystem.
+// Eigen API: den eksisterande importfrie Mach-O-emitteren er uendra.
+// Format: Apple dyld include/mach-o/fixup-chains.h, DYLD_CHAINED_PTR_64.
+bruk selfhost.native_execution.macho_arm64_emitter som macho
+
+funksjon les32(b, p: heiltall) -> heiltall {
+    returner b[p] | (b[p+1] << 8) | (b[p+2] << 16) | (b[p+3] << 24)
+}
+funksjon sett32(b, p: heiltall, v: heiltall) {
+    la i = 0
+    mens i < 4 { b[p+i] = (v >> (8*i)) & 255 i = i + 1 }
+}
+funksjon sett64(b, p: heiltall, v: heiltall) {
+    la i = 0
+    mens i < 8 { b[p+i] = (v >> (8*i)) & 255 i = i + 1 }
+}
+funksjon u16(b, v: heiltall) { macho.u8(b, v) macho.u8(b, v >> 8) }
+funksjon legg(b, data) { for v i data { macho.u8(b, v) } }
+funksjon kopi(b, a: heiltall, ende: heiltall) -> liste_heiltall {
+    la ut: liste_heiltall = []
+    la i = a
+    mens i < ende { legg_til(ut, b[i]) i = i + 1 }
+    returner ut
+}
+funksjon kontroller(importar: liste_tekst) {
+    hvis lengde(importar) < 1 eller lengde(importar) > 8 { kast "Mach-O: krev 1..8 OS-importar" }
+    la sett = {}
+    for namn i importar {
+        // Berre eksplisitte OS-traad-/klokkeprimitiv. Ingen valfri dylib eller dlsym.
+        hvis namn != "_pthread_create" og namn != "_pthread_join" og namn != "_pthread_self" og
+             namn != "_pthread_equal" og namn != "_pthread_detach" og namn != "_clock_gettime_nsec_np" og
+             namn != "_pthread_attr_init" og namn != "_pthread_attr_setstacksize" og
+             namn != "_pthread_attr_destroy" og namn != "_nanosleep" {
+            kast "Mach-O: OS-import ikkje tillaten: " + namn
+        }
+        hvis har_nokkel(sett, namn) { kast "Mach-O: duplikat OS-import" }
+        sett[namn] = sann
+    }
+}
+funksjon data_offset(kode_lengd: heiltall) -> heiltall {
+    hvis kode_lengd <= 0 eller kode_lengd > 67108792 { kast "Mach-O: ugyldig kodelengd" }
+    returner ((768 + kode_lengd + 16383) / 16384) * 16384
+}
+funksjon fixups(importar: liste_tekst, data_off: heiltall) -> liste_heiltall {
+    kontroller(importar)
+    returner _fixups(importar,data_off)
+}
+funksjon _fixups(importar: liste_tekst, data_off: heiltall) -> liste_heiltall {
+    la n = lengde(importar)
+    la ut: liste_heiltall = []
+    macho.u32(ut, 0) macho.u32(ut, 32) macho.u32(ut, 80)
+    macho.u32(ut, 80 + n*4) macho.u32(ut, n) macho.u32(ut, 1) macho.u32(ut, 0)
+    macho.u32(ut, 0)
+    // PAGEZERO, TEXT, DATA, LINKEDIT. Segment-info ligg på offset 56.
+    macho.u32(ut, 4) macho.u32(ut, 0) macho.u32(ut, 0) macho.u32(ut, 24) macho.u32(ut, 0)
+    macho.pad(ut, 56)
+    macho.u32(ut, 24) u16(ut, 16384) u16(ut, 2)
+    macho.u64(ut, data_off) macho.u32(ut, 0) u16(ut, 1) u16(ut, 0)
+    la name_off = 0
+    for namn i importar {
+        macho.u32(ut, 1 | (name_off << 9)) // libSystem ordinal 1, ikkje weak
+        name_off = name_off + lengde(namn) + 1
+    }
+    for namn i importar {
+        la i = 0
+        mens i < lengde(namn) { macho.u8(ut, builtin.char_code(builtin.slice(namn, i, i+1))) i = i + 1 }
+        macho.u8(ut, 0)
+    }
+    hvis lengde(ut) > 1024 { kast "Mach-O: importtabellen er for stor" }
+    returner ut
+}
+
+funksjon bygg_hode_hale(kode_n: heiltall, importar: liste_tekst) -> ordbok {
+    kontroller(importar)
+    returner _bygg_hode_hale(kode_n,importar)
+}
+// Separat fast AppKit-profil. Den ordinære pthread-porten held fram med å
+// avvise dlopen/dlsym; GUI-programmet eig dei konkrete rammeverk-/symbolvala.
+funksjon bygg_appkit_hode_hale(kode_n: heiltall) -> ordbok {
+    returner _bygg_hode_hale(kode_n,["_dlopen","_dlsym"])
+}
+funksjon bygg_gui_hode_hale(kode_n: heiltall, importar: liste_tekst) -> ordbok {
+    hvis lengde(importar)>10 { kast "AppKit: importtabell for stor" }
+    la seen = {}
+    for name i importar {
+        hvis har_nokkel(seen,name) { kast "AppKit: duplikat OS-import" }
+        seen[name] = sann
+        hvis name != "_dlopen" og name != "_dlsym" { kontroller([name]) }
+    }
+    hvis ikkje har_nokkel(seen,"_dlopen") eller ikkje har_nokkel(seen,"_dlsym") { kast "AppKit: manglande lastarpar" }
+    returner _bygg_hode_hale(kode_n,importar)
+}
+funksjon _bygg_hode_hale(kode_n: heiltall, importar: liste_tekst) -> ordbok {
+    la data_off = data_offset(kode_n)
+    la link_off = data_off + 16384
+    la sig_off = link_off + 4096
+    la sider = sig_off / 4096
+    la sig_n = 20 + 88 + lengde("norscode.aot") + 1 + 32*sider
+    la base = 0x100000000
+    la grunn = macho.bygg_hode_hale(kode_n + 72)
+    la gammal = grunn["hode"]
+    hvis lengde(gammal) != 696 { kast "Mach-O: basislayout endra; importlayout maa oppdaterast" }
+    la hode = kopi(gammal, 0, 32)
+    sett32(hode, 16, 17) sett32(hode, 20, les32(gammal, 20) + 72)
+    la p = 32
+    la data_lagd = usann
+    mens p < lengde(gammal) {
+        la cmd = les32(gammal, p)
+        la n = les32(gammal, p+4)
+        hvis n < 8 eller p+n > lengde(gammal) { kast "Mach-O: ugyldig basiskommando" }
+        la del = kopi(gammal, p, p+n)
+        hvis cmd == 0x19 og n == 152 {
+            sett64(del, 104, base + 768) sett64(del, 112, kode_n) sett32(del, 120, 768)
+        } ellers hvis cmd == 0x19 og n == 72 og p > 104 {
+            // Ny RW __DATA foer __LINKEDIT; kode og importpeikarar er skilde.
+            macho.u32(hode, 0x19) macho.u32(hode, 72) macho.fast_namn(hode, "__DATA")
+            macho.u64(hode, base+data_off) macho.u64(hode, 16384)
+            macho.u64(hode, data_off) macho.u64(hode, 16384)
+            macho.u32(hode, 3) macho.u32(hode, 3) macho.u32(hode, 0) macho.u32(hode, 0)
+            data_lagd = sann
+            sett64(del, 24, base+link_off)
+            sett64(del, 32, ((4096+sig_n+16383)/16384)*16384)
+            sett64(del, 40, link_off) sett64(del, 48, 4096+sig_n)
+        } ellers hvis cmd == 0x80000034 {
+            sett32(del, 8, link_off) sett32(del, 12, lengde(_fixups(importar, data_off)))
+        } ellers hvis cmd == 0x80000033 {
+            sett32(del, 8, link_off+1024)
+        } ellers hvis cmd == 2 {
+            sett32(del, 8, link_off+1072) sett32(del, 16, link_off+1104)
+        } ellers hvis cmd == 0x80000028 {
+            sett64(del, 8, 768)
+        } ellers hvis cmd == 0x26 {
+            sett32(del, 8, link_off+1136)
+        } ellers hvis cmd == 0x29 {
+            sett32(del, 8, link_off+1144)
+        } ellers hvis cmd == 0x1D {
+            sett32(del, 8, sig_off) sett32(del, 12, sig_n)
+        }
+        legg(hode, del)
+        p = p+n
+    }
+    hvis lengde(hode) != 768 eller ikkje data_lagd { kast "Mach-O: importhode er inkonsistent" }
+    la hale: liste_heiltall = []
+    la kode_ende = 768+kode_n
+    macho.pad(hale, data_off-kode_ende)
+    la i = 0
+    mens i < lengde(importar) {
+        la neste = 2
+        hvis i+1 == lengde(importar) { neste = 0 }
+        macho.u64(hale, (0-9223372036854775807-1) + (neste << 51) + i)
+        i = i+1
+    }
+    macho.pad(hale, link_off-kode_ende)
+    legg(hale, _fixups(importar, data_off))
+    macho.pad(hale, link_off+1024-kode_ende)
+    la exports = macho.exports_trie_exit()
+    exports[15] = 0x80 exports[16] = 0x06 // ULEB128 _main = 768
+    legg(hale, exports)
+    macho.pad(hale, link_off+1072-kode_ende)
+    // Gjenbruk nlist/stringtab, men oppdater den eksporterte _main-adressa.
+    la basis_link = kopi(grunn["hale"], data_off-(696+kode_n+72)+104, data_off-(696+kode_n+72)+168)
+    sett64(basis_link, 24, base+768)
+    legg(hale, basis_link)
+    macho.u8(hale, 0x80) macho.u8(hale, 0x06) macho.u8(hale, 0)
+    macho.pad(hale, sig_off-kode_ende)
+    returner {"hode":hode,"hale":hale,"data_offset":data_off,
+        "sider":sider,"signatur_offset":sig_off,"kode_lengd":kode_n,"signatur_lengd":sig_n}
+}
+funksjon bygg_delar(kode: liste_heiltall, importar: liste_tekst) -> ordbok {
+    la d = bygg_hode_hale(lengde(kode),importar)
+    la hashar: liste_heiltall = []
+    la i = 0
+    mens i < d["sider"] {
+        macho.legg_til_sidehash(hashar, macho.virtuell_side(d["hode"], kode, d["hale"], i*4096, (i+1)*4096))
+        i = i+1
+    }
+    returner {"hode":d["hode"],"hale":d["hale"],"data_offset":d["data_offset"],"signatur":macho.signatur_frå_hashar(d,hashar)}
+}
+funksjon skriv_program(sti: tekst, kode: liste_heiltall, importar: liste_tekst) -> heiltall {
+    returner skriv_program_delar(sti,[kode],lengde(kode),importar)
+}
+funksjon skriv_program_delar(sti: tekst, delar, kode_lengd: heiltall, importar: liste_tekst) -> heiltall {
+    la n = macho.skriv_program_layout(sti,delar,kode_lengd,bygg_hode_hale(kode_lengd,importar))
+    builtin.fil_sett_kjorbar(sti)
+    returner n
+}
+funksjon skriv_gui_program_delar(sti: tekst, delar, kode_lengd: heiltall, importar: liste_tekst) -> heiltall {
+    la n = macho.skriv_program_layout(sti,delar,kode_lengd,bygg_gui_hode_hale(kode_lengd,importar))
+    builtin.fil_sett_kjorbar(sti)
+    returner n
+}

@@ -355,10 +355,62 @@ funksjon absolutt_native(root: tekst, native: tekst) -> tekst {
     returner root + "/" + native
 }
 
-// køyr_native_async: same kontrakt som køyr_native ([kode, stdout, stderr]), men via
-// den levande async-ABI-en (norscode-native-process-v1). Returnerer tom liste når
-// ABI-en ikkje startar prosessen (eldre stage0) — då tek den synkrone vegen over.
-// Ved timeout: SIGKILL (9) → vent → close, slik at barnet ikkje blir forlate.
+// Kvitelista rå prosessfelt; aldri miljø, request eller handle.
+funksjon prosessdetaljar(svar, backend: tekst) -> ordbok {
+    la details = {"backend":backend}
+    for key i ["status","exit_code","error","error_detail","wall_ms","peak_rss_bytes","signal","pid"] {
+        hvis finnes_nøkkel(svar,key) { details[key] = svar[key] }
+    }
+    returner details
+}
+
+// Etter spawn skal feil aldri utløyse ny synkron køyring. Close reapar barnet.
+funksjon vent_native_async(handtak, timeout_ms: heiltall) -> liste_tekst {
+    la h = tekst(handtak["handle"])
+    la ut = "" la feil_ut = "" la siste = handtak
+    la start_ms = builtin.tid_ms() la drepen = usann
+    la details = {}
+    prøv {
+        mens tekst(siste["status"]) == "kjorer" {
+            siste = builtin.process_operation(process_abi.async_wait_request(h, 5000))
+            la bit = builtin.process_operation(process_abi.async_operation("read", h))
+            hvis finnes_nøkkel(bit, "stdout") { ut = ut + tekst(bit["stdout"]) }
+            hvis finnes_nøkkel(bit, "stderr") { feil_ut = feil_ut + tekst(bit["stderr"]) }
+            hvis tekst(siste["status"]) == "kjorer" og ikkje drepen og builtin.tid_ms() - start_ms > timeout_ms + 2000 {
+                builtin.process_operation(process_abi.async_signal_request(h, 9))
+                drepen = sann
+            }
+        }
+        la status = tekst(siste["status"])
+        details = prosessdetaljar(siste,"async") details["watchdog_kill"] = drepen
+        hvis status == "timeout" eller drepen {
+            builtin.process_operation(process_abi.async_signal_request(h, 9))
+            la reaped = builtin.process_operation(process_abi.async_wait_request(h, 2000))
+            details["after_timeout"] = prosessdetaljar(reaped,"async")
+        }
+        la rest = builtin.process_operation(process_abi.async_operation("read", h))
+        hvis finnes_nøkkel(rest, "stdout") { ut = ut + tekst(rest["stdout"]) }
+        hvis finnes_nøkkel(rest, "stderr") { feil_ut = feil_ut + tekst(rest["stderr"]) }
+        la closed = builtin.process_operation(process_abi.async_operation("close", h))
+        details["close"] = prosessdetaljar(closed,"async")
+        la kode = -1
+        hvis finnes_nøkkel(siste, "exit_code") { kode = til_tal_eller(tekst(siste["exit_code"]), -1) }
+        hvis status == "timeout" eller drepen { kode = 124 status = "timeout" }
+        hvis feil_ut == "" og finnes_nøkkel(siste, "error") { feil_ut = tekst(siste["error"]) }
+        hvis feil_ut == "" og status != "ferdig" { feil_ut = "prosessstatus: " + status }
+        returner [tekst_fra_heiltall(kode),ut,feil_ut,builtin.json_stringify(details)]
+    } fang (e) {
+        details = prosessdetaljar(siste,"async") details["collector_error"] = tekst(e)
+        prøv {
+            la closed = builtin.process_operation(process_abi.async_operation("close", h))
+            details["close"] = prosessdetaljar(closed,"async")
+        } fang (cleanup_error) { details["cleanup_error"] = tekst(cleanup_error) }
+        returner ["-1",ut,feil_ut+"\nasync innsamling feila: "+tekst(e),builtin.json_stringify(details)]
+    }
+    returner ["-1",ut,"async innsamling manglar"]
+}
+
+// Tom liste tyder berre at ingen async-prosess vart starta (eldre stage0).
 funksjon køyr_native_async(executable: tekst, root: tekst, miljø: ordbok_tekst,
                             timeout_ms: heiltall, minne: heiltall) -> liste_tekst {
     la areq = process_abi.async_spawn_request(executable, [], root, "", timeout_ms, 8388608)
@@ -367,40 +419,7 @@ funksjon køyr_native_async(executable: tekst, root: tekst, miljø: ordbok_tekst
     la handtak = {}
     prøv { handtak = builtin.process_operation(areq) } fang (e) { returner [] }
     hvis ikkje finnes_nøkkel(handtak, "status") eller tekst(handtak["status"]) != "kjorer" { returner [] }
-    la h = tekst(handtak["handle"])
-    la ut = ""
-    la feil_ut = ""
-    la siste = handtak
-    la start_ms = builtin.tid_ms()
-    la drepen = usann
-    mens tekst(siste["status"]) == "kjorer" {
-        siste = builtin.process_operation(process_abi.async_wait_request(h, 5000))
-        la bit = builtin.process_operation(process_abi.async_operation("read", h))
-        hvis finnes_nøkkel(bit, "stdout") { ut = ut + tekst(bit["stdout"]) }
-        hvis finnes_nøkkel(bit, "stderr") { feil_ut = feil_ut + tekst(bit["stderr"]) }
-        // Eiga tidsvakt i tillegg til ABI-en sin: drep hardt om barnet lever vidare.
-        hvis tekst(siste["status"]) == "kjorer" og ikkje drepen og
-           builtin.tid_ms() - start_ms > timeout_ms + 2000 {
-            prøv { builtin.process_operation(process_abi.async_signal_request(h, 9)) } fang (e) {}
-            drepen = sann
-        }
-    }
-    la status = tekst(siste["status"])
-    hvis status == "timeout" eller drepen {
-        // ABI-en rapporterer timeout; syt for at prosessen faktisk er borte.
-        prøv { builtin.process_operation(process_abi.async_signal_request(h, 9)) } fang (e) {}
-        prøv { builtin.process_operation(process_abi.async_wait_request(h, 2000)) } fang (e) {}
-    }
-    la rest = builtin.process_operation(process_abi.async_operation("read", h))
-    hvis finnes_nøkkel(rest, "stdout") { ut = ut + tekst(rest["stdout"]) }
-    hvis finnes_nøkkel(rest, "stderr") { feil_ut = feil_ut + tekst(rest["stderr"]) }
-    prøv { builtin.process_operation(process_abi.async_operation("close", h)) } fang (e) {}
-    la kode = -1
-    hvis finnes_nøkkel(siste, "exit_code") { kode = til_tal_eller(tekst(siste["exit_code"]), -1) }
-    hvis status == "timeout" eller drepen { kode = 124  status = "timeout" }
-    hvis feil_ut == "" og finnes_nøkkel(siste, "error") { feil_ut = tekst(siste["error"]) }
-    hvis feil_ut == "" og status != "ferdig" { feil_ut = "prosessstatus: " + status }
-    returner [tekst_fra_heiltall(kode), ut, feil_ut]
+    returner vent_native_async(handtak,timeout_ms)
 }
 
 funksjon køyr_native(root: tekst, native: tekst, miljø: ordbok_tekst,
@@ -433,7 +452,7 @@ funksjon køyr_native(root: tekst, native: tekst, miljø: ordbok_tekst,
     // kartet (barnet arvar berre foreldremiljøet) → compile-steget feilar der.
     hvis env("NC_TEST_ASYNC_SPAWN") == "1" {
         la asvar = køyr_native_async(executable, root, miljø, sekund * 1000, minne)
-        hvis lengde(asvar) == 3 { returner asvar }
+        hvis lengde(asvar) >= 3 { returner asvar }
     }
     prøv {
         la svar = builtin.process_spawn_argv(req)
@@ -443,7 +462,8 @@ funksjon køyr_native(root: tekst, native: tekst, miljø: ordbok_tekst,
         la feil = tekst(svar["stderr"])
         hvis feil == "" og finnes_nøkkel(svar, "error") { feil = tekst(svar["error"]) }
         hvis feil == "" og status != "ferdig" { feil = "prosessstatus: " + status }
-        returner [tekst_fra_heiltall(kode), tekst(svar["stdout"]), feil]
+        la details = prosessdetaljar(svar,"sync")
+        returner [tekst_fra_heiltall(kode), tekst(svar["stdout"]), feil, builtin.json_stringify(details)]
     } fang (e) {
         returner ["-1", "", "native spawn_argv feila: " + tekst(e)]
     }
@@ -463,6 +483,10 @@ funksjon treng_vm_bokhald(namn: tekst) -> bool {
 }
 
 funksjon test_vm_fast(namn: tekst) -> tekst {
+    // Denne testen måler TLS-sekvensering og ekte kryptografi. Full skyggeheap
+    // gjer byte-løkkene kvadratiske (M2: >300 s); eigne GC-testar held bokhaldet på.
+    // Eksplisitt NC_TEST_VM_FAST=0 bevarer høvet til å undersøkje den trege vegen.
+    hvis namn == "test_m2_tls_session_loopback.no" og env("NC_TEST_VM_FAST") != "0" { returner "1" }
     hvis env("NC_TEST_VM_FAST") == "1" og ikkje treng_vm_bokhald(namn) { returner "1" }
     returner "0"
 }
@@ -492,14 +516,19 @@ funksjon runtime_miljø(root: tekst) -> ordbok_tekst {
     la ut = {
         "TMPDIR": "/tmp",
         "NORSCODE_VM_FAST": "0",
+        "NORSCODE_VM_GUEST_FAST": "",
         "NORSCODE_RUN_DIRECT_HOST": "0",
         "NORSCODE_HOST_NCB_FILE": "",
         "NORSCODE_NCB_FILE": "",
         "NORSCODE_VM_SOURCE": "0",
+        "NORSCODE_VM_HOSTED": env("NORSCODE_VM_HOSTED"),
         "NORSCODE_ENABLE_EXEC_PROSESS": "1",
         "NORSCODE_NATIVE_MAX_DEPTH": maxdjupn,
         "NORSCODE_ROOT": root,
         "NORSCODE_VM_DISK_ROOT": root + ",.,/tmp,/private/tmp"
+    }
+    for key i ["NORSCODE_VM_MAX_TAIL_CALLS","NORSCODE_VM_MAX_FRAMES"] {
+        hvis env(key) != "" { ut[key] = env(key) }
     }
     // Streng atomport: post-reseed-sjekk / fersk-seed-lane set NC_REQUIRE_BN_MODEXP=1
     // i foreldre-env, og test_bigint_modexp_native skal då feile når seeden manglar
@@ -583,6 +612,28 @@ funksjon ny_state() -> ordbok_tekst {
     s["tb_ok"] = "0"
     s["tb_total"] = "0"
     returner s
+}
+
+// Kvalifisering krev at alle utelatingar utanom det deklarerte lane-filteret
+// er godkjende per fil og grunn: NC_TEST_ALLOWED_SKIPS="fil.no=grunn,...".
+funksjon registrer_hopp(s: ordbok_tekst, namn: tekst, grunn: tekst, lane_filter: bool) -> heiltall {
+    la tillaten = lane_filter
+    la unntak = builtin.split(env("NC_TEST_ALLOWED_SKIPS"), ",")
+    for rad i unntak {
+        hvis builtin.trim(rad) == namn + "=" + grunn { tillaten = sann }
+    }
+    hvis env("NC_TEST_QUALIFY") == "1" og ikkje tillaten {
+        auk(s, "fail")
+        linje("  FEIL " + namn + " (kvalifisering avviser hopp: " + grunn + ")")
+        returner 1
+    }
+    auk(s, "skip")
+    hvis ikkje har_nokkel(s, "skip:" + grunn) { s["skip:" + grunn] = "0" }
+    auk(s, "skip:" + grunn)
+    hvis env("NC_VERBOSE") == "1" eller env("NC_TEST_QUALIFY") == "1" {
+        linje("  SKIP " + namn + " (" + grunn + ")")
+    }
+    returner 0
 }
 
 funksjon legg_til_tal(s: ordbok_tekst, nøkkel: tekst, tal: heiltall) -> heiltall {
@@ -688,6 +739,35 @@ funksjon ekstra_tung_timeout(namn: tekst, timeout: tekst) -> tekst {
 }
 
 funksjon er_slow(namn: tekst) -> bool {
+    // M2: bygg NCB/AOT og to native worker-bilete frå kjelde før OS-køyring.
+    hvis namn == "test_arm64_worker_callback.no" { returner sann }
+    hvis namn == "test_arm64_worker_transfer.no" { returner sann }
+    hvis namn == "test_arm64_worker_task.no" { returner sann }
+    hvis namn == "test_arm64_worker_reuse.no" { returner sann }
+    hvis namn == "test_arm64_worker_queue.no" { returner sann }
+    hvis namn == "test_worker_pool_driver.no" { returner sann }
+    hvis namn == "test_worker_pool_text_driver.no" { returner sann }
+    hvis namn == "test_worker_pool_text_dispatch.no" { returner sann }
+    hvis namn == "test_worker_pool_adapter.no" { returner sann }
+    hvis namn == "test_worker_pool_program.no" { returner sann }
+    hvis namn == "test_worker_pool_builtin.no" { returner sann }
+    hvis namn == "test_shared_atomic_core.no" { returner sann }
+    hvis namn == "test_arm64_worker_values.no" { returner sann }
+    // Byggjer bit-hasharen og hashar 32 MiB i 33 korte prosessar (~40 s).
+    hvis namn == "test_platform_readiness_stor_fil.no" { returner sann }
+    // Kurve25519 i rein Norscode: 2–5 min per test (vart tidlegare stilt avbrotne i rask lane).
+    hvis namn == "test_x25519_rfc7748.no" eller namn == "test_ed25519_rfc8032.no" eller
+       namn == "test_x509_chain_ed25519.no" { returner sann }
+    // Køyrer heile kjeldekompilatoren i tolka VM: over 1 min lokalt, over 5 min på
+    // ein travel macOS-runner (tidsgrense i rask lane).
+    hvis namn == "test_fase2a_route_metadata.no" { returner sann }
+    // Genererer eit prosjekt og køyrer åtte testfiler i kvar sin prosess (om lag 2 min).
+    hvis namn == "test_startproject_prosjekttestar.no" { returner sann }
+    // P-384 i tolka VM: 1–4 min per test (under 1 s som native kode).
+    hvis namn == "test_ecdsa_p384.no" eller namn == "test_x509_chain_sha384.no" eller
+       namn == "test_x509_chain_rsa_sha384.no" { returner sann }
+    // M2: full ECDHE/Ed25519-sesjon tek om lag 100 s i VM-fast-modus.
+    hvis namn == "test_m2_tls_session_loopback.no" { returner sann }
     hvis er_tung_sjølvhost(namn) { returner sann }
     // Auditregresjonar køyrer fleire ekte prosessar/native kompileringar.
     hvis namn == "test_norsdb_tx_prosess.no" eller namn == "test_native_gc_sizeclasses.no" eller
@@ -713,8 +793,7 @@ funksjon er_slow(namn: tekst) -> bool {
     hvis namn == "test_pg_tls.no" { returner sann }
     hvis namn == "test_pg_integrasjon.no" { returner sann }
     // Rein-Norscode argon2 i native_gap: 24,4 s på R1 (direkte nc run, kald cache) mot
-    // fast-lanen sin 25 s-grense. Fast-lane-timeout blir SKIP (ikkje FEIL), så testen
-    // ville i praksis berre bli stille utsett der. Slow-lanen (NC_TEST_ALL) køyrer han
+    // fast-lanen sin 25 s-grense. Tidsavbrot er feil; slow-lanen (NC_TEST_ALL) køyrer han
     // (NC_TEST_SKIP_OPTIONAL_NATIVE_CRYPTO=0 som standard på Linux x86-64).
     hvis namn == "test_argon2_native.no" { returner sann }
     hvis namn == "test_chunk_2114.no" { returner sann }
@@ -1177,6 +1256,7 @@ funksjon runtime_capabilities(namn: tekst) -> tekst {
        namn == "test_incremental_module_cache_live.no" eller
        namn == "test_auth_full_mfa_norsdb.no" eller
        namn == "test_l5b_raw_bundler_metadata_filter.no" eller
+       namn == "test_m1_quality_gates.no" eller
        namn == "test_vm_fast_env_contract.no" {
         returner "env.read,env.write,process.exec,thread.spawn,net.tcp,net.dns,disk.read,disk.write,jit.execute"
     }
@@ -1197,9 +1277,8 @@ funksjon første_linje(t: tekst) -> tekst {
 }
 
 // Stille feil: ikkje-null exit (ikkje timeout 124) UTAN ei einaste byte på stdout/
-// stderr. Ein ekte Norscode-feil skriv alltid «norscode: …»; stille exit er
-// signaturen til ein barneprosess som døydde før runtime kom i gang (minne-/
-// ressurspress på delte CI-vertar). Éin retry + logg skil transient frå ekte.
+// stderr. Årsaka kan ikkje utleiast frå exit-koden åleine. Bevar input og
+// eksplisitte køyreparameter før retry, også når eit seinare forsøk består.
 // Vent (ms) utan å stole på vent.sov (no-op på committed seedar): sov fyrst, og
 // spinn på tid_ms for resten. Brukt berre for retry-pause etter stille exit.
 funksjon vent_ms(ms: heiltall) -> heiltall {
@@ -1247,6 +1326,80 @@ funksjon res_tekst(res: liste_tekst) -> tekst {
     returner out
 }
 
+// Berre eksplisitte, ikkje-hemmelege køyreparameter; aldri dump heile miljøet.
+funksjon stille_manifest(native: tekst, fil: tekst, ncb: tekst, timeout: tekst, miljø, forsøk: heiltall, res) -> ordbok {
+    la config = {}
+    for key i ["NORSCODE_VM_MAX_TAIL_CALLS","NORSCODE_VM_MAX_FRAMES","NORSCODE_VM_FAST","NORSCODE_VM_GUEST_FAST","NORSCODE_VM_HOSTED","NORSCODE_VM_SOURCE","NORSCODE_NATIVE_MAX_DEPTH","NORSCODE_VM_GC_THRESHOLD","NORSCODE_CMD","NORSCODE_FILE","NORSCODE_HOST_NCB_FILE","NORSCODE_NCB_FILE"] {
+        hvis finnes_nøkkel(miljø,key) { config[key] = miljø[key] }
+    }
+    returner {"schema":"norscode-silent-exit-v1","native":native,"source":fil,"input_original":ncb,"timeout_seconds":timeout,"attempt":forsøk,"exit_code":tekst(res[0]),"config":config}
+}
+funksjon bevar_stille_feil(root: tekst, native: tekst, fil: tekst, ncb: tekst, timeout: tekst, miljø, forsøk: heiltall, res) -> tekst {
+    hvis ikkje er_stille_feil(res) { returner "" }
+    prøv {
+        la parent = root+"/build/nc-test-failures"
+        hvis ikkje filops.lag_katalogar(parent) { kast "kunne ikkje lage diagnosemappe" }
+        la temp = native_fs.native_tempområde(parent,"silent-")
+        hvis temp["status"] != "created" { kast "kunne ikkje reservere diagnosemappe" }
+        la dir = parent+"/"+temp["relative"]
+        la ending = hvis builtin.ends_with(ncb,".json") da ".ncb.json" ellers ".ncb"
+        la copy = dir+"/input"+ending
+        la manifest = stille_manifest(native,fil,ncb,timeout,miljø,forsøk,res)
+        manifest["cwd"] = root
+        manifest["input_saved"] = filops.kopier(ncb,copy)
+        manifest["input_copy"] = "" manifest["input_sha256"] = "" manifest["native_sha256"] = ""
+        hvis manifest["input_saved"] {
+            manifest["input_copy"] = copy
+            manifest["input_sha256"] = builtin.sha256_bytes(builtin.fil_les_binær(copy))
+        }
+        hvis finst(native) { manifest["native_sha256"] = builtin.sha256_bytes(builtin.fil_les_binær(native)) }
+        fil_skriv(dir+"/stdout.txt",res[1]) fil_skriv(dir+"/stderr.txt",res[2])
+        fil_skriv(dir+"/manifest.json",builtin.json_stringify(manifest))
+        linje("  [SILENT-EXIT] "+test_namn(fil)+" forsøk "+tekst(forsøk)+": "+dir)
+        returner dir
+    } fang (e) { linje("  [SILENT-EXIT] kunne ikkje bevare diagnose: "+tekst(e)) }
+    returner ""
+}
+
+// Pure-lana må bevare input før opprydding, også ved signal og timeout.
+// Resultatet er uendra; diagnosefeil kan aldri gjere ein test grøn.
+funksjon bevar_pure_feil(root: tekst, native: tekst, fil: tekst, ncb: tekst, timeout: tekst, miljø, fase: tekst, res) -> tekst {
+    hvis lengde(res) < 3 { returner "" }
+    hvis tekst(res[0]) == "0" { returner "" }
+    prøv {
+        la parent = root+"/build/nc-test-failures"
+        hvis ikkje filops.lag_katalogar(parent) { kast "kunne ikkje lage diagnosemappe" }
+        la temp = native_fs.native_tempområde(parent,"pure-")
+        hvis temp["status"] != "created" { kast "kunne ikkje reservere diagnosemappe" }
+        la dir = parent+"/"+temp["relative"]
+        la manifest = stille_manifest(native,fil,ncb,timeout,miljø,0,res)
+        manifest["schema"] = "norscode-pure-failure-v1"
+        manifest["stage"] = fase
+        manifest["process_details_available"] = lengde(res) > 3
+        hvis lengde(res) > 3 { fil_skriv(dir+"/process.json",res[3]) }
+        manifest["cwd"] = root
+        manifest["input_saved"] = filops.kopier(ncb,dir+"/input.ncb.json")
+        manifest["input_copy"] = "" manifest["input_sha256"] = ""
+        hvis manifest["input_saved"] {
+            manifest["input_copy"] = dir+"/input.ncb.json"
+            manifest["input_sha256"] = builtin.sha256_bytes(builtin.fil_les_binær(dir+"/input.ncb.json"))
+        }
+        manifest["native_sha256"] = "" manifest["source_sha256"] = ""
+        hvis finst(native) { manifest["native_sha256"] = builtin.sha256_bytes(builtin.fil_les_binær(native)) }
+        hvis finst(fil) { manifest["source_sha256"] = builtin.sha256_bytes(builtin.fil_les_binær(fil)) }
+        manifest["host_saved"] = usann manifest["host_sha256"] = ""
+        hvis finnes_nøkkel(miljø,"NORSCODE_HOST_NCB_FILE") {
+            manifest["host_saved"] = filops.kopier(tekst(miljø["NORSCODE_HOST_NCB_FILE"]),dir+"/host.ncb.json")
+            hvis manifest["host_saved"] { manifest["host_sha256"] = builtin.sha256_bytes(builtin.fil_les_binær(dir+"/host.ncb.json")) }
+        }
+        fil_skriv(dir+"/stdout.txt",res[1]) fil_skriv(dir+"/stderr.txt",res[2])
+        fil_skriv(dir+"/manifest.json",builtin.json_stringify(manifest))
+        linje("  [PURE-FAILURE] "+test_namn(fil)+" "+fase+": "+dir)
+        returner dir
+    } fang (e) { linje("  [PURE-FAILURE] kunne ikkje bevare diagnose: "+tekst(e)) }
+    returner ""
+}
+
 // Køyr ein kompilert test-NCB (hybrid-vegen) med stille-exit-retry.
 funksjon køyr_ncb_steg(root: tekst, native: tekst, namn: tekst, fil: tekst, timeout: tekst, ncb_fil: tekst) -> liste_tekst {
     la run_miljø = runtime_miljø(root)
@@ -1257,12 +1410,14 @@ funksjon køyr_ncb_steg(root: tekst, native: tekst, namn: tekst, fil: tekst, tim
     run_miljø["NORSCODE_NCB_FILE"] = ncb_fil
     run_miljø["NORSCODE_ROOT"] = root
     la res = køyr_native(root, native, run_miljø, timeout)
+    bevar_stille_feil(root,native,fil,ncb_fil,timeout,run_miljø,0,res)
     la run_retry: heiltall = 0
     mens ikkje ok(res) og er_stille_feil(res) og run_retry < 2 {
         run_retry = run_retry + 1
         linje("  [RETRY " + tekst(run_retry) + "] " + test_namn(fil) + " køyre-steg stille exit " + tekst(res[0]))
         vent_ms(3000 * run_retry)
         res = køyr_native(root, native, run_miljø, timeout)
+        bevar_stille_feil(root,native,fil,ncb_fil,timeout,run_miljø,run_retry,res)
     }
     hvis ikkje ok(res) og er_stille_feil(res) { res[2] = "stille exit frå køyre-steg (ingen stdout/stderr)" }
     returner res
@@ -1509,40 +1664,32 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
     hvis env("NC_SKIP_HEAVY_COMPILE") == tekst_ein() og er_tung_compile(namn) {
         linje("  [HOPPA-TUNG] " + namn + " — for tung hybrid-compile på committed seed (dekt av fersk-seed-porten)")
         _framgang("SKIP-TUNG", namn)
-        auk(state, "skip")
-        returner 0
+        returner registrer_hopp(state, namn, "heavy-compile-deferral", usann)
     }
     hvis env("NC_SKIP_HEAVY_COMPILE") == tekst_ein() og er_committed_seed_ustabil(namn) {
         linje("  [HOPPA-PREEKS] " + namn + " — pre-eksisterande order-/env-feil på committed-seed full-shard (dekt av fersk-seed-porten)")
         _framgang("SKIP-PREEKS", namn)
-        auk(state, "skip")
-        returner 0
+        returner registrer_hopp(state, namn, "unstable-seed-deferral", usann)
     }
     // NC_TEST_ALL=1 køyrer HEILE suiten (komplett dekning i den parallelliserte
     // slow-lanen) — ingen lane-filter-skip.
     hvis env("NC_TEST_FILE") == "" og env("NC_TEST_ALL") != tekst_ein() {
         la er_treg = er_slow(namn) eller importerer_tung_db(fil, root)
         hvis slow_mode og ikkje er_treg {
-            auk(state, "skip")
-            returner 0
+            returner registrer_hopp(state, namn, "fast-test-in-slow-lane", sann)
         }
         hvis ikkje slow_mode og er_treg {
-            auk(state, "skip")
-            returner 0
+            returner registrer_hopp(state, namn, "slow-test-in-fast-lane", sann)
         }
     }
     hvis er_native_unsupported(namn) {
-        auk(state, "skip")
-        hvis env("NC_VERBOSE") == "1" {
-            la grunn = "native-unsupported"
-            hvis env("NC_TEST_SKIP_OPTIONAL_NATIVE_CRYPTO") == "1" og
+        la grunn = "native-unsupported"
+        hvis env("NC_TEST_SKIP_OPTIONAL_NATIVE_CRYPTO") == "1" og
                (namn == "test_argon2_native.no" eller namn == "test_acme_sign_native.no" eller
                 namn == "test_acme_verify_native.no" eller namn == "test_argon2id_differential_optional.no") {
-                grunn = "optional-native-crypto-adapter"
-            }
-            linje("  SKIP " + test_namn(fil) + " (" + grunn + ")")
+            grunn = "optional-native-crypto-adapter"
         }
-        returner 0
+        returner registrer_hopp(state, namn, grunn, usann)
     }
     hvis builtin.starts_with(namn, "test_vm_dynamic_loader") eller namn == "test_vm_plugin_capability_isolation.no" {
         klargjer_vm_loader_fixture(root, native)
@@ -1550,7 +1697,7 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
     hvis namn == "test_precompiled_vm_host_compat.no" eller namn == "test_precompiled_vm_payload_run.no" eller
        namn == "test_precompiled_vm_executor_host_run.no" {
         klargjer_runtime_payload(cache, root, native, "vm")
-        klargjer_runtime_payload(cache, root, native, "vm-executor")
+        klargjer_runtime_payload(cache, root, native, "vm-executor-hosted")
     }
 
     la res: liste_tekst = []
@@ -1584,11 +1731,15 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
         // gjeldande kjelde og har dual-lesaren (JSON/binær), men lesaren køyrer TOLKA i
         // vm_executor (og C-æra-vertane er JSON-berre): F3.6 held pure-lana eksplisitt på JSON.
         pure_compile["NORSCODE_NCB_BINARY"] = "0"
+        // Executoren er sjølv VM-kjelda og har ingen innbakt VM å løyse selfhost.vm.*-kall i:
+        // ein test som importerer selfhost.vm må ha heile modulen med i bunten.
+        pure_compile["NORSCODE_VM_HOSTED"] = "0"
         pure_compile["NORSCODE_CMD"] = "run"
         pure_compile["NORSCODE_FILE"] = hybrid
         la pure_comp = køyr_native(root, native, pure_compile, tekst_pure_timeout())
         hvis ikkje ok(pure_comp) {
             res = pure_comp
+            bevar_pure_feil(root,native,fil,pure_ncb,tekst_pure_timeout(),pure_compile,"compile",res)
         } ellers {
             la policy = pure_vm_policy(namn, root)
             la pure_run = runtime_miljø(root)
@@ -1613,7 +1764,10 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
             pure_run["NORSCODE_NCB_FILE"] = pure_ncb
             pure_run["NORSCODE_VM_SOURCE"] = "1"
             pure_run["NORSCODE_VM_QUIET"] = "1"
+            pure_run["NORSCODE_VM_GUEST_FAST"] = test_vm_fast(namn)
+            pure_run["NORSCODE_VM_FAST"] = "1"
             res = køyr_native(root, native, pure_run, tekst_pure_timeout())
+            bevar_pure_feil(root,native,fil,pure_ncb,tekst_pure_timeout(),pure_run,"run",res)
         }
         filops.slett_fil(pure_ncb)
     } ellers hvis builtin.ends_with(hybrid, ".no") {
@@ -1628,7 +1782,12 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
         la ncb = tmpdir + "/" + test_namn(fil) + ncb_ending
         la cache_ncb = cache_dir + "/" + test_namn(fil) + ncb_ending
         la cache_meta = cache_dir + "/" + test_namn(fil) + ".key"
-        la key = test_cache_key(cache, root, fil, hybrid, native) + ncb_ending
+        la vm_hosted = env("NORSCODE_VM_HOSTED")
+        // Desse regresjonane testar endra VM-kjelde, ikkje den eldre embedded VM-en.
+        hvis namn == "test_m1_json_contract.no" {
+            vm_hosted = "0"
+        }
+        la key = test_cache_key(cache, root, fil, hybrid, native) + ncb_ending + ":vm-hosted=" + vm_hosted
         la kompilert: bool = usann
         hvis use_cache og finst(cache_ncb) og finst(cache_meta) og trim(fil_les(cache_meta)) == key og cache_ncb_gyldig(cache_ncb) {
             ncb = cache_ncb
@@ -1648,10 +1807,17 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
             }
             la absolutt_test = absolutt_fil(root, fil)
             la compile_miljø = runtime_miljø(root)
+            compile_miljø["NORSCODE_VM_HOSTED"] = vm_hosted
             compile_miljø["NORSCODE_VM_FAST"] = "1"   // kompilatoren er verktøy, ikkje testobjektet (sjå kompilator_fast_modus)
             compile_miljø["NORSCODE_VM_CAPABILITIES"] = runtime_capabilities(namn)
             compile_miljø["NORSCODE_NATIVE_BIN"] = absolutt_native(root, native)
             compile_miljø["NORSCODE_HYBRID_ROOT"] = root
+            // This contract tests current VM initialization, not the installed
+            // host's older vm_runtime_init implementation. Include its source.
+            hvis namn == "test_vm_execution_limit_config.no" {
+                compile_miljø["NORSCODE_VM_HOSTED"] = "0"
+                compile_miljø["NORSCODE_USE_PRECOMPILED_SELFHOST"] = "0"
+            }
             compile_miljø["NORSCODE_HYBRID_SRC"] = absolutt_test
             compile_miljø["NORSCODE_HYBRID_OUT"] = ncb
             compile_miljø["NORSCODE_HYBRID_MODULE"] = "__main__"
@@ -1777,20 +1943,12 @@ funksjon køyr_test_indre(state: ordbok_tekst, cache, fil: tekst, root: tekst, n
         } ellers {
             skriv(".")
         }
-    } ellers hvis ikkje slow_mode og tekst(res[0]) == "124" {
-        // Fast-lane: ein test som overskrid per-test-timeouten er TREG, ikkje
-        // broten. Marker SKIP (ikkje FEIL) så fast-lanen aldri blir raud på treg-
-        // heit. Den komplette, parallelliserte slow-lanen (NC_TEST_ALL=1) køyrer
-        // testen med romsleg timeout og fangar ekte hengingar/feil.
-        auk(state, "skip")
-        hvis env("NC_TRACE_TESTS") == tekst_ein() {
-            linje("  SKIP " + test_namn(fil) + " (fast-lane-timeout-utsett til slow-lane)")
-        }
     } ellers {
         auk(state, "fail")
         tel_testar(state, rapport, tb_tal)
         linje("")
         linje("  FEIL " + test_namn(fil))
+        hvis tekst(res[0]) == "124" { linje("  Tidsgrense overskriden; testen er ikkje fullfoert (exit 124)") }
         hvis env("NC_VERBOSE") == tekst_ein() {
             linje(res_tekst(res))
             hvis testkoyrar { skriv_testrapport(rapport, " [exit " + tekst(res[0]) + "]") }
@@ -1885,6 +2043,17 @@ funksjon bruk_shard(shard: heiltall, shards: heiltall) -> bool {
     returner shard >= 0 og shards > 1
 }
 
+// Tids-/run-ID er berre etikett: kvart løp må eige si eksklusivt oppretta mappe.
+funksjon test_tempområde(root: tekst, run_id: tekst, shard: heiltall, shards: heiltall) -> tekst {
+    hvis ikkje filops.lag_katalogar(root+"/build") { returner "" }
+    la label = run_id
+    hvis label == "" { label = tekst_fra_heltall(builtin.tid_ms()) }
+    hvis bruk_shard(shard,shards) { label = label+"-shard-"+tekst_fra_heltall(shard) }
+    la temp = native_fs.native_tempområde(root+"/build","nc-test-tmp-"+label+"-")
+    hvis temp["status"] != "created" { returner "" }
+    returner root+"/build/"+temp["relative"]
+}
+
 funksjon start_konfigurert(shard_override: heiltall, shards_override: heiltall) -> heiltall {
     la root = konfig("NORSCODE_ROOT", "--root")
     hvis root == "" {
@@ -1918,12 +2087,8 @@ funksjon start_konfigurert(shard_override: heiltall, shards_override: heiltall) 
     hvis shards <= 0 { shards = til_tal_eller(konfig("NC_TEST_SHARDS", "--shards"), 0) }
     la tmpdir = env("NC_TEST_TMPDIR")
     hvis tmpdir == "" {
-        la run_id = konfig("NC_TEST_RUN_ID", "--run-id")
-        hvis run_id == "" { run_id = tekst_fra_heltall(builtin.tid_ms()) }
-        hvis bruk_shard(shard, shards) {
-            run_id = run_id + "-shard-" + tekst_fra_heltall(shard)
-        }
-        tmpdir = root + "/build/nc-test-tmp-" + run_id
+        tmpdir = test_tempområde(root,konfig("NC_TEST_RUN_ID","--run-id"),shard,shards)
+        hvis tmpdir == "" { linje("FEIL: kunne ikkje reservere unikt test-tempområde") returner 1 }
     }
     la cache_dir = env("NC_TEST_CACHE_DIR")
     hvis cache_dir == "" { cache_dir = root + "/build/nc-test-cache" }
@@ -1994,7 +2159,12 @@ funksjon start_konfigurert(shard_override: heiltall, shards_override: heiltall) 
     linje("  Bestått:  " + tekst_fra_heltall(pass_tal))
     linje("  Feilet:   " + tekst_fra_heltall(fail_tal))
     hvis skip_tal > 0 {
-        linje("  Hoppa:    " + tekst_fra_heltall(skip_tal) + "  (lane-filter/native-unsupported)")
+        linje("  Hoppa:    " + tekst_fra_heltall(skip_tal) + "  (delutval; grunnar nedanfor)")
+        for grunn i ["heavy-compile-deferral", "unstable-seed-deferral", "fast-test-in-slow-lane", "slow-test-in-fast-lane", "native-unsupported", "optional-native-crypto-adapter"] {
+            hvis har_nokkel(state, "skip:" + grunn) {
+                linje("    " + grunn + ": " + tekst_fra_heltall(hent_tal(state, "skip:" + grunn)))
+            }
+        }
     } ellers {
         linje("  Hoppa:    " + tekst_fra_heltall(skip_tal))
     }

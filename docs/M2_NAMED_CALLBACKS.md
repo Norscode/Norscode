@@ -1,0 +1,15 @@
+# M2 – navngitte AOT-callbacks på ARM64
+
+Videre kvalifisering av vanlige `CALL_VALUE`-kall, inkludert type-/aritetskontroll og runtimekast gjennom finally, finnes i [closure-kontrollene](M2_CLOSURE_GUARDS.md). Begrensningene nedenfor for standard-/restargumenter og linkerparitet gjelder fortsatt.
+
+2026-10-30: Ordinær ARM64-codegen senker nå `builtin.ncb_call_fn` for navngitte funksjoner til et faktisk indirekte AOT-kall. Dette fjerner stubbgrenen som blokkerte schedulerens filcallbacks. Funksjonsnavnet må være tekst og finnes i den kompilerte tabellen; argumenttallet må være nøyaktig likt funksjonens deklarerte parameterantall. Feil type, ukjent navn og feil aritet gir fangbare unntak før funksjonspekeren brukes. Ingen manglende argumenter fylles med null, og ukjente navn gir ikke null-fallback.
+
+Kall uten argumenter returnerer 0 som VM-armen. Navngitte kall støtter 0–64 funksjonsargumenter, med eksisterende AAPCS64-register-/stakkonvensjon; native prøver dekker blant annet null, ett og ni argumenter. Kallet oppretter ingen VM og bruker ingen C-/Python-hjelper. Det eksisterende PC-relative funksjonsoppslaget og feil-/unwind-rutinene gjenbrukes.
+
+Når dynamiske kall er nåbare, beholdes funksjonene i entry-modulen og eksakte, fullt kvalifiserte funksjonsnavn registrert som strengkonstanter i nåbare funksjoner. Nye callbackkropper skannes videre til et fikspunkt, slik at en registrert callback kan registrere en annen. Urelaterte biblioteksfunksjoner blir ikke automatisk røtter. Et vilkårlig, beregnet biblioteksnavn som aldri er registrert eller ellers nådd, kan derfor fortsatt gi «ukjent funksjon». Ingen implisitt navnealias-/namespace-søk er lagt til.
+
+Lambda-kropper utelates fra navnetabellen: et navn kan ikke omgå capture-konteksten. `ncb_call_fn` støtter nå også closure-verdier med 0–7 brukerargumenter og eksakt aritetskontroll. ARM64-closures har egen tagg 8 og 32 byte payload `[fn_addr, capture, aritet, reservert]`. Desimaltall beholder tagg 6 og avvises før payload brukes som peker. GC følger closure-data og capture-kartet etter samme layout; desimalpayload er et blad. Metodefelt med closures bruker den nye taggen, og `type` rapporterer `funksjon`.
+
+Den utvidede native prøven dekker null, ett og sju closure-argumenter, feil aritet, vanlig CALL_VALUE, metodefelt, finally/unwind og 64 closures med fanget kart og tekst over åtte eksplisitte GC-runder. Den består åtte prosesskjøringer med GC og én med bump-allokering, med null emitterstubber. [Closure-attestasjonen](attestations/m2-closure-callbacks-2026-10-30/README.md) bevarer resultatene. Closure-kall over sju argumenter, full VM-paritet for standard-/restargumenter, navneoppslag og utvidelse til alle batch-/pool-linkveier gjenstår. En linker som mangler det nye oppslaget feiler eksplisitt.
+
+[Attestasjonen](attestations/m2-named-callbacks-2026-10-30/README.md) samler kildetester, native callback-prøver og den nye fil-/prosesskjøringen. Den eksplisitte CLI-kandidaten brukes som bygger av aktuelle kodegenerator-/stdlib-kilder. Ingen ny full CLI med disse siste endringene er bygd eller promotert i denne runden. M2 som helhet er fortsatt åpen.

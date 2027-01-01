@@ -1,0 +1,116 @@
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.native_gap som gap
+
+funksjon bytes_n(n: heiltall, v: heiltall) -> liste_heiltall {
+    la ut: liste_heiltall = []
+    la i = 0
+    mens i < n { legg_til(ut, v) i = i + 1 }
+    returner ut
+}
+
+funksjon start() -> heiltall {
+    la raw = bytes_n(32, 7)
+    assert_eq(lengde(tls._rnd32()), 32)
+    la hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    la konvertert = tls._random_frå_hex(hex)
+    assert_eq(konvertert[0], 0)
+    assert_eq(konvertert[31], 31)
+    for feil_hex i ["", "00", hex + "00", "x" + builtin.slice(hex, 1, 64)] {
+        la avvist = usann
+        prøv { tls._random_frå_hex(feil_hex) } fang (e) { avvist = sann }
+        assert(avvist)
+    }
+    la uleseleg = {"status": "feil"}
+    assert(ikkje tls._verifiser_tillit(uleseleg, raw, []))
+    assert(ikkje tls._verifiser_tillit(uleseleg, raw, bytes_n(32, 8)))
+    // Ei rå nøkkel er aldri X.509-tillit; ho krev eksplisitt test_raw_peer_key.
+    assert(ikkje tls._verifiser_tillit(uleseleg, raw, raw))
+    assert(ikkje tls._verifiser_tillit(uleseleg, [1, 2, 3], [1, 2, 3]))
+    assert(ikkje tls._verifiser_vertsnamn(uleseleg, "norscode.example"))
+    la info = {"status": "ok", "sans": ["DNS:norscode.example"], "subject": "CN=anna.example"}
+    assert(tls._verifiser_vertsnamn(info, "norscode.example"))
+    assert(ikkje tls._verifiser_vertsnamn(info, "anna.example"))
+    la periode = {"status": "ok", "not_before": "2025-01-01T00:00:00Z", "not_after": "2027-01-01T00:00:00Z"}
+    assert(tls._gyldig_periode(periode, "2026-10-28T00:00:00Z"))
+    assert(ikkje tls._gyldig_periode(periode, "2028-01-01T00:00:00Z"))
+    assert(ikkje tls._gyldig_periode(periode, "2024-01-01T00:00:00Z"))
+    assert(ikkje tls._gyldig_periode({"status": "ok"}, "2026-10-28T00:00:00Z"))
+    assert(ikkje tls._gyldig_delt(bytes_n(32, 0)))
+    assert(ikkje tls._gyldig_delt([1]))
+    assert(tls._gyldig_delt(raw))
+    for d i [{}, {"priv": [1]}, {"priv": bytes_n(32, 256)}] {
+        la avvist = usann
+        prøv { tls.ny_klient(d) } fang (e) { avvist = sann }
+        assert(avvist)
+    }
+
+    // Oversize blir avvist straks headeren kjem, utan å vente på payload.
+    la s = {"fase": "start", "rolle": "tenar", "inbuf": [], "peer_verified": sann}
+    assert_eq(tls.motta(s, [23, 3, 3, 65, 1])["status"], "feil")
+    assert_eq(s["fase"], "feil")
+    assert_eq(s["peer_verified"], usann)
+    assert_eq(lengde(s["inbuf"]), 0)
+    assert_eq(tls.motta(s, [22, 3, 3, 0, 0])["status"], "feil")
+    assert_eq(tls.dekrypter_app(s, [])["status"], "feil")
+    la kasta = usann
+    prøv { tls.krypter_app(s, [1]) } fang (e) { kasta = sann }
+    assert(kasta)
+
+    // Fragmentert header ventar; full ugyldig record gjer feilen permanent.
+    la del = {"fase": "start", "rolle": "tenar", "inbuf": [], "peer_verified": usann}
+    assert_eq(tls.motta(del, [22, 3])["status"], "ventande")
+    assert_eq(tls.motta(del, [3, 0, 0])["status"], "feil")
+    assert_eq(del["fase"], "feil")
+    la bytefeil = {"fase": "start", "rolle": "tenar", "inbuf": [], "peer_verified": usann}
+    assert_eq(tls.motta(bytefeil, [256])["status"], "feil")
+
+    la key = bytes_n(32, 1)
+    la iv = bytes_n(12, 2)
+    for r i [[], [23, 3, 3, 0, 16], [23, 3, 3, 65, 1], [22, 3, 3, 0, 17], [23, 3, 1, 0, 17]] {
+        assert_eq(rec.dekrypter_post(key, iv, 0, r)["status"], "feil")
+        assert_eq(rec.dekrypter_post_aesgcm(bytes_n(16, 1), iv, 0, r)["status"], "feil")
+    }
+    kasta = usann
+    prøv { rec.krypter_post(key, iv, 0, 23, bytes_n(16385, 0)) } fang (e) { kasta = sann }
+    assert(kasta)
+    kasta = usann
+    prøv { rec.krypter_post(key, iv, -1, 23, []) } fang (e) { kasta = sann }
+    assert(kasta)
+
+    // Test faktisk kilde-dispatch: skal avvise før socket/OS-arbeid.
+    la manglar = gap.network_operation({"operation": "tls_connect", "host": "127.0.0.1", "port": "443"})
+    assert_eq(manglar["status"], "feil")
+    assert_inneholder(manglar["error"], "TLS CA file required")
+    la ugyldig = gap.network_operation({"operation": "tls_connect", "host": "127.0.0.1", "port": "443", "ca_file": "build/m2/missing-ca.pem"})
+    assert_eq(ugyldig["status"], "feil")
+    assert_inneholder(ugyldig["error"], "TLS CA unavailable or invalid")
+    // Delvise lesingar bevarer byte-resten, også NUL og 0xff.
+    la buffer = {}
+    la del1 = gap._tls_ta_plain(buffer, "tls-test", "read_hex", [0, 255, 65], 2)
+    assert_eq(del1["data_hex"], "00ff")
+    assert_eq(lengde(buffer["plainbuf"]), 1)
+    la del2 = gap._tls_ta_plain(buffer, "tls-test", "read_hex", buffer["plainbuf"], 2)
+    assert_eq(del2["data_hex"], "41")
+    assert_eq(lengde(buffer["plainbuf"]), 0)
+    assert_eq(gap._tls_ta_plain(buffer, "tls-test", "read_hex", [1], 0)["status"], "feil")
+    // Ticket-parseren krev eksplisitt etablert klient; ufullstendig kontekst blir avvist.
+    la ticket = [4, 0, 0, 14, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 1, 42, 0, 0]
+    assert(tls.post_handshake({"fase":"etablert","rolle":"klient"}, ticket))
+    la fragment = {"fase":"etablert","rolle":"klient"}
+    assert(tls.post_handshake(fragment, builtin.slice(ticket, 0, 7)))
+    assert(tls.post_handshake(fragment, builtin.slice(ticket, 7, lengde(ticket))))
+    assert_eq(lengde(fragment["postbuf"]), 0)
+    la blanding = builtin.slice(ticket, 0, lengde(ticket))
+    for b i [24, 0, 0, 1, 0] { legg_til(blanding, b) }
+    assert(ikkje tls.post_handshake({}, blanding))
+    assert(ikkje tls.post_handshake({}, [4, 0, 0, 0]))
+    la utan_id = gap.network_operation({"operation": "tls_listen", "host": "127.0.0.1", "port": "0"})
+    assert_eq(utan_id["status"], "feil")
+    assert_inneholder(utan_id["error"], "TLS certificate unavailable or invalid")
+    la feil_fil = gap.network_operation({"operation": "tls_listen", "cert_file": "build/m2/missing-cert.pem", "key_file": "build/m2/missing-key.pem"})
+    assert_eq(feil_fil["status"], "feil")
+    assert_inneholder(feil_fil["error"], "certificate unavailable")
+    skriv("M2 TLS fail-closed OK\n")
+    returner 0
+}

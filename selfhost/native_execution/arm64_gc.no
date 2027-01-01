@@ -20,7 +20,7 @@
 // (OFF_GRENSE). Alt som før var faste offsettar (vakt, bitmap, live-map, mark-stakk, soft/hard-
 // grensene og OOM-grensa i __gc_alloc) blir rekna ut frå G ved køyretid. Live-map-entryane er
 // 16 byte (adresse, storleik) i staden for pakka 8 byte, sidan offsettar over 4 GiB ikkje får
-// plass i 32 bit. Closures har tagg 6 på denne greina (same som desimaltal; sjå TAGG_CLOSURE).
+// plass i 32 bit. Closures har eigen tagg 8; desimaltal held tagg 6.
 //
 // Modulen importerer berre heap_layout (ingen sirkulær import): macho_arm64_codegen kallar
 // hit, ikkje omvendt. x86-lukkinga (native_codegen_v2) rører ikkje denne fila, so
@@ -125,18 +125,12 @@ funksjon VANDRINGSTAK() -> heiltall { returner 512 }                         // 
 funksjon STOR_GRENSE() -> heiltall { returner 1024 }
 funksjon KLASSAR() -> heiltall { returner 14 }                                // [128, 240)
 
-// NcVal-taggane markøren skil på. På denne greina (#204) har closures og desimaltal BEGGE
-// tagg 6 i ARM64-codegen-en (BUILD_LAMBDA: emit_ncval_alloc_ptr(…, 6); desimal: IEEE-bitane
-// som payload). a34-greina flytta closures til tagg 8; det har ikkje skjedd her. Markøren
-// behandlar difor tagg 6 som ein MOGLEG closure: payloaden blir berre følgd når han er ein
-// 16-aligna peikar i [gc_lo, bump) med minst 16 byte fram til bump (validering i
-// collect_rutine). Desimal-bitar som ser slik ut er subnormale tal (eksponent 0) i
-// heap-VA-området — i verste fall held dei eit objekt konservativt i live, som ein
-// stakk-verdi.
+// Closure tagg 8: payload er 32 byte [fn_addr, capture, aritet, liste-ABI].
+// Desimaltal (tagg 6) er blad; IEEE-bitane blir aldri tolka som closure-data.
 funksjon TAGG_TEKST() -> heiltall { returner 3 }
 funksjon TAGG_LISTE() -> heiltall { returner 4 }
 funksjon TAGG_KART() -> heiltall { returner 5 }
-funksjon TAGG_CLOSURE() -> heiltall { returner 6 }
+funksjon TAGG_CLOSURE() -> heiltall { returner 8 }
 // bytes (NC_BYTES, som x86): same layout som liste ([tal][elem-peikarar]); markøren følgjer
 // elementa som for ei liste.
 funksjon TAGG_BYTES() -> heiltall { returner 7 }
@@ -251,7 +245,22 @@ funksjon konst(k: liste_heiltall, rd: heiltall, v: heiltall) -> heiltall {
 }
 
 // Xrd = HEAP_VA (éin movz på begge mål: 0x10_0000_0000 / 0xC0_0000_0000).
-funksjon heap_va_reg(k: liste_heiltall, rd: heiltall, os: tekst) -> heiltall { returner konst(k, rd, heap_va(os)) }
+// Intern emitterkontekst macos-worker: x25 peikar etter private bool/int/null-cache.
+// Ingen CLI-plattform eller modulglobal override. Layouten er den same som entry.
+funksjon WORKER_GLOBAL_OFF() -> heiltall { returner 256 + 32 + 1048576 + 16 }
+funksjon heap_va_reg(k: liste_heiltall, rd: heiltall, os: tekst) -> heiltall {
+    hvis os == "macos-worker" {
+        hvis rd == 25 { kast "worker heapbase kan ikkje overskrive x25" }
+        w32(k, 0xD1440320 | rd) // sub Xrd,x25,#256,lsl #12 (1 MiB)
+        returner w32(k, e_sub_i(rd, rd, WORKER_GLOBAL_OFF()-1048576))
+    }
+    returner konst(k, rd, heap_va(os))
+}
+
+funksjon rutine_heapbase(k: liste_heiltall, rd: heiltall, os: tekst, base: heiltall) {
+    hvis os == "macos-worker" { heap_va_reg(k, rd, os) }
+    ellers { konst(k, rd, base) }
+}
 
 funksjon svc(k: liste_heiltall, os: tekst) -> heiltall {
     hvis os == "linux" { returner w32(k, 0xD4000001) }
@@ -293,7 +302,27 @@ funksjon fatal(k: liste_heiltall, melding: tekst, kode: heiltall, os: tekst) -> 
 // ── Kallesekvensar (emittert inline i funksjonar og rutinar) ─────────────────────────
 // Storleiken ligg i Xdst; etterpå ligg blokka (16-aligna, round16(storleik) byte) i Xdst.
 // Alle andre register og NZCV er bevarte. Xdst ∉ {x28, x30, sp}.
+// Sekvensen er lik for kvar (os, dst) og blir emittert titusenvis av gonger for nc_main.
+// Kryss-codegenen køyrer utan GC (2 GiB monoton heap), så ho blir rekna ut éin gong per
+// register; kopieringa av småtal (< 256, int-cachen) allokerer ingenting.
+la _ak_os = ""
+la _ak_bytes: liste = []
 funksjon alloc_kall(k: liste_heiltall, dst: heiltall, os: tekst) -> heiltall {
+    hvis _ak_os != os {
+        la ny: liste = []
+        la r = 0
+        mens r < 32 { legg_til(ny, []) r = r + 1 }
+        _ak_bytes = ny
+        _ak_os = os
+    }
+    la b: liste_heiltall = _ak_bytes[dst]
+    hvis lengde(b) == 0 { alloc_kall_sekvens(b, dst, os) }
+    la n = lengde(b)
+    la i = 0
+    mens i < n { legg_til(k, b[i]) i = i + 1 }
+    returner 0
+}
+funksjon alloc_kall_sekvens(k: liste_heiltall, dst: heiltall, os: tekst) -> heiltall {
     w32(k, e_stp_pre(dst, 30, 31, -16))                         // stp Xdst, x30, [sp, #-16]!
     heap_va_reg(k, dst, os)                                     // Xdst = HEAP_VA
     w32(k, e_ldr(dst, dst, OFF_ALLOCFN()))                      // Xdst = &__gc_alloc
@@ -435,6 +464,19 @@ funksjon init(k: liste_heiltall, bl_patchar, os: tekst) -> heiltall {
 // Inngang: [sp] = storleik, [sp+8] = kallaren sin x30 (urørt), x30 = retur. Utgang: [sp] =
 // blokk. Bevarer alle register og NZCV (lagrar x9–x17 + nzcv i ei 80 B-ramme).
 funksjon alloc_rutine(os: tekst) -> liste_heiltall {
+    returner alloc_rutine_for_heap(os, heap_va(os))
+}
+
+// Eksplisitt base for isolerte worker-kandidatar. Ingen modulglobal override:
+// fleire heap-kontekstar kan emitterast utan aa endre normalvegen.
+funksjon krev_worker_base(base: heiltall) {
+    hvis base < 4294967296 eller base % 16384 != 0 eller base > 140733193388032 {
+        kast "ARM64 GC: ugyldig worker-heapbase"
+    }
+}
+
+funksjon alloc_rutine_for_heap(os: tekst, base: heiltall) -> liste_heiltall {
+    krev_worker_base(base)
     la k: liste_heiltall = []
     w32(k, e_stp_pre(9, 10, 31, -80))
     w32(k, e_stp(11, 12, 31, 16))
@@ -447,7 +489,7 @@ funksjon alloc_rutine(os: tekst) -> liste_heiltall {
     w32(k, e_and_not15(9, 9))                                   // round16
     w32(k, 0xB5000049)                                          // cbnz x9, +2
     w32(k, e_movz(9, 16, 0))                                    // storleik 0 → 16
-    heap_va_reg(k, 10, os)                                      // x10 = HEAP_VA
+    rutine_heapbase(k, 10, os, base)                           // x10 = denne heap-konteksten
     // Segregerte fri-lister (sjå STOR_GRENSE/KLASSAR): x17 = adressa til hovud-slotten for
     // lista som blir vandra. Små førespurnad: den små lista (@40), så klasse 0, 1, … Stor
     // førespurnad: klasse(s), så høgare klassar. Kvar liste med tak VANDRINGSTAK.
@@ -572,6 +614,11 @@ funksjon alloc_rutine(os: tekst) -> liste_heiltall {
 // x21 = bitmap, x22/x23 = mark-stakk topp/slutt, x26 = mark-stakk-base, x24/x25 = live-
 // map skrivepeikar/slutt, x27 = live-map-base. gc_push (bl) brukar x0–x4.
 funksjon collect_rutine(os: tekst) -> liste_heiltall {
+    returner collect_rutine_for_heap(os, heap_va(os))
+}
+
+funksjon collect_rutine_for_heap(os: tekst, base: heiltall) -> liste_heiltall {
+    krev_worker_base(base)
     la k: liste_heiltall = []
     w32(k, e_sub_sp(256))
     la r = 0
@@ -582,7 +629,7 @@ funksjon collect_rutine(os: tekst) -> liste_heiltall {
     w32(k, e_stp(29, 30, 31, 224))
     w32(k, e_mrs_nzcv(9))
     w32(k, e_str(9, 31, 240))
-    heap_va_reg(k, 19, os)
+    rutine_heapbase(k, 19, os, base)
     w32(k, e_ldr(20, 19, OFF_GC_LO()))
     w32(k, e_str(28, 19, OFF_BUMP()))
     hvis spor_på() {
@@ -767,11 +814,11 @@ funksjon collect_rutine(os: tekst) -> liste_heiltall {
     b_til(k, l_elem)
     la l_clo = lengde(k)
     patch_bc(k, p_clo, l_clo, C_EQ())
-    payload_prolog(k, l_drain, 16)
+    payload_prolog(k, l_drain, 32)
     w32(k, e_tst15(11))
     bc_til(k, l_drain, C_NE())                                  // VALIDERING: closure-data frå __gc_alloc er 16-aligna
-    w32(k, e_movz(15, 16, 0))
-    rek(k, 11, 15, lm_ovf)                                      // live-map: (closure_data, 16)
+    w32(k, e_movz(15, 32, 0))
+    rek(k, 11, 15, lm_ovf)                                      // live-map: (closure_data, 32)
     w32(k, e_ldr(0, 11, 8))                                     // capture-kartet
     legg_til(push_kall, plass(k))
     b_til(k, l_drain)

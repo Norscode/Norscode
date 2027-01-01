@@ -1,0 +1,94 @@
+// Independent completeness/current-source check for an M2 runtime gate directory.
+bruk tools.m2_runtime_gate som gate
+bruk tools.m2_native_summary som snapshots
+funksjon expected_areas(selected: tekst) -> liste_tekst {
+    la areas = []
+    for id i gate.område() { hvis selected == "" eller selected == id { legg_til(areas,id) } }
+    returner areas
+}
+funksjon vurder(table: tekst, selected: tekst, manifest) -> ordbok {
+    la expected = expected_areas(selected) la wanted = {} la seen = {}
+    la errors = [] la rejected = [] la count = 0 la total = 0
+    for id i expected { wanted[id] = "yes" total = total+lengde(gate.testar(id)) }
+    la lines = builtin.split(table,"\n")
+    hvis lengde(lines) == 0 eller lines[0] != "area\tstatus\texit\texpected_tests\taccepted\twall_ms\tsource_stable" { legg_til(errors,"invalid result header") }
+    la index = 1
+    mens index < lengde(lines) {
+        la line = lines[index] index = index+1 hvis line == "" { fortsett }
+        la fields = builtin.split(line,"\t")
+        hvis lengde(fields) != 7 { legg_til(errors,"invalid result row") fortsett }
+        la id = fields[0]
+        hvis ikkje finnes_nøkkel(wanted,id) { legg_til(errors,"unexpected area: "+id) fortsett }
+        hvis finnes_nøkkel(seen,id) { legg_til(errors,"duplicate area: "+id) fortsett }
+        seen[id] = "yes" count = count+1
+        hvis fields[3] != tekst(lengde(gate.testar(id))) { legg_til(errors,"wrong test count: "+id) }
+        hvis fields[1] != "ferdig" eller fields[2] != "0" eller fields[4] != "sann" eller fields[6] != "sann" { legg_til(rejected,id) }
+    }
+    la missing = [] for id i expected { hvis ikkje finnes_nøkkel(seen,id) { legg_til(missing,id) } }
+    la metadata = manifest["schema"] == "norscode-m2-contracts-v2" og manifest["ncb_binary"] == "0" og manifest["cache"] == "0" og
+        (manifest["requested_vm_fast"] == "0" eller manifest["requested_vm_fast"] == "1") og
+        manifest["failed_areas"] == tekst(lengde(rejected)) og manifest["finished_ms"] != null og manifest["finished_ms"] != ""
+    la complete = lengde(expected) > 0 og count == lengde(expected) og lengde(missing) == 0 og lengde(errors) == 0
+    returner {"expected_areas":lengde(expected),"recorded_areas":count,"expected_tests":total,"missing":missing,"rejected":rejected,"errors":errors,
+        "complete":complete,"metadata_consistent":metadata,"accepted":complete og metadata og lengde(rejected) == 0}
+}
+funksjon matrix_child_ok(id: tekst, combined: tekst, rows: tekst, child, parent, controller) -> boolsk {
+    hvis controller["status"] != "ferdig" eller tekst(controller["exit_code"]) != "0" eller controller["stderr"] != "" { returner usann }
+    hvis child["selected_area"] != id eller ikkje vurder(rows,id,child)["accepted"] { returner usann }
+    for key i ["vm_hosted","requested_vm_fast","test_timeout_seconds","outer_timeout_ms","profile"] {
+        hvis child[key] != parent[key] { returner usann }
+    }
+    la lines = builtin.split(rows,"\n")
+    returner lengde(lines) == 3 og builtin.contains(combined,"\n"+lines[1]+"\n")
+}
+funksjon start() -> heiltall {
+    la root = tekst(builtin.system_info()["cwd"])
+    la dir = miljo_hent("NC_RUNTIME_EVIDENCE")
+    assert(builtin.starts_with(dir,"/"))
+    la manifest = {}
+    for line i builtin.split(fil_les(dir+"/manifest.tsv"),"\n") {
+        hvis line == "" { fortsett } la fields = builtin.split(line,"\t")
+        assert_eq(lengde(fields),2) assert(ikkje finnes_nøkkel(manifest,fields[0])) manifest[fields[0]] = fields[1]
+    }
+    la result = vurder(fil_les(dir+"/results.tsv"),tekst(manifest["selected_area"]),manifest)
+    la current = {}
+    hvis finnes_nøkkel(manifest,"controller_strategy") og result["complete"] {
+        prøv {
+            assert_eq(manifest["controller_strategy"],"isolated-area-v1")
+            assert_eq(builtin.sha256_bytes(builtin.fil_les_binær(root+"/tools/m2_runtime_matrix.no")),manifest["matrix_sha256"])
+            assert_eq(builtin.sha256_bytes(builtin.fil_les_binær(manifest["controller_path"])),manifest["controller_sha256"])
+            for id i expected_areas(tekst(manifest["selected_area"])) {
+                la child = {}
+                for line i builtin.split(fil_les(dir+"/"+id+".manifest.tsv"),"\n") {
+                    hvis line == "" { fortsett } la f = builtin.split(line,"\t")
+                    assert_eq(lengde(f),2) assert(ikkje finnes_nøkkel(child,f[0])) child[f[0]] = f[1]
+                }
+                assert(matrix_child_ok(id,fil_les(dir+"/results.tsv"),fil_les(dir+"/"+id+".results.tsv"),child,manifest,builtin.json_parse_raw(fil_les(dir+"/"+id+".controller.json"))))
+            }
+        } fang (e) {
+            legg_til(result["errors"],"invalid isolated controller evidence")
+            result["complete"] = usann result["accepted"] = usann
+        }
+    }
+    hvis result["complete"] {
+        for id i expected_areas(tekst(manifest["selected_area"])) {
+            prøv {
+                la before = snapshots.les_snapshot(dir+"/"+id+".hashes-before.tsv")
+                la after = snapshots.les_snapshot(dir+"/"+id+".hashes-after.tsv")
+                assert(gate.hashar_like(before,after))
+                for path i nøkler(before) {
+                    hvis ikkje finnes_nøkkel(current,path) { current[path] = builtin.sha256_bytes(builtin.fil_les_binær(root+"/"+path)) }
+                    assert_eq(current[path],before[path])
+                }
+                la res = {"status":"ferdig","exit_code":"0","stdout":fil_les(dir+"/"+id+".stdout.log"),"stderr":fil_les(dir+"/"+id+".stderr.log")}
+                assert(gate.godkjent(res,lengde(gate.testar(id))))
+            } fang (e) {
+                legg_til(result["errors"],"invalid raw evidence/current source: "+id)
+                result["complete"] = usann result["accepted"] = usann
+            }
+        }
+    }
+    fil_skriv(dir+"/summary.json",builtin.json_stringify(result))
+    skriv("Runtime evidence: "+tekst(result["recorded_areas"])+"/"+tekst(result["expected_areas"])+" areas, "+tekst(result["expected_tests"])+" expected tests, accepted="+tekst(result["accepted"])+"\n")
+    hvis ikkje result["accepted"] { returner 1 } returner 0
+}

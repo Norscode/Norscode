@@ -1,0 +1,399 @@
+// tools/nc_update.no — `nc update`: hald ein installert Norscode oppdatert
+//
+// Flyt: finn utgåvene på GitHub → vel nyaste stabile for plattforma → last ned
+// over kontrollert HTTPS → sjekk SHA-256 (både .sha256-fila og GitHub sitt eige
+// digest) → tools/install_release.no pakkar ut ved sida av, prøvekøyrer og
+// aktiverer med eitt atomisk lenkjebyte. Feilar eitt ledd, er den gamle utgåva
+// urørt. Alt er rein Norscode: ingen curl, tar eller openssl.
+//
+// Argumenta kjem i NC_VERKTOY_ARGV, eitt per linje.
+
+bruk std.http_download som nedlasting
+bruk std.socket som socket
+bruk std.runtime_filesystem som native_fs
+bruk tools.install_release som installasjon
+bruk tools.release_arkiv som arkiv
+
+la _API = "https://api.github.com/repos/norscode/norscode/releases?per_page=100"
+
+funksjon linje(melding: tekst) -> heiltall { skriv(melding + "\n") returner 0 }
+funksjon env(namn: tekst) -> tekst {
+    prøv { returner miljo_hent(namn) } fang (e) { returner "" }
+    returner ""
+}
+
+funksjon bruk_tekst() -> tekst {
+    returner "bruk: nc update [--check] [--version <versjon>] [--rollback] [--prefix <mappe>] [<pakke.tar>]"
+}
+
+// ── Versjonar (semver) ──────────────────────────────────────────────────
+funksjon _berre_siffer(t: tekst) -> boolsk {
+    hvis t == "" eller lengde(t) > 9 { returner usann }
+    la i = 0
+    mens i < lengde(t) {
+        hvis builtin.index_of("0123456789", builtin.slice(t, i, i + 1)) < 0 { returner usann }
+        i = i + 1
+    }
+    returner sann
+}
+
+// "v1.2.3-rc.1+bygg" → {"ok", "tal": [1,2,3], "pre": ["rc","1"]}
+funksjon tolk_versjon(v: tekst) -> ordbok_tekst {
+    la t = builtin.trim(v)
+    hvis builtin.starts_with(t, "v") { t = builtin.slice(t, 1, lengde(t)) }
+    la pluss = builtin.index_of(t, "+")
+    hvis pluss >= 0 { t = builtin.slice(t, 0, pluss) }
+    la pre: liste_tekst = []
+    la strek = builtin.index_of(t, "-")
+    hvis strek >= 0 {
+        pre = builtin.split(builtin.slice(t, strek + 1, lengde(t)), ".")
+        t = builtin.slice(t, 0, strek)
+        for p i pre { hvis p == "" { returner {"ok": usann, "tal": [], "pre": []} } }
+    }
+    la delar = builtin.split(t, ".")
+    la tal: liste_heiltall = []
+    hvis lengde(delar) != 3 { returner {"ok": usann, "tal": [], "pre": []} }
+    for d i delar {
+        hvis ikkje _berre_siffer(d) { returner {"ok": usann, "tal": [], "pre": []} }
+        legg_til(tal, heltall_fra_tekst(d))
+    }
+    returner {"ok": sann, "tal": tal, "pre": pre}
+}
+
+funksjon _tekst_cmp(a: tekst, b: tekst) -> heiltall {
+    la i = 0
+    mens i < lengde(a) og i < lengde(b) {
+        la x = builtin.char_code(builtin.slice(a, i, i + 1))
+        la y = builtin.char_code(builtin.slice(b, i, i + 1))
+        hvis x < y { returner -1 }
+        hvis x > y { returner 1 }
+        i = i + 1
+    }
+    hvis lengde(a) < lengde(b) { returner -1 }
+    hvis lengde(a) > lengde(b) { returner 1 }
+    returner 0
+}
+
+// -1, 0 eller 1 etter semver 2.0 §11. Begge må vere gyldige.
+funksjon versjon_cmp(a: tekst, b: tekst) -> heiltall {
+    la va = tolk_versjon(a)
+    la vb = tolk_versjon(b)
+    la i = 0
+    mens i < 3 {
+        hvis va["tal"][i] < vb["tal"][i] { returner -1 }
+        hvis va["tal"][i] > vb["tal"][i] { returner 1 }
+        i = i + 1
+    }
+    la pa = va["pre"]
+    la pb = vb["pre"]
+    hvis lengde(pa) == 0 og lengde(pb) == 0 { returner 0 }
+    hvis lengde(pa) == 0 { returner 1 }
+    hvis lengde(pb) == 0 { returner -1 }
+    i = 0
+    mens i < lengde(pa) og i < lengde(pb) {
+        la x = tekst(pa[i])
+        la y = tekst(pb[i])
+        la xt = _berre_siffer(x)
+        la yt = _berre_siffer(y)
+        la c = 0
+        hvis xt og yt {
+            la xn = heltall_fra_tekst(x)
+            la yn = heltall_fra_tekst(y)
+            hvis xn < yn { c = -1 }
+            hvis xn > yn { c = 1 }
+        } ellers hvis xt { c = -1 } ellers hvis yt { c = 1 } ellers { c = _tekst_cmp(x, y) }
+        hvis c != 0 { returner c }
+        i = i + 1
+    }
+    hvis lengde(pa) < lengde(pb) { returner -1 }
+    hvis lengde(pa) > lengde(pb) { returner 1 }
+    returner 0
+}
+
+// ── Val av utgåve ───────────────────────────────────────────────────────
+funksjon pakkenamn(versjon: tekst, plattform: tekst) -> tekst {
+    returner "norscode-language-" + versjon + "-" + plattform + ".tar"
+}
+
+funksjon _felt(post, namn: tekst) -> tekst {
+    hvis post == null eller ikkje finnes_nøkkel(post, namn) eller post[namn] == null { returner "" }
+    returner tekst(post[namn])
+}
+
+// Nyaste stabile utgåve med pakke og sjekksum for plattforma, eller akkurat
+// `ønskt`. Utkast blir aldri valde; førehandsutgåver berre når dei er namngjevne.
+funksjon vel_utgåve(utgåver, plattform: tekst, ønskt: tekst) -> ordbok_tekst {
+    la best: ordbok_tekst = {"versjon": ""}
+    for u i utgåver {
+        la tag = _felt(u, "tag_name")
+        la versjon = tag
+        hvis builtin.starts_with(versjon, "v") { versjon = builtin.slice(versjon, 1, lengde(versjon)) }
+        la tolka = tolk_versjon(versjon)
+        la aktuell = tolka["ok"] og u["draft"] != sann
+        hvis ønskt == "" {
+            aktuell = aktuell og u["prerelease"] != sann og lengde(tolka["pre"]) == 0
+        } ellers { aktuell = aktuell og versjon == ønskt }
+        hvis aktuell og (best["versjon"] == "" eller versjon_cmp(versjon, best["versjon"]) > 0) {
+            la namn = pakkenamn(versjon, plattform)
+            la url = ""
+            la sha_url = ""
+            la digest = ""
+            la storleik = "0"
+            for a i u["assets"] {
+                hvis _felt(a, "name") == namn {
+                    url = _felt(a, "browser_download_url")
+                    digest = _felt(a, "digest")
+                    storleik = _felt(a, "size")
+                }
+                hvis _felt(a, "name") == namn + ".sha256" { sha_url = _felt(a, "browser_download_url") }
+            }
+            hvis url != "" og sha_url != "" {
+                best = {"versjon": versjon, "namn": namn, "url": url, "sha_url": sha_url, "digest": digest, "storleik": storleik}
+            }
+        }
+    }
+    returner best
+}
+
+// ── Nett ────────────────────────────────────────────────────────────────
+funksjon _lokal(url: tekst) -> boolsk {
+    returner builtin.starts_with(url, "http://127.0.0.1:") eller builtin.starts_with(url, "http://localhost:")
+}
+
+// https alltid; http berre mot eiga maskin, og berre når kjelda sjølv er lokal.
+funksjon trygg_url(url: tekst, kjelde: tekst) -> boolsk {
+    hvis builtin.starts_with(url, "https://") { returner sann }
+    returner _lokal(url) og _lokal(kjelde)
+}
+
+funksjon ca_fil() -> tekst {
+    for namn i ["NORSCODE_TLS_CA_FILE", "SSL_CERT_FILE"] {
+        la sti = env(namn)
+        hvis sti != "" { returner sti }
+    }
+    for sti i ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt"] {
+        hvis installasjon.fil_finst(sti) { returner sti }
+    }
+    returner ""
+}
+
+// Eldre køyretider koplar til utan å kontrollere sertifikatet. Ei kontrollerande
+// køyretid nektar ei CA-fil som ikkje finst før ho opnar tilkoplinga; ei eldre
+// prøver å kople til (port 1 på eiga maskin) og gjev ein annan feil.
+funksjon kontrollerer_tls() -> boolsk {
+    prøv {
+        la h = socket.native_tls_tilkoble("127.0.0.1", 1, "localhost", "/finst-ikkje/norscode-ca.pem")
+        hvis builtin.starts_with(tekst(h["error"]), "TLS CA unavailable") { returner sann }
+        hvis h["status"] != "feil" { socket.native_lukk(h) }
+    } fang (e) { }
+    returner usann
+}
+
+funksjon _hent(url: tekst, mål: tekst, maks: heiltall, timeout: heiltall, framdrift: heiltall) -> boolsk {
+    la r = nedlasting.last_ned_med_framdrift(url, {"Accept": "application/octet-stream, application/json"},
+        mål, maks, timeout, ca_fil(), framdrift)
+    hvis r["status"] == "ok" { returner sann }
+    linje("Nedlastinga feila: " + tekst(r["error"]))
+    returner usann
+}
+
+// ── Kva er installert ───────────────────────────────────────────────────
+// Prefikset er mappa med `current`. Køyretida ligg i <prefix>/releases/<namn>.
+funksjon finn_prefix(root: tekst) -> tekst {
+    hvis installasjon.aktiv_utgåve(root) != "" { returner root }
+    // Siste førekomst: prefikset kan sjølv ha /releases/ i stien.
+    la delar = builtin.split(root, "/releases/")
+    hvis lengde(delar) > 1 {
+        la mogleg = builtin.slice(root, 0, lengde(root) - lengde(tekst(delar[lengde(delar) - 1])) - 10)
+        hvis installasjon.aktiv_utgåve(mogleg) != "" { returner mogleg }
+    }
+    // Installasjon frå før lenkjeoppsettet: kopiar i rota og ei releases-mappe.
+    hvis installasjon.fil_finst(root + "/releases") og installasjon.fil_finst(root + "/current") { returner root }
+    returner ""
+}
+
+funksjon installert_versjon(mappe: tekst) -> tekst {
+    prøv {
+        la u = builtin.json_parse_raw(builtin.fil_les(mappe + "/norscode-utgave.json"))
+        hvis _felt(u, "versjon") != "" { returner _felt(u, "versjon") }
+    } fang (e) { }
+    prøv {
+        for l i builtin.split(builtin.fil_les(mappe + "/norcode.toml"), "\n") {
+            hvis builtin.starts_with(l, "version") {
+                la delar = builtin.split(l, "\"")
+                hvis lengde(delar) >= 3 { returner tekst(delar[1]) }
+            }
+        }
+    } fang (e) { }
+    returner ""
+}
+
+funksjon tolk_argument(linjer_inn: tekst) -> ordbok_tekst {
+    la ut: ordbok_tekst = {"status": "ok", "check": "", "rollback": "", "versjon": "", "prefix": "", "arkiv": ""}
+    la args: liste_tekst = []
+    for a i builtin.split(linjer_inn, "\n") { hvis a != "" { legg_til(args, a) } }
+    la i = 0
+    mens i < lengde(args) {
+        la a = args[i]
+        la felt = ""
+        hvis a == "--check" { ut["check"] = "1" }
+        ellers hvis a == "--rollback" { ut["rollback"] = "1" }
+        ellers hvis a == "--version" { felt = "versjon" }
+        ellers hvis a == "--prefix" { felt = "prefix" }
+        ellers hvis builtin.starts_with(a, "-") eller ut["arkiv"] != "" { ut["status"] = "feil" }
+        ellers { ut["arkiv"] = a }
+        hvis felt != "" {
+            hvis i + 1 >= lengde(args) { ut["status"] = "feil" }
+            ellers { i = i + 1  ut[felt] = args[i] }
+        }
+        i = i + 1
+    }
+    la val = 0
+    for f i ["check", "rollback", "arkiv"] { hvis ut[f] != "" { val = val + 1 } }
+    hvis val > 1 eller (ut["versjon"] != "" og (ut["rollback"] != "" eller ut["arkiv"] != "")) { ut["status"] = "feil" }
+    hvis builtin.starts_with(ut["versjon"], "v") { ut["versjon"] = builtin.slice(ut["versjon"], 1, lengde(ut["versjon"])) }
+    hvis ut["versjon"] != "" og ikkje tolk_versjon(ut["versjon"])["ok"] { ut["status"] = "feil" }
+    returner ut
+}
+
+funksjon plattform() -> tekst {
+    prøv {
+        la info = builtin.system_info()
+        la arm = tekst(info["machine"]) == "arm64" eller tekst(info["machine"]) == "aarch64"
+        hvis tekst(info["system"]) == "Darwin" og arm { returner "macos-arm64" }
+        hvis tekst(info["system"]) == "Linux" og arm { returner "linux-arm64" }
+        hvis tekst(info["system"]) == "Linux" { returner "linux-x86_64" }
+    } fang (e) { }
+    returner ""
+}
+
+// Exit: 0 = oppdatert eller alt nyast, 10 = --check fann ei ny, 1 = feil.
+funksjon start() -> heiltall {
+    la arg = tolk_argument(env("NC_VERKTOY_ARGV"))
+    hvis arg["status"] != "ok" { linje(bruk_tekst()) returner 1 }
+
+    la root = env("NORSCODE_ROOT")
+    la prefix = arg["prefix"]
+    hvis prefix == "" { prefix = finn_prefix(root) }
+    hvis prefix == "" {
+        hvis installasjon.fil_finst(root + "/.git") eller installasjon.fil_finst(root + "/bootstrap/stage0") {
+            linje("Dette er eit kjeldetre, ikkje ein installasjon. Hent endringar med git pull,")
+            linje("eller vel ein installasjon med --prefix <mappe>.")
+            returner 1
+        }
+        prefix = env("HOME") + "/.local/share/norscode"
+    }
+
+    hvis arg["rollback"] != "" { returner installasjon.rull_tilbake(prefix) }
+
+    hvis arg["arkiv"] != "" {
+        la kode = installasjon.installer(arg["arkiv"], prefix)
+        hvis kode == 0 { installasjon.rydd(prefix) }
+        returner kode
+    }
+    returner fra_nett(prefix, arg)
+}
+
+funksjon fra_nett(prefix: tekst, arg: ordbok_tekst) -> heiltall {
+    la api = env("NORSCODE_UPDATE_URL")
+    hvis api == "" { api = _API }
+    hvis ikkje trygg_url(api, api) { linje("Oppdateringskjelda må bruke https") returner 1 }
+    la vert = plattform()
+    hvis vert == "" { linje("Det finst ingen utgåvepakkar for denne plattforma") returner 1 }
+    hvis ikkje _lokal(api) og ikkje kontrollerer_tls() {
+        linje("Denne køyretida kontrollerer ikkje TLS-sertifikat, så nedlasting over nett er stengd.")
+        linje("Last ned " + pakkenamn("<versjon>", vert) + " og .sha256-fila, og køyr: nc update <pakke.tar>")
+        returner 1
+    }
+    _rydd_nedlastingar(prefix)
+    la mappe = prefix + "/.nedlasting-" + tekst_fra_heiltall(builtin.tid_ms()) + "-" + builtin.random_hex(8)
+    hvis ikkje installasjon.lag_katalog_native(mappe) { linje("Kan ikkje skrive til " + prefix) returner 1 }
+    la kode = 1
+    prøv { kode = _oppdater(prefix, arg, api, vert, mappe) } fang (e) { linje("Oppdateringa feila: " + tekst(e)) }
+    installasjon.slett_tre_native(mappe)
+    returner kode
+}
+
+// Nedlastingar etter avbrotne køyringar. Ei nedlasting har tak på ein time, så det som
+// er eldre enn to, er ikkje i bruk.
+funksjon _rydd_nedlastingar(prefix: tekst) -> heiltall {
+    la listing = native_fs.native_list(prefix, "")
+    hvis listing["status"] != "ok" { returner 0 }
+    for namn i builtin.split(tekst(listing["data"]), "\n") {
+        hvis builtin.starts_with(namn, ".nedlasting-") {
+            la start = 0
+            prøv { start = heltall_fra_tekst(builtin.split(namn, "-")[1]) } fang (e) { start = 0 }
+            hvis builtin.tid_ms() - start > 7200000 { installasjon.slett_tre_native(prefix + "/" + namn) }
+        }
+    }
+    returner 0
+}
+
+// Side for side til ei brukande utgåve er funnen. GitHub gjev dei nyaste først.
+funksjon _finn_utgåve(api: tekst, vert: tekst, ønskt: tekst, mappe: tekst) -> ordbok_tekst {
+    la side = 1
+    mens side <= 20 {
+        la url = api
+        hvis side > 1 {
+            hvis builtin.contains(api, "?") { url = api + "&page=" + tekst(side) } ellers { url = api + "?page=" + tekst(side) }
+        }
+        hvis ikkje _hent(url, mappe + "/utgaver.json", 16777216, 60000, 0) { returner {"versjon": "", "feil": "1"} }
+        la utgåver = builtin.json_parse_raw(builtin.fil_les(mappe + "/utgaver.json"))
+        hvis builtin.type(utgåver) != "liste" {
+            linje("Uventa svar frå oppdateringskjelda")
+            returner {"versjon": "", "feil": "1"}
+        }
+        la vald = vel_utgåve(utgåver, vert, ønskt)
+        hvis vald["versjon"] != "" eller lengde(utgåver) < 100 { returner vald }
+        side = side + 1
+    }
+    returner {"versjon": ""}
+}
+
+funksjon _oppdater(prefix: tekst, arg: ordbok_tekst, api: tekst, vert: tekst, mappe: tekst) -> heiltall {
+
+    la installert = installert_versjon(prefix + "/current")
+    hvis installert != "" { linje("Installert: " + installert) }
+    la vald = _finn_utgåve(api, vert, arg["versjon"], mappe)
+    hvis har_nokkel(vald, "feil") { returner 1 }
+    hvis vald["versjon"] == "" {
+        hvis arg["versjon"] != "" {
+            linje("Fann ikkje versjon " + arg["versjon"] + " for " + vert)
+            returner 1
+        }
+        linje("Ingen publisert utgåve har pakke for " + vert + " enno")
+        returner 0
+    }
+    linje("Tilgjengeleg: " + vald["versjon"])
+    la nyare = installert == "" eller ikkje tolk_versjon(installert)["ok"] eller versjon_cmp(vald["versjon"], installert) > 0
+    // Ei namngjeven utgåve kan vere eldre; elles går vi aldri nedover.
+    hvis ikkje nyare og (arg["versjon"] == "" eller vald["versjon"] == installert) {
+        linje("Norscode er alt oppdatert")
+        returner 0
+    }
+    hvis arg["check"] != "" {
+        linje("Køyr «nc update» for å installere")
+        returner 10
+    }
+    hvis ikkje trygg_url(vald["url"], api) eller ikkje trygg_url(vald["sha_url"], api) {
+        linje("Utgåva har ei utrygg nedlastingsadresse")
+        returner 1
+    }
+    la fil = mappe + "/" + vald["namn"]
+    hvis ikkje _hent(vald["sha_url"], fil + ".sha256", 4096, 60000, 0) { returner 1 }
+    la venta = arkiv.tolk_sha256(builtin.fil_les(fil + ".sha256"))
+    hvis venta == "" { linje("Ugyldig sjekksumfil") returner 1 }
+    hvis vald["digest"] != "" og vald["digest"] != "sha256:" + venta {
+        linje("Sjekksumfila stemmer ikkje med GitHub sitt digest")
+        returner 1
+    }
+    linje("Lastar ned " + vald["namn"])
+    hvis ikkje _hent(vald["url"], fil, 536870912, 3600000, 5242880) { returner 1 }
+    // installer() reknar SHA-256 av fila og nektar ved avvik.
+    la kode = installasjon.installer(fil, prefix)
+    hvis kode == 0 {
+        installasjon.rydd(prefix)
+        linje("Norscode " + vald["versjon"] + " er installert. Angre med: nc update --rollback")
+    }
+    returner kode
+}

@@ -1,0 +1,85 @@
+bruk std.tls13_handshake som hs
+bruk std.tls13_session som tls
+bruk std.tls13_record som rec
+bruk std.tls13_keyschedule som ks
+bruk std.ed25519 som ed
+bruk tests.test_x509_ca_constraints som ca
+bruk tests.test_x509_tls_purpose som purpose
+funksjon request(extra) -> liste_heiltall {
+    la ext = hs._ext(13,[0,2,8,7]) hs._legg(ext,extra)
+    la body: liste_heiltall = [0] hs._legg(body,hs._vec16(ext))
+    returner hs.encode_handshake(13,body)
+}
+funksjon start() -> heiltall {
+    for ext i [hs._ext(5,[1]),hs._ext(18,[1]),hs._ext(47,[0,0]),hs._ext(47,[0,3,0,2,7]),hs._ext(48,[0,1,0]),hs._ext(48,[0,4,1,7,0,1])] {
+        la message = request(ext)
+        assert(ikkje hs.parse_handshake_extensions(message,4,lengde(message),sann))
+    }
+    for ext i [hs._ext(5,[]),hs._ext(18,[]),hs._ext(47,[0,3,0,1,7]),hs._ext(48,[0,0]),hs._ext(48,[0,4,1,7,0,0])] {
+        la message = request(ext) assert(hs.parse_handshake_extensions(message,4,lengde(message),sann))
+    }
+    la empty = hs.build_certificate_chain([])
+    hs._legg(empty,hs.build_finished([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]))
+    assert_eq(tls._klient_flight_klar(empty,sann),1)
+    la i = 0 mens i < lengde(empty) { assert_eq(tls._klient_flight_klar(hs._skjer(empty,0,i),sann),0) i = i+1 }
+    la state = {"hs_stage":1,"hs_buf":hs.build_certificate_chain([]),"transcript":[]}
+    assert_eq(tls._klient_prosesser_hs(state)["status"],"feil")
+    skriv("M2 TLS CertificateRequest selection rules OK\n") returner 0
+}
+funksjon flight(c,s,seed,cr,empty_server: boolsk) -> liste_heiltall {
+    la sh = hs.build_server_hello({"random":seed,"session_id":[],"key_share_pub":s["pub"]})
+    // Bruk den faktiske ServerHello frå den originale flighten i live().
+    hvis finnes_nøkkel(s,"test_sh") { sh = s["test_sh"] }
+    la transcript = tls._saman(c["transcript"],sh)
+    la raw = hs.build_encrypted_extensions() hs._legg(raw,cr)
+    la cert = s["tenar_identity"]["message"] hvis empty_server { cert = hs.build_certificate_chain([]) }
+    hs._legg(raw,cert)
+    la cv = hs.certificate_verify_content("TLS 1.3, server CertificateVerify",ks.transcript_hash(tls._saman(transcript,raw)))
+    hs._legg(raw,hs.build_certificate_verify(hs.SIG_ED25519(),ed.sign(seed,cv)))
+    hs._legg(raw,hs.build_finished(tls._finished_mac(s["s_hs"],ks.transcript_hash(tls._saman(transcript,raw)))))
+    s["transcript"] = tls._saman(transcript,raw) tls._avled_app(s)
+    returner tls._saman(tls._rec_plain(22,sh),tls._krypter_hs_flight(s,raw,"sk_hs"))
+}
+funksjon live() -> heiltall {
+    la r: liste_heiltall = [] la ss: liste_heiltall = [] la cs: liste_heiltall = [] la i = 0
+    mens i < 32 { legg_til(r,i) legg_til(ss,i+32) legg_til(cs,i+64) i = i+1 }
+    la root = ca.cert("Root","Root",ca.ca(-1,sann),[],ed.public_key(r),r)
+    la server = ca.cert("example.test","Root",purpose.leaf_extensions(1,sann),["example.test"],ed.public_key(ss),r)
+    la client = ca.cert("Alice","Root",purpose.leaf_extensions(2,sann),[],ed.public_key(cs),r)
+    for mode i [0,1,2,3,4,5,6,7,8] {
+        la opts = {"priv":cs,"hostname":"example.test","ca_der":root}
+        hvis mode != 0 { opts["client_cert_der"] = client opts["client_priv_seed"] = cs }
+        la c = tls.ny_klient(opts)
+        la s = tls.ny_tenar({"priv":ss,"cert_der":server,"priv_seed":ss,"require_client_cert":sann,"client_ca_der":root})
+        la sr = tls.motta(s,tls.start(c)) assert_eq(sr["status"],"ventande")
+        s["test_sh"] = tls._rec_body(tls._split_records(sr["ut"])["records"][0])
+        la ext: liste_heiltall = []
+        hvis mode == 2 { ext = hs._ext(50,[0,2,8,7]) }
+        hvis mode == 3 { ext = hs._ext(50,[0,2,4,1]) }
+        hvis mode == 4 { ext = hs._ext(48,[0,4,1,7,0,0]) }
+        hvis mode == 5 { ext = hs._ext(48,[0,0]) }
+        hvis mode == 6 { ext = hs._ext(5,[1]) }
+        hvis mode == 7 { ext = hs._ext(47,[0,0]) }
+        la cr = tls.motta(c,flight(c,s,ss,request(ext),mode == 8))
+        hvis mode >= 6 {
+            assert_eq(cr["status"],"feil") assert_eq(c["fase"],"feil") assert(ikkje c["peer_verified"]) fortsett
+        }
+        assert_eq(cr["status"],"ferdig")
+        hvis mode == 0 eller mode == 3 eller mode == 4 {
+            la wire = tls._split_records(cr["ut"])["records"][0]
+            la dec = rec.dekrypter_post(s["ck_hs"]["key"],s["ck_hs"]["iv"],0,wire)
+            assert_eq(dec["status"],"ok") la data = dec["plaintext"]
+            la cert = hs.parse_handshake(data,0) assert_eq(cert["type"],11)
+            assert_eq(lengde(hs.parse_certificate(data,cert["start"],cert["end"])["chain"]),0)
+            la fin = hs.parse_handshake(data,cert["next"]) assert_eq(fin["type"],20) assert_eq(fin["next"],lengde(data))
+            la mac = tls._finished_mac(s["c_hs"],ks.transcript_hash(tls._saman(s["transcript"],hs._skjer(data,0,cert["next"]))))
+            assert(tls._lik(hs.parse_finished(data,fin["start"],fin["end"])["verify_data"],mac))
+            la result = tls.motta(s,cr["ut"]) assert_eq(result["status"],"feil")
+            assert_eq(result["feil"],"manglar klientsertifikat") fortsett
+        }
+        assert_eq(tls.motta(s,cr["ut"])["status"],"ferdig")
+        assert_eq(tls.motta_app(s,tls.krypter_app(c,[1]))["meldingar"][0]["plaintext"][0],1)
+        assert_eq(tls.motta_app(c,tls.krypter_app(s,[2]))["meldingar"][0]["plaintext"][0],2)
+    }
+    skriv("M2 TLS CertificateRequest negotiated selection OK\n") returner 0
+}

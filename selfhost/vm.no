@@ -49,6 +49,7 @@ funksjon ny_rammeverk(namn: tekst, ip: heiltall, fast_mode: boolsk) {
     ramme["pending_value"] = 0
     ramme["pending_heap_id"] = ""
     ramme["pending_target"] = ""
+    ramme["normal_pending_resume"] = []
     ramme["last_exception"] = ""
     ramme["state"] = "ready"
     ramme["caller_ip"] = -1
@@ -98,6 +99,7 @@ funksjon vm_ramme_hent(functions, namn: tekst, ip: heiltall, fast_mode: boolsk) 
     ramme["pending_value"] = 0
     ramme["pending_heap_id"] = ""
     ramme["pending_target"] = ""
+    ramme["normal_pending_resume"] = []
     ramme["last_exception"] = ""
     ramme["state"] = "ready"
     ramme["caller_ip"] = -1
@@ -154,6 +156,7 @@ funksjon vm_ramme_hent_p(pool, namn: tekst, ip: heiltall, fast_mode: boolsk) {
     ramme["pending_value"] = 0
     ramme["pending_heap_id"] = ""
     ramme["pending_target"] = ""
+    ramme["normal_pending_resume"] = []
     ramme["last_exception"] = ""
     ramme["state"] = "ready"
     ramme["caller_ip"] = -1
@@ -1326,6 +1329,23 @@ funksjon vm_heap_sync_roots(functions) -> heiltall {
     la fi: heiltall = 0
     mens fi < lengde(active_frames) {
         la frame = active_frames[fi]
+        // Returverdien er teken av operandstakken medan cleanup køyrer.
+        // Både aktiv pending og lagra ytre pending må difor vere røter.
+        la pending_ids = []
+        hvis vm_map_har_nokkel(frame,"pending_heap_id") { legg_til(pending_ids,frame["pending_heap_id"]) }
+        hvis vm_map_har_nokkel(frame,"normal_pending_resume") {
+            for saved i frame["normal_pending_resume"] { legg_til(pending_ids,saved[2]) }
+        }
+        for id i pending_ids {
+            hvis id != "" og id != "ingenting" {
+                kandidatar = kandidatar + 1
+                hvis ikkje vm_map_har_nokkel(sett,id) {
+                    sett[id] = sann
+                    runtime_memory.legg_rot(heap,id)
+                    unike = unike + 1
+                }
+            }
+        }
         // Defensivt (som over): host-laga rammer kan mangle heap_stack/var_heap.
         la hs = []
         hvis vm_map_har_nokkel(frame, "heap_stack") { hs = frame["heap_stack"] }
@@ -2321,7 +2341,10 @@ funksjon vm_jit_free_entry(functions, fn_namn: tekst) -> heiltall {
     hvis ikkje vm_map_har_nokkel(register, fn_namn) { returner 0 }
     la entry = register[fn_namn]
     hvis vm_map_har_nokkel(entry, "handle") og entry["handle"] != "" {
-        builtin.jit_operation({"abi": "norscode-jit-v1", "operation": "free", "handle": entry["handle"]})
+        la released = builtin.jit_operation({"abi": "norscode-jit-v1", "operation": "free", "handle": entry["handle"]})
+        hvis builtin.type(released) != "ordbok" eller ikkje vm_map_har_nokkel(released, "status") eller released["status"] != "ferdig" {
+            kast "JIT-feil: kunne ikkje frigjere " + fn_namn
+        }
     }
     fjern_nokkel(register, fn_namn)
     returner 1
@@ -2339,8 +2362,31 @@ funksjon vm_jit_cleanup(functions) -> heiltall {
     returner count
 }
 
+// Valider før tal-konvertering: ingen overflow eller stille standard ved feil.
+funksjon vm_les_køyregrense(raw: tekst, name: tekst) -> heiltall {
+    hvis raw == "" { returner 10000 }
+    la feil = "VM-konfigurasjonsfeil: " + name + " krev heiltal 100..100000"
+    hvis lengde(raw) > 6 eller builtin.slice(raw,0,1) == "0" { kast feil }
+    la i: heiltall = 0
+    mens i < lengde(raw) {
+        la digit = builtin.slice(raw,i,i+1)
+        hvis digit < "0" eller digit > "9" { kast feil }
+        i = i+1
+    }
+    la value = heltall_fra_tekst(raw)
+    hvis value < 100 eller value > 100000 { kast feil }
+    returner value
+}
+funksjon vm_køyregrenser(tail: tekst, frames: tekst) -> ordbok {
+    returner {"tail_calls":vm_les_køyregrense(tail,"NORSCODE_VM_MAX_TAIL_CALLS"),"frames":vm_les_køyregrense(frames,"NORSCODE_VM_MAX_FRAMES")}
+}
+
 funksjon vm_runtime_init(functions, reset: boolsk) -> heiltall {
+    la limits = {}
+    la les_limits = reset eller ikkje vm_map_har_nokkel(functions,"__vm_execution_limits__")
+    hvis les_limits { limits = vm_køyregrenser(miljo_hent("NORSCODE_VM_MAX_TAIL_CALLS"),miljo_hent("NORSCODE_VM_MAX_FRAMES")) }
     hvis reset { vm_jit_cleanup(functions) }
+    hvis les_limits { functions["__vm_execution_limits__"] = limits }
     hvis reset eller ikkje vm_map_har_nokkel(functions, "__vm_runtime_heap__") {
         functions["__vm_runtime_heap__"] = runtime_memory.ny_heap()
         la gc_raw = miljo_hent("NORSCODE_VM_GC_THRESHOLD")
@@ -2414,6 +2460,8 @@ funksjon vm_runtime_init(functions, reset: boolsk) -> heiltall {
         functions["__vm_host_handles__"] = {}
         functions["__vm_next_host_id__"] = "0"
     }
+    functions["__vm_metrics__"]["tail_call_limit"] = tekst(functions["__vm_execution_limits__"]["tail_calls"])
+    functions["__vm_metrics__"]["frame_limit"] = tekst(functions["__vm_execution_limits__"]["frames"])
     hvis reset eller ikkje vm_map_har_nokkel(functions, "__vm_security_policy__") {
         la arv_miljo = vm_map_har_nokkel(functions, "__vm_inherit_env__") og functions["__vm_inherit_env__"] == "sann"
         la målpolicy = vm_map_har_nokkel(functions, "__vm_target_policy__") og functions["__vm_target_policy__"] == "sann"
@@ -2513,6 +2561,87 @@ funksjon vm_module_dependencies(functions, id: tekst, raw: tekst) -> tekst {
     returner tokens
 }
 
+// Fullfør alle strukturelle kontrollar og kloning før det aktive registeret blir rørt.
+funksjon vm_module_prepare(ncb, id: tekst) {
+    la source = ncb["functions"]
+    la keys = nøkler(source)
+    hvis lengde(keys) == 0 { kast "Modulfeil: tomt funksjonskart" }
+    hvis builtin.type(ncb["entry"]) != "tekst" eller ikkje vm_map_har_nokkel(source, ncb["entry"]) { kast "Modulfeil: ugyldig entry" }
+    la staged = {}
+    la names = {}
+    for key i keys {
+        la parts = builtin.split(key, ".")
+        la short = parts[lengde(parts)-1]
+        hvis builtin.index_of(short,"|") >= 0 { kast "Modulfeil: ugyldig funksjonsnamn" }
+        hvis short == "" eller vm_map_har_nokkel(names, short) { kast "Modulfeil: tvitydig funksjonsnamn" }
+        names[short] = id+"."+short
+    }
+    for key i keys {
+        la original = source[key]
+        hvis builtin.type(original) != "ordbok" { kast "Modulfeil: ugyldig funksjonsdefinisjon" }
+        hvis builtin.type(original["params"]) != "liste" { kast "Modulfeil: ugyldige params" }
+        la params = {}
+        for param i original["params"] {
+            hvis builtin.type(param) != "tekst" eller param == "" eller vm_map_har_nokkel(params,param) { kast "Modulfeil: ugyldige params" }
+            params[param] = sann
+        }
+        la fn_def = json_parse_raw(json_skriv(original))
+        fjern_nokkel(fn_def,"__vm_fast_label_map__")
+        la code = fn_def["code"]
+        hvis builtin.type(code) != "liste" eller lengde(code) == 0 { kast "Modulfeil: ugyldig code" }
+        la labels = {}
+        for instr i code {
+            hvis builtin.type(instr) != "liste" eller lengde(instr) == 0 eller builtin.type(instr[0]) != "tekst" { kast "Modulfeil: ugyldig instruksjon" }
+            la op = instr[0]
+            la bounds = vm_opcode_operandar(op)
+            hvis bounds[0] < 0 { kast "Modulfeil: ukjent opcode "+op }
+            hvis lengde(instr)-1 < bounds[0] eller lengde(instr)-1 > bounds[1] { kast "Modulfeil: ugyldig operandantall" }
+            hvis op == "CALL" eller op == "CALL_VALUE" eller op == "BUILD_LIST" eller op == "BUILD_MAP" {
+                la count = instr[lengde(instr)-1]
+                hvis builtin.type(count) != "heltall" eller count < 0 { kast "Modulfeil: ugyldig antall" }
+            }
+            hvis op == "CALL" eller op == "LOAD_NAME" eller op == "STORE_NAME" eller op == "LOAD_GLOBAL" eller op == "STORE_GLOBAL" eller op == "LOAD_FIELD" eller op == "STORE_FIELD" eller op == "LABEL" eller op == "JUMP" eller op == "JUMP_IF_FALSE" eller op == "TRY_BEGIN" eller op == "FINALLY_PUSH" eller op == "FINALLY_RUN" eller op == "BUILD_LAMBDA" {
+                hvis builtin.type(instr[1]) != "tekst" eller instr[1] == "" { kast "Modulfeil: ugyldig namn/label" }
+            }
+            hvis op == "BUILD_LAMBDA" {
+                hvis builtin.type(instr[2]) != "liste" { kast "Modulfeil: ugyldige captures" }
+                la captures = {}
+                for capture i instr[2] {
+                    hvis builtin.type(capture) != "tekst" eller capture == "" eller vm_map_har_nokkel(captures,capture) { kast "Modulfeil: ugyldige captures" }
+                    captures[capture] = sann
+                }
+            }
+            hvis (op == "LOAD_GLOBAL" eller op == "STORE_GLOBAL" eller op == "TRY_BEGIN") og lengde(instr) == 3 {
+                hvis builtin.type(instr[2]) != "tekst" { kast "Modulfeil: ugyldig modul/type" }
+            }
+            hvis op == "FINALLY_END" {
+                for position i [1,2,3] {
+                    la target = instr[position]
+                    hvis builtin.type(target) != "tekst" eller target == "" { kast "Modulfeil: ugyldig finally-label" }
+                }
+            }
+            hvis op == "LABEL" {
+                hvis vm_map_har_nokkel(labels,instr[1]) { kast "Modulfeil: duplikat label" }
+                labels[instr[1]] = 0
+            }
+        }
+        vm_verifiser_kode(key,code,labels)
+        vm_module_cleanup_verify(code)
+        vm_module_stack_verify(code)
+        for instr i code {
+            hvis instr[0] == "CALL" eller instr[0] == "BUILD_LAMBDA" {
+                la parts = builtin.split(instr[1],".")
+                la short = parts[lengde(parts)-1]
+                hvis vm_map_har_nokkel(source,instr[1]) { instr[1] = names[short] }
+            }
+        }
+        fn_def["module"] = id
+        la parts = builtin.split(key,".")
+        staged[names[parts[lengde(parts)-1]]] = fn_def
+    }
+    returner staged
+}
+
 funksjon vm_module_load(functions, path: tekst, id: tekst, caps_raw: tekst, deps_raw: tekst, reload: boolsk) -> ordbok_tekst {
     hvis ikkje vm_module_id_trygg(id) { kast "Modulfeil: ugyldig modul-id" }
     // Les fila som TEKST (fil_les er byte-eksakt). Trust-hashen blir rekna
@@ -2534,7 +2663,6 @@ funksjon vm_module_load(functions, path: tekst, id: tekst, caps_raw: tekst, deps
 
     // Spor D: funksjonskartet blir endra under → ugyldiggjer kallmål-cachane
     // til alle aktive køyr_funksjon-aktiveringar (sjå vm_def_gen_auk).
-    vm_def_gen_auk(functions)
     la modules = functions["__vm_modules__"]
     hvis vm_map_har_nokkel(modules, id) og ikkje reload { kast "Modulfeil: modul er allereie lasta" }
     hvis reload og ikkje vm_map_har_nokkel(modules, id) { kast "Modulfeil: kan ikkje reload ukjent modul" }
@@ -2542,23 +2670,31 @@ funksjon vm_module_load(functions, path: tekst, id: tekst, caps_raw: tekst, deps
     la dependency_tokens = vm_module_dependencies(functions, id, deps_raw)
     la source_fns = ncb["functions"]
     la source_keys = nøkler(source_fns)
+    la staged = vm_module_prepare(ncb,id)
     la targets: liste_tekst = []
     la i: heiltall = 0
     mens i < lengde(source_keys) {
         la old_name = source_keys[i]
         la parts = builtin.split(old_name, ".")
         la target = id + "." + parts[lengde(parts) - 1]
-        hvis vm_map_har_nokkel(functions, target) og ikkje reload { kast "Modulfeil: funksjonskollisjon " + target }
+        hvis vm_map_har_nokkel(functions, target) {
+            hvis ikkje reload eller builtin.index_of(tekst(modules[id+".functions"]),"|"+target+"|") < 0 { kast "Modulfeil: funksjonskollisjon " + target }
+        }
         legg_til(targets, target)
         i = i + 1
     }
 
+    // JIT-registeret brukar typa nøklar og kan innehalde inlina kall frå
+    // andre modular. Frigjer alle før namespace/generasjon blir endra.
+    // Ved feil står gamle definisjonar att; berre stadfesta frigjevne
+    // cache-oppføringar er fjerna, so resten kan prøvast om att.
+    hvis reload { vm_jit_cleanup(functions) }
+    vm_def_gen_auk(functions)
     hvis reload {
         la old_targets = builtin.split(modules[id + ".functions"], "|")
         la oi: heiltall = 0
         mens oi < lengde(old_targets) {
             hvis old_targets[oi] != "" {
-                vm_jit_free_entry(functions, old_targets[oi])
                 fjern_nokkel(functions, old_targets[oi])
                 fjern_nokkel(functions["__vm_function_caps__"], old_targets[oi])
             }
@@ -2572,31 +2708,8 @@ funksjon vm_module_load(functions, path: tekst, id: tekst, caps_raw: tekst, deps
         // Plugin-bytecode blir omskriven til eige namespace. Klon definisjonen
         // før omskriving slik at ein seinare load av same NCB aldri arvar CALL-
         // mål frå ein tidlegare modul eller hot-reload-generasjon.
-        la fn_def = json_parse_raw(json_skriv(source_fns[source_keys[i]]))
         la target = targets[i]
-        la code = fn_def["code"]
-        la ci: heiltall = 0
-        mens ci < lengde(code) {
-            la instr = code[ci]
-            hvis lengde(instr) > 1 og instr[0] == "CALL" {
-                la call_parts = builtin.split(tekst(instr[1]), ".")
-                la call_last = call_parts[lengde(call_parts) - 1]
-                la lokal_kall: boolsk = usann
-                la ski: heiltall = 0
-                mens ski < lengde(source_keys) {
-                    la source_parts = builtin.split(tekst(source_keys[ski]), ".")
-                    hvis source_parts[lengde(source_parts) - 1] == call_last {
-                        lokal_kall = sann
-                        bryt
-                    }
-                    ski = ski + 1
-                }
-                hvis lokal_kall { instr[1] = id + "." + call_last }
-            }
-            ci = ci + 1
-        }
-        fn_def["module"] = id
-        functions[target] = fn_def
+        functions[target] = staged[target]
         functions["__vm_function_caps__"][target] = granted_caps
         target_tokens = target_tokens + target + "|"
         i = i + 1
@@ -2953,10 +3066,12 @@ funksjon vm_bytes_to_text(buffer) -> tekst {
 
 // json_parse_raw: parser JSON og returner verdiar som ordbok (ikkje strings)
 funksjon json_parse_raw(input: tekst) {
-    prøv {
-        returner builtin.json_parse_raw(input)
-    } fang (e) {
-    }
+    returner vm_json_parse_streng(input)
+}
+
+funksjon vm_json_parse_streng(input: tekst) {
+    // Same strenge, typebevarande eigar som native gap-ruting. Eldre
+    // embedded parserar kan godta delvis JSON; dei er ikkje eit orakel.
     returner json_les(input)
 }
 
@@ -3188,8 +3303,8 @@ funksjon bygg_label_kart(kode: liste<tekst>) -> ordbok<tekst, heltall> {
 // Kvar TRY_BEGIN legg til eit oppslag {catch_label, stack_depth}
 // TRY_END fjernar det siste oppslaget
 
-funksjon ny_try_post(catch_label: tekst, stack_djupn: heltall, catch_type: tekst) -> ordbok<tekst, tekst> {
-    la post: ordbok<tekst, tekst> = {}
+funksjon ny_try_post(catch_label: tekst, stack_djupn: heltall, catch_type: tekst) -> ordbok<tekst, verdi> {
+    la post: ordbok<tekst, verdi> = {}
     post["catch_label"] = catch_label
     post["stack_djupn"] = stack_djupn
     post["catch_type"] = catch_type
@@ -3369,7 +3484,7 @@ funksjon vm_ascii_upper(verdi: tekst) -> tekst {
     returner ut
 }
 
-funksjon kall_innebygd_web_og_ncb(namn: tekst, args: liste<tekst>, active_functions: ordbok<tekst, tekst>) -> tekst {
+funksjon kall_innebygd_web_og_ncb(namn: tekst, args: liste<verdi>, active_functions: ordbok<tekst, verdi>) -> verdi {
     // Selfhost-web metadata + runtime helpers
     hvis namn == "builtin.ncb_route_handlers" {
         hvis active_functions == null {
@@ -3707,7 +3822,7 @@ funksjon kall_innebygd_web_og_ncb(namn: tekst, args: liste<tekst>, active_functi
     hvis namn == "builtin.web.response_json" {
         prøv {
             la raw = json_parse_raw(kall_innebygd_web_og_ncb("builtin.web.response_body", [args[0]], active_functions))
-            la out: ordbok_tekst = {}
+            la out: verdi = {}
             la ks = nøkler(raw)
             la j: heltall = 0
             mens j < lengde(ks) {
@@ -3962,11 +4077,11 @@ funksjon vm_ms_til_iso(ms: heiltall) -> tekst {
 // -1 = ukjent → les functions["__vm_fast_mode__"] som vm_metric_add gjer). Då slepp
 // køyr_funksjon at kvart builtin-kall slår opp flagget i det store functions-kartet,
 // og capability-namnet blir rekna ut éin gong (ikkje både for metrikk og tryggleik).
-funksjon kall_innebygd(namn: tekst, args: liste<tekst>, active_functions: ordbok<tekst, tekst>) -> tekst {
+funksjon kall_innebygd(namn: tekst, args: liste<verdi>, active_functions: ordbok<tekst, verdi>) -> verdi {
     returner kall_innebygd_f(namn, args, active_functions, -1)
 }
 
-funksjon kall_innebygd_f(namn: tekst, args: liste<tekst>, active_functions: ordbok<tekst, tekst>, fast_tilstand: heiltall) -> tekst {
+funksjon kall_innebygd_f(namn: tekst, args: liste<verdi>, active_functions: ordbok<tekst, verdi>, fast_tilstand: heiltall) -> verdi {
     // Normaliser dobbel builtin.-prefiks (kompilator kan emitte builtin.builtin.X)
     mens builtin.starts_with(namn, "builtin.builtin.")
         namn = builtin.slice(namn, 8, lengde(namn))
@@ -4316,18 +4431,9 @@ funksjon kall_innebygd_f(namn: tekst, args: liste<tekst>, active_functions: ordb
     hvis namn == "builtin.json_parse" {
         returner builtin.json_parse(args[0])
     }
-    // builtin.json_parse_raw (rå C-parsing, MAP-verdiar beheld type)
+    // Rå JSON beheld typar og avviser ugyldig input i alle VM-modusar.
     hvis namn == "builtin.json_parse_raw" {
-        prøv {
-            // Dette kallet blir køyrt av den ytre, aktive Norscode-runtimen.
-            // Den gamle ukvalifiserte varianten gjekk inn i selfhost.json
-            // teikn for teikn for kvar NCB og gjorde source-only L5b
-            // kvadratisk treg i VM-i-VM.
-            returner builtin.json_parse_raw(args[0])
-        } fang (e) {
-            // Sikkerheitsfalle om parse mislykkast, for å unngå hardt krasj i bootstrap.
-            returner {}
-        }
+        returner vm_json_parse_streng(args[0])
     }
     hvis namn == "builtin.json_skriv" {
         returner vm_json_utan_merke(args[0])
@@ -4360,7 +4466,7 @@ funksjon kall_innebygd_f(namn: tekst, args: liste<tekst>, active_functions: ordb
         hvis builtin.type(aktiv_ncb) != "tekst" {
             kast "builtin.kompiler_objekt_aktiv: selfhost.kompiler.kompiler_fil gav ikkje NCB-tekst"
         }
-        returner builtin.json_parse_raw(aktiv_ncb)
+        returner json_les_ncb(aktiv_ncb)
     }
     hvis namn == "builtin.kompiler_fil" {
         returner builtin.kompiler_fil(args[0], args[1])
@@ -4903,7 +5009,7 @@ funksjon kall_innebygd_f(namn: tekst, args: liste<tekst>, active_functions: ordb
     // Sjølvhosta seed: tolka kallarar (selfhost/tooling/ncb_host_run_entry.no i
     // testharnessen) køyrer NCB-en i ein nøsta VM.
     hvis namn == "builtin.host_exec_ncb_json" eller namn == "host_exec_ncb_json" {
-        la vert_ncb = json_parse_raw(tekst(args[0]))
+        la vert_ncb = json_les_ncb(tekst(args[0]))
         hvis vert_ncb == null { kast "host_exec_ncb_json: ugyldig NCB-json" }
         returner køyr_ncb(vert_ncb)
     }
@@ -5448,7 +5554,7 @@ funksjon vm_map_get(obj, nokkel)
     hvis vm_map_har_nokkel(obj, nokkel)
         la direkte = obj[nokkel]
         hvis builtin.type(direkte) == "ordbok" og vm_map_har_nokkel(direkte, "__ncb_lazy_json__") {
-            la materialisert = builtin.json_parse_raw(tekst(direkte["__ncb_lazy_json__"]))
+            la materialisert = json_les_ncb(tekst(direkte["__ncb_lazy_json__"]))
             obj[nokkel] = materialisert
             returner materialisert
         }
@@ -5464,7 +5570,7 @@ funksjon vm_map_get(obj, nokkel)
         hvis k == nokkel
             la verdi = obj[k]
             hvis builtin.type(verdi) == "ordbok" og vm_map_har_nokkel(verdi, "__ncb_lazy_json__") {
-                la materialisert = builtin.json_parse_raw(tekst(verdi["__ncb_lazy_json__"]))
+                la materialisert = json_les_ncb(tekst(verdi["__ncb_lazy_json__"]))
                 obj[k] = materialisert
                 returner materialisert
             }
@@ -5900,6 +6006,173 @@ funksjon vm_opcode_operandar(op: tekst) -> liste_heiltall {
     returner [-1, -1]
 }
 
+funksjon vm_operand_effect(instr) -> liste_heiltall {
+    la op = instr[0]
+    la need = 0 la change = 0
+    hvis op == "PUSH_CONST" eller op == "LOAD_NAME" eller op == "LOAD_GLOBAL" eller op == "BUILD_LAMBDA" eller op == "LOAD_EXCEPTION" eller op == "LOAD_PENDING" { change = 1 }
+    hvis op == "STORE_NAME" eller op == "STORE_GLOBAL" eller op == "POP" eller op == "PRINT" eller op == "JUMP_IF_FALSE" { need = 1 change = -1 }
+    hvis op == "DUP" { need = 1 change = 1 }
+    hvis op == "OVER" { need = 2 change = 1 }
+    hvis op == "SWAP" { need = 2 }
+    hvis builtin.starts_with(op,"BINARY_") eller builtin.starts_with(op,"COMPARE_") eller op == "INDEX_GET" { need = 2 change = -1 }
+    hvis builtin.starts_with(op,"UNARY_") eller op == "LOAD_FIELD" { need = 1 }
+    hvis op == "STORE_FIELD" { need = 2 change = -2 }
+    hvis op == "INDEX_SET" { need = 3 change = -2 }
+    hvis op == "RETURN" eller op == "THROW" { need = 1 }
+    hvis op == "CALL" { need = instr[2] change = 1 - need }
+    hvis op == "CALL_VALUE" { need = instr[1] + 1 change = 1 - need }
+    hvis op == "BUILD_LIST" { need = instr[1] change = 1 - need }
+    hvis op == "BUILD_MAP" { need = instr[1] * 2 change = 1 - need }
+    returner [need,change]
+}
+
+// Cleanup-eigarskap er separat frå operandstakk/pending-control-analysen.
+funksjon vm_module_cleanup_verify(code) -> boolsk {
+    la labels = {} la has_finally = usann la i = 0
+    mens i < lengde(code) {
+        la op = code[i][0]
+        hvis op == "LABEL" { labels[code[i][1]] = i }
+        hvis builtin.starts_with(op,"FINALLY_") { has_finally = sann }
+        i = i + 1
+    }
+    hvis ikkje has_finally { returner usann }
+    la contexts = {"0":"[]"}
+    la depths = {"0":0}
+    // Tilstandsmengde: ingen=1, normal=2, retur=4, kast=8.
+    la pending = {"0":1}
+    la bodies = {"0":"[]"}
+    la queue = [0] la cursor = 0
+    mens cursor < lengde(queue) {
+        la ip = queue[cursor] cursor = cursor + 1
+        hvis ip >= lengde(code) { fortsett }
+        la instr = code[ip] la op = instr[0]
+        la active = json_parse_raw(contexts[tekst(ip)])
+        la depth = depths[tekst(ip)]
+        la mode = pending[tekst(ip)]
+        la executing = json_parse_raw(bodies[tekst(ip)])
+        hvis op == "LOAD_PENDING" og (mode & 3) != 0 { kast "Modulfeil: LOAD_PENDING utan retur/kast ved IP " + tekst(ip) }
+        hvis op == "FINALLY_END" og (mode & 1) != 0 { kast "Modulfeil: FINALLY_END utan pending ved IP " + tekst(ip) }
+        hvis op == "CLEAR_PENDING" { mode = 1 }
+        la effect = vm_operand_effect(instr)
+        hvis depth < effect[0] { kast "Modulfeil: finally-stakkunderflyt ved IP " + tekst(ip) }
+        hvis lengde(active) > 0 {
+            la owner = active[lengde(active)-1]
+            hvis depth - effect[0] < depths[tekst(owner)] { kast "Modulfeil: broten cleanup-stakk ved IP " + tekst(ip) }
+        }
+        hvis op == "RETURN" eller op == "THROW" eller op == "HALT" { fortsett }
+        la edges = [[ip + 1,json_skriv(active),mode,json_skriv(executing)]]
+        hvis op == "FINALLY_PUSH" {
+            // Cleanup kan òg startast av return/throw. Han er då teken av
+            // cleanup-stakken før kroppen køyrer; normalbanen eig posten.
+            la nested = json_parse_raw(json_skriv(executing))
+            legg_til(nested,[ip,mode])
+            edges = [[labels[instr[1]],json_skriv(active),14,json_skriv(nested)]]
+            legg_til(active,ip)
+            legg_til(edges,[ip + 1,json_skriv(active),mode,json_skriv(executing)])
+        }
+        hvis op == "FINALLY_RUN" {
+            hvis lengde(active) == 0 { kast "Modulfeil: FINALLY_RUN utan cleanup" }
+            la owner = active[lengde(active)-1]
+            fjern_siste(active)
+            legg_til(executing,[owner,mode])
+            edges = [[labels[code[owner][1]],json_skriv(active),2,json_skriv(executing)]]
+        }
+        hvis op == "JUMP" { edges = [[labels[instr[1]],json_skriv(active),mode,json_skriv(executing)]] }
+        hvis op == "JUMP_IF_FALSE" eller op == "TRY_BEGIN" { legg_til(edges,[labels[instr[1]],json_skriv(active),mode,json_skriv(executing)]) }
+        hvis op == "FINALLY_END" {
+            hvis lengde(executing) == 0 { kast "Modulfeil: FINALLY_END utan cleanup-kropp" }
+            la saved = executing[lengde(executing)-1][1]
+            fjern_siste(executing)
+            edges = []
+            la bit = 2
+            for position i [1,2,3] {
+                hvis (mode & bit) != 0 {
+                    la next_mode = bit
+                    hvis position == 1 { next_mode = saved }
+                    legg_til(edges,[labels[instr[position]],json_skriv(active),next_mode,json_skriv(executing)])
+                }
+                bit = bit * 2
+            }
+        }
+        for edge i edges {
+            la key = tekst(edge[0])
+            hvis vm_map_har_nokkel(contexts,key) {
+                hvis contexts[key] != edge[1] { kast "Modulfeil: ulik cleanup-kontekst ved IP " + key }
+                hvis depths[key] != depth + effect[1] { kast "Modulfeil: ulik finally-stakkdjupn ved IP " + key }
+                la joined = pending[key] | edge[2]
+                la old_bodies = json_parse_raw(bodies[key])
+                la new_bodies = json_parse_raw(edge[3])
+                hvis lengde(old_bodies) != lengde(new_bodies) { kast "Modulfeil: ulik cleanup-kropp ved IP " + key }
+                la changed = joined != pending[key]
+                la bi = 0
+                mens bi < lengde(old_bodies) {
+                    hvis old_bodies[bi][0] != new_bodies[bi][0] { kast "Modulfeil: ulik cleanup-kropp ved IP " + key }
+                    la modes = old_bodies[bi][1] | new_bodies[bi][1]
+                    hvis modes != old_bodies[bi][1] { changed = sann old_bodies[bi][1] = modes }
+                    bi = bi + 1
+                }
+                hvis changed { pending[key] = joined bodies[key] = json_skriv(old_bodies) legg_til(queue,edge[0]) }
+            } ellers { contexts[key] = edge[1] depths[key] = depth + effect[1] pending[key] = edge[2] bodies[key] = edge[3] legg_til(queue,edge[0]) }
+        }
+    }
+    returner sann
+}
+
+// Avgrensa CFG-verifikasjon før modul-commit. Unwind krev eigen analyse.
+funksjon vm_module_stack_verify(code) -> boolsk {
+    la labels = {}
+    la i = 0
+    for instr i code {
+        hvis builtin.starts_with(instr[0],"FINALLY_") { returner usann }
+    }
+    mens i < lengde(code) {
+        hvis code[i][0] == "LABEL" { labels[code[i][1]] = i }
+        i = i + 1
+    }
+    la depths = {"0": 0}
+    la handlers = {"0": "[]"}
+    la queue = [0]
+    la cursor = 0
+    mens cursor < lengde(queue) {
+        la ip = queue[cursor] cursor = cursor + 1
+        hvis ip >= lengde(code) { fortsett }
+        la instr = code[ip] la op = instr[0]
+        la depth = depths[tekst(ip)]
+        la active = json_parse_raw(handlers[tekst(ip)])
+        la effect = vm_operand_effect(instr)
+        la need = effect[0] la change = effect[1]
+        hvis depth < need { kast "Modulfeil: stakkunderflyt ved IP " + tekst(ip) }
+        // Catch trimar berre stakken; han kan ikkje rekonstruere verdiar som
+        // bytekoden har konsumert under den registrerte vernedjupna.
+        hvis lengde(active) > 0 og op != "RETURN" og op != "HALT" {
+            la saved = active[lengde(active)-1][1]
+            hvis depth - need < saved { kast "Modulfeil: broten try-stakk ved IP " + tekst(ip) }
+        }
+        hvis op == "RETURN" eller op == "HALT" eller op == "THROW" { fortsett }
+        la next = [ip + 1]
+        hvis op == "TRY_BEGIN" {
+            legg_til(active,[ip,depth])
+            // Catch startar på registrert djupn, med handleren framleis aktiv.
+            legg_til(next,labels[instr[1]])
+        }
+        hvis op == "TRY_END" {
+            hvis lengde(active) == 0 { kast "Modulfeil: TRY_END utan handler" }
+            fjern_siste(active)
+        }
+        hvis op == "JUMP" { next = [labels[instr[1]]] }
+        hvis op == "JUMP_IF_FALSE" { legg_til(next,labels[instr[1]]) }
+        for target i next {
+            la key = tekst(target)
+            la after = depth + change
+            hvis vm_map_har_nokkel(depths,key) {
+                hvis depths[key] != after { kast "Modulfeil: ulik stakkdjupn ved IP " + key }
+                hvis handlers[key] != json_skriv(active) { kast "Modulfeil: ulik try-kontekst ved IP " + key }
+            } ellers { depths[key] = after handlers[key] = json_skriv(active) legg_til(queue,target) }
+        }
+    }
+    returner sann
+}
+
 funksjon vm_verifiser_kode(fn_namn: tekst, kode, label_kart) -> boolsk {
     la ip: heiltall = 0
     mens ip < lengde(kode) {
@@ -5919,7 +6192,7 @@ funksjon vm_verifiser_kode(fn_namn: tekst, kode, label_kart) -> boolsk {
         hvis (op == "CALL" eller op == "BUILD_LIST" eller op == "BUILD_MAP") og instr[lengde(instr) - 1] < 0 {
             kast "Bytekodefeil i " + fn_namn + " ved IP " + tekst_fra_heltall(ip) + ": negativt antall for " + op
         }
-        hvis op == "JUMP" eller op == "JUMP_IF_FALSE" eller op == "TRY_BEGIN" eller op == "FINALLY_PUSH" {
+        hvis op == "JUMP" eller op == "JUMP_IF_FALSE" eller op == "TRY_BEGIN" eller op == "FINALLY_PUSH" eller op == "FINALLY_RUN" {
             hvis ikkje vm_map_har_nokkel(label_kart, tekst(instr[1])) {
                 kast "Bytekodefeil i " + fn_namn + " ved IP " + tekst_fra_heltall(ip) + ": ukjent label " + tekst(instr[1])
             }
@@ -6776,7 +7049,6 @@ funksjon vm_green_vent(timeout_ms: heiltall, grunn: tekst) -> heiltall {
     }
     meg["venter"] = 1
     kast "GreenVenter: " + grunn
-    returner 0
 }
 
 funksjon vm_green_vent_ferdig() -> heiltall {
@@ -7491,7 +7763,7 @@ funksjon vm_green_pool(req, functions) {
 funksjon køyr_funksjon(
     fn_namn: tekst,
     arg_verdiar: liste,
-    functions: ordbok<tekst, tekst>,
+    functions: ordbok<tekst, verdi>,
     djupn: heltall
 ) {
     // Grøn slice: planleggaren set flagget rett før kallet; berre DENNE (ytste)
@@ -7560,18 +7832,8 @@ funksjon køyr_funksjon(
     la function_start_ms = builtin.tid_ms()
     la continuations: liste = []
     la tail_chain_count: heiltall = 0
-    la max_tail_calls: heiltall = 10000
-    la max_vm_frames: heiltall = 10000
-    la max_tail_raw = miljo_hent("NORSCODE_VM_MAX_TAIL_CALLS")
-    hvis max_tail_raw != "" og vm_er_heltallstekst(max_tail_raw) {
-        la konfigurert = heltall_fra_tekst(max_tail_raw)
-        hvis konfigurert >= 100 { max_tail_calls = konfigurert }
-    }
-    la max_frames_raw = miljo_hent("NORSCODE_VM_MAX_FRAMES")
-    hvis max_frames_raw != "" og vm_er_heltallstekst(max_frames_raw) {
-        la frames_konfigurert = heltall_fra_tekst(max_frames_raw)
-        hvis frames_konfigurert >= 100 { max_vm_frames = frames_konfigurert }
-    }
+    la max_tail_calls: heiltall = functions["__vm_execution_limits__"]["tail_calls"]
+    la max_vm_frames: heiltall = functions["__vm_execution_limits__"]["frames"]
     hvis resuming {
         fn_namn = resume_state["fn_namn"]
         function_start_ms = resume_state["function_start_ms"]
@@ -8516,6 +8778,10 @@ funksjon køyr_funksjon(
             // ArgumentFeil)` matchar på prefikset, sjå vm_exception_type).
             hvis løyst_namn != "" {
                 la kall_def = vm_def_hent(vm_def_cache, functions, løyst_namn)
+                hvis vm_map_har_nokkel(kall_def,"closure_args_list") og kall_def["closure_args_list"] == sann {
+                    call_args = [call_args]
+                    call_heap_ids = [vm_heap_track_f(fast_mode,vm_heap,call_args[0])]
+                }
                 hvis vm_map_har_nokkel(kall_def, "params") og lengde(call_args) != lengde(kall_def["params"]) {
                     la ar_forventa: heiltall = lengde(kall_def["params"])
                     la ar_fekk: heiltall = lengde(call_args)
@@ -8986,6 +9252,7 @@ funksjon køyr_funksjon(
 
         // ── Retur ────────────────────────────────────────────────────────
         hvis op == "RETURN" {
+            vm_tom_liste(ramme["normal_pending_resume"])
             la ret_v = stack_pop(ramme)
             la ret_heap_id = ramme["last_heap_id"]
             la cleanup_stack = ramme["cleanup_stack"]
@@ -9073,6 +9340,7 @@ funksjon køyr_funksjon(
             hvis lengde(cleanup_stack) == 0 { kast "FINALLY_RUN utan aktiv cleanup" }
             la cleanup = cleanup_stack[lengde(cleanup_stack) - 1]
             fjern_siste(cleanup_stack)
+            legg_til(ramme["normal_pending_resume"], [ramme["pending_control"],ramme["pending_value"],ramme["pending_heap_id"],ramme["pending_target"]])
             ramme["pending_control"] = "normal"
             ramme["pending_target"] = tekst(instr[1])
             ip = label_kart[cleanup["label"]]
@@ -9083,7 +9351,18 @@ funksjon køyr_funksjon(
             la pending = ramme["pending_control"]
             hvis pending == "return" { ip = label_kart[tekst(instr[2])] }
             ellers hvis pending == "throw" { ip = label_kart[tekst(instr[3])] }
-            ellers { ip = label_kart[tekst(instr[1])] }
+            ellers {
+                ip = label_kart[tekst(instr[1])]
+                la resumes = ramme["normal_pending_resume"]
+                hvis lengde(resumes) > 0 {
+                    la saved = resumes[lengde(resumes)-1]
+                    fjern_siste(resumes)
+                    ramme["pending_control"] = saved[0]
+                    ramme["pending_value"] = saved[1]
+                    ramme["pending_heap_id"] = saved[2]
+                    ramme["pending_target"] = saved[3]
+                }
+            }
             fortsett
         }
 
@@ -9098,6 +9377,7 @@ funksjon køyr_funksjon(
             ramme["pending_value"] = 0
             ramme["pending_heap_id"] = ""
             ramme["pending_target"] = ""
+            ramme["normal_pending_resume"] = []
             ip = ip + 1
             fortsett
         }
@@ -9329,7 +9609,7 @@ funksjon køyr_med_kontekst(entry: tekst, args: liste) -> heltall {
 // Tolka kallarar treffer dispatch-greina lenger nede, som alt gjer dette; her er
 // same logikk som ein vanleg funksjon, so gap_ruter.gap_rute kan rute kompilerte kall hit.
 funksjon host_exec_ncb_json_gap(t: tekst) -> heltall {
-    la vert_ncb = json_parse_raw(tekst(t))
+    la vert_ncb = json_les_ncb(tekst(t))
     hvis vert_ncb == null { kast "host_exec_ncb_json: ugyldig NCB-json" }
     // Trusta verktøykjede (bygg-native → kodegeneratoren): slå av den profilerande
     // skyggeheapen. Kvar BUILD_LIST/BUILD_MAP vart registrert i runtime_memory, og
@@ -9359,7 +9639,7 @@ funksjon host_exec_ncb_gap(v) -> heltall {
     returner host_exec_ncb_verdi(v, sann)
 }
 
-funksjon køyr_ncb(ncb: ordbok<tekst, tekst>) -> heltall {
+funksjon køyr_ncb(ncb: ordbok<tekst, verdi>) -> heltall {
     la functions = ncb["functions"]
     functions["__vm_inherit_env__"] = "sann"
     functions["__vm_target_policy__"] = "sann"

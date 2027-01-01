@@ -1,0 +1,343 @@
+// tools/release_arkiv.no — straumande tar for utgåvepakkar
+//
+// std.zip held heile arkivet som ei byteliste i minnet. Det går for små arkiv,
+// men ein full utgåve sprengjer heapen. Her går kvar fil i blokker gjennom
+// filhandtak, så minnebruken er uavhengig av pakkestorleiken. Formatet er vanleg
+// POSIX ustar utan komprimering, og kan lesast av alle tar-program.
+
+bruk std.runtime_filesystem som native_fs
+bruk tools.platform_readiness_v3600 som store_filer
+
+funksjon _BLOKK() -> heiltall { returner 1048576 }
+funksjon MAKS_FILER() -> heiltall { returner 20000 }
+funksjon MAKS_FIL_BYTE() -> heiltall { returner 268435456 }
+funksjon MAKS_TOTAL_BYTE() -> heiltall { returner 1073741824 }
+
+la _NULLAR = _lag_nullar()
+funksjon _lag_nullar() -> tekst {
+    la ut = builtin.chr(0)
+    mens lengde(ut) < 1024 { ut = ut + ut }
+    returner ut
+}
+funksjon _nul(n: heiltall) -> tekst {
+    hvis n <= 1024 { returner builtin.slice(_NULLAR, 0, n) }
+    la ut = builtin.chr(0)
+    mens lengde(ut) < n { ut = ut + ut }
+    returner builtin.slice(ut, 0, n)
+}
+
+// Relativ sti utan «..», tomme ledd, backslash eller styreteikn.
+funksjon trygg_namn(namn: tekst) -> boolsk {
+    hvis namn == "" eller lengde(namn) > 255 { returner usann }
+    for forbode i [builtin.chr(92), builtin.chr(0), "\n", "\r", ":"] {
+        hvis builtin.contains(namn, forbode) { returner usann }
+    }
+    for ledd i builtin.split(namn, "/") {
+        hvis ledd == "" eller ledd == "." eller ledd == ".." { returner usann }
+    }
+    returner sann
+}
+
+funksjon _oktal(verdi: heiltall, siffer: heiltall) -> tekst {
+    la ut = ""
+    la v = verdi
+    mens lengde(ut) < siffer { ut = builtin.slice("01234567", v & 7, (v & 7) + 1) + ut  v = v >> 3 }
+    returner ut
+}
+
+funksjon _felt(verdi: tekst, breidde: heiltall) -> tekst {
+    hvis lengde(verdi) == breidde { returner verdi }
+    returner verdi + _nul(breidde - lengde(verdi))
+}
+
+// Del lange namn i ustar-prefiks (155) og namn (100). Tom liste = får ikkje plass.
+funksjon _del_namn(namn: tekst) -> liste_tekst {
+    hvis lengde(namn) <= 100 { returner ["", namn] }
+    la i = lengde(namn) - 101
+    mens i < lengde(namn) og i <= 155 {
+        hvis i > 0 og builtin.slice(namn, i, i + 1) == "/" {
+            returner [builtin.slice(namn, 0, i), builtin.slice(namn, i + 1, lengde(namn))]
+        }
+        i = i + 1
+    }
+    returner []
+}
+
+funksjon _kontrollsum(hovud: tekst) -> heiltall {
+    la sum = 0
+    la i = 0
+    mens i < lengde(hovud) {
+        // NUL-fylte felt tel 0; hopp over dei i blokker.
+        hvis builtin.slice(hovud, i, i + 16) == _NUL16 { i = i + 16 }
+        ellers {
+            sum = sum + builtin.char_code(builtin.slice(hovud, i, i + 1))
+            i = i + 1
+        }
+    }
+    returner sum
+}
+la _NUL16 = _nul(16)
+
+// Dei faste delane av hovudet og summen av dei: uid, gid, mtime, magi, versjon,
+// dei NUL-avslutta felta og åtte mellomrom der kontrollsummen sjølv står.
+la _EIGAR = _oktal(0, 7) + _nul(1) + _oktal(0, 7) + _nul(1)
+la _TID = _nul(1) + _oktal(0, 11) + _nul(1)
+la _MAGI = "ustar" + _nul(1) + "00" + _nul(80)
+la _FAST_SUM = _kontrollsum(_EIGAR) + _kontrollsum(_TID) + _kontrollsum(_MAGI) + 256
+
+funksjon hovud(namn: tekst, storleik: heiltall, modus: heiltall, lenkjemål: tekst) -> tekst {
+    la delar = _del_namn(namn)
+    hvis lengde(delar) != 2 eller lengde(lenkjemål) > 100 { returner "" }
+    la type = "0"
+    hvis lenkjemål != "" { type = "2" }
+    la m = _oktal(modus, 7)
+    la n = _oktal(storleik, 11)
+    la sum = _FAST_SUM + _kontrollsum(namn) + _kontrollsum(m) + _kontrollsum(n) + builtin.char_code(type)
+    hvis lenkjemål != "" { sum = sum + _kontrollsum(lenkjemål) }
+    // Skiljeteiknet mellom prefiks og namn er ikkje lagra i eit delt namn.
+    hvis delar[0] != "" { sum = sum - 47 }
+    returner _felt(delar[1], 100) + m + _nul(1) + _EIGAR + n + _TID + _oktal(sum, 6) + _nul(1) + " " +
+        type + _felt(lenkjemål, 100) + _MAGI + _felt(delar[0], 155) + _nul(12)
+}
+
+// Skriving går med fil_append: filhandtaket lagar eitt objekt per teikn og ville
+// sprengt heapen på ein full pakke. Storleiken blir kontrollert til slutt.
+funksjon _skriv_alt(sti: tekst, data: tekst) -> boolsk {
+    hvis data == "" { returner sann }
+    prøv { builtin.fil_append(sti, data) returner sann } fang (e) { returner usann }
+    returner usann
+}
+
+// Lag ei tom fil gjennom filhandtaket, som ikkje følgjer symbolske lenkjer.
+funksjon _ny_fil(sti: tekst) -> boolsk {
+    la h = _opne(sti, "write")
+    returner h["status"] == "open" og native_fs.native_lukk(h)["status"] == "closed"
+}
+
+funksjon _storleik(sti: tekst) -> heiltall {
+    la h = _opne(sti, "read")
+    hvis h["status"] != "open" { returner -1 }
+    la st = native_fs.native_stat(h)
+    native_fs.native_lukk(h)
+    hvis st["status"] != "ok" { returner -1 }
+    returner heltall_fra_tekst(tekst(st["value"]))
+}
+
+funksjon _feil(melding: tekst) -> ordbok_tekst { returner {"status": "feil", "error": melding, "filer": "0", "bytes": "0"} }
+
+funksjon _opne(sti: tekst, modus: tekst) -> ordbok_tekst {
+    la delar = native_fs.native_sti_rot_relativ(sti)
+    returner native_fs.opne_native(tekst(delar["root"]), tekst(delar["relative"]), modus)
+}
+
+// Filer som skal vere køyrbare etter utpakking.
+funksjon er_køyrbar(namn: tekst) -> boolsk {
+    hvis builtin.starts_with(namn, "dist/norscode_native") { returner sann }
+    hvis builtin.starts_with(namn, "bin/") { returner ikkje builtin.contains(namn, "LICENSE") }
+    returner builtin.starts_with(namn, "bootstrap/") og
+        (builtin.ends_with(namn, ".elf") eller builtin.ends_with(namn, ".macho"))
+}
+
+// Skriv `filer` (relative til `rot`) til `arkiv`. `lenker` er namn → lenkjemål.
+funksjon pakk(rot: tekst, filer: liste_tekst, lenker: ordbok_tekst, arkiv: tekst) -> ordbok_tekst {
+    hvis ikkje _ny_fil(arkiv) { returner _feil("kan ikkje skrive " + arkiv) }
+    la resultat = _pakk_opna(rot, filer, lenker, arkiv)
+    hvis resultat["status"] == "ok" og _storleik(arkiv) != heltall_fra_tekst(resultat["arkivbyte"]) {
+        returner _feil("kunne ikkje fullføre " + arkiv)
+    }
+    returner resultat
+}
+
+funksjon _pakk_opna(rot: tekst, filer: liste_tekst, lenker: ordbok_tekst, ut: tekst) -> ordbok_tekst {
+    la total = 0
+    la arkivbyte = 1024
+    la tal = 0
+    for namn i nøkler(lenker) {
+        la h = hovud(tekst(namn), 0, 511, tekst(lenker[namn]))
+        hvis ikkje trygg_namn(tekst(namn)) eller h == "" eller ikkje _skriv_alt(ut, h) { returner _feil("ugyldig lenkje " + tekst(namn)) }
+        arkivbyte = arkivbyte + 512
+        tal = tal + 1
+    }
+    for namn i filer {
+        hvis ikkje finnes_nøkkel(lenker, namn) {
+            hvis ikkje trygg_namn(namn) { returner _feil("utrygt filnamn " + namn) }
+            la inn = native_fs.opne_native(rot, namn, "read")
+            hvis inn["status"] != "open" { returner _feil("kan ikkje lese " + namn) }
+            la st = native_fs.native_stat(inn)
+            la storleik = heltall_fra_tekst(tekst(st["value"]))
+            la modus = 420
+            hvis er_køyrbar(namn) { modus = 493 }
+            la h = hovud(namn, storleik, modus, "")
+            la ok = st["status"] == "ok" og storleik >= 0 og storleik <= MAKS_FIL_BYTE() og h != "" og _skriv_alt(ut, h)
+            la att = storleik
+            mens ok og att > 0 {
+                la ynskt = att
+                hvis ynskt > _BLOKK() { ynskt = _BLOKK() }
+                la r = native_fs.native_les(inn, ynskt)
+                la n = lengde(tekst(r["data"]))
+                ok = r["status"] == "ok" og n > 0 og n <= att og _skriv_alt(ut, r["data"])
+                att = att - n
+            }
+            native_fs.native_lukk(inn)
+            la rest = storleik % 512
+            hvis ok og rest > 0 { ok = _skriv_alt(ut, _nul(512 - rest)) }
+            hvis ikkje ok { returner _feil("kunne ikkje pakke " + namn) }
+            total = total + storleik
+            arkivbyte = arkivbyte + 512 + (storleik + 511) / 512 * 512
+            tal = tal + 1
+        }
+    }
+    hvis ikkje _skriv_alt(ut, _nul(1024)) { returner _feil("kunne ikkje avslutte arkivet") }
+    returner {"status": "ok", "error": "", "filer": tekst_fra_heiltall(tal), "bytes": tekst_fra_heiltall(total),
+        "arkivbyte": tekst_fra_heiltall(arkivbyte)}
+}
+
+funksjon _til_nul(felt: tekst) -> tekst {
+    la n = builtin.index_of(felt, builtin.chr(0))
+    hvis n < 0 { returner felt }
+    returner builtin.slice(felt, 0, n)
+}
+
+funksjon _les_oktal(felt: tekst) -> heiltall {
+    la t = builtin.trim(_til_nul(felt))
+    hvis t == "" { returner -1 }
+    la v = 0
+    la i = 0
+    mens i < lengde(t) {
+        la s = builtin.index_of("01234567", builtin.slice(t, i, i + 1))
+        hvis s < 0 eller v > 137438953471 { returner -1 }
+        v = (v << 3) + s
+        i = i + 1
+    }
+    returner v
+}
+
+// Les eit 512-byte-hovud. status: ok, slutt eller feil.
+funksjon tolk_hovud(h: tekst) -> ordbok_tekst {
+    hvis lengde(h) != 512 { returner {"status": "feil", "error": "avkorta arkiv"} }
+    hvis h == _nul(512) { returner {"status": "slutt"} }
+    la sum = _les_oktal(builtin.slice(h, 148, 156))
+    la rekna = _kontrollsum(builtin.slice(h, 0, 148)) + _kontrollsum(builtin.slice(h, 156, 512)) + 256
+    hvis sum != rekna { returner {"status": "feil", "error": "feil kontrollsum i tar-hovud"} }
+    la namn = _til_nul(builtin.slice(h, 0, 100))
+    hvis builtin.slice(h, 257, 262) == "ustar" {
+        la prefiks = _til_nul(builtin.slice(h, 345, 500))
+        hvis prefiks != "" { namn = prefiks + "/" + namn }
+    }
+    la storleik = _les_oktal(builtin.slice(h, 124, 136))
+    la modus = _les_oktal(builtin.slice(h, 100, 108))
+    la type = builtin.slice(h, 156, 157)
+    hvis type == builtin.chr(0) { type = "0" }
+    hvis storleik < 0 eller modus < 0 eller ikkje trygg_namn(namn) { returner {"status": "feil", "error": "ugyldig arkivpost"} }
+    hvis type != "0" og type != "2" { returner {"status": "feil", "error": "ustøtta arkivpost " + namn} }
+    hvis type == "2" og storleik != 0 { returner {"status": "feil", "error": "lenkje med innhald " + namn} }
+    returner {"status": "ok", "namn": namn, "storleik": tekst_fra_heiltall(storleik), "modus": tekst_fra_heiltall(modus & 511),
+        "type": type, "mål": _til_nul(builtin.slice(h, 157, 257))}
+}
+
+// Pakk ut til ein tom katalog. Alt-eller-feil: kallaren slettar katalogen ved feil.
+funksjon pakk_ut(arkiv: tekst, katalog: tekst) -> ordbok_tekst {
+    la inn = _opne(arkiv, "read")
+    hvis inn["status"] != "open" { returner _feil("kan ikkje opne " + arkiv) }
+    la resultat = _feil("ukjend feil")
+    prøv { resultat = _pakk_ut_opna(inn, katalog) } fang (e) { resultat = _feil(tekst(e)) }
+    native_fs.native_lukk(inn)
+    returner resultat
+}
+
+funksjon _pakk_ut_opna(inn: ordbok_tekst, katalog: tekst) -> ordbok_tekst {
+    la laga: ordbok_tekst = {}
+    la lenker: liste = []
+    la tal = 0
+    la total = 0
+    mens sann {
+        la les = native_fs.native_les(inn, 512)
+        hvis les["status"] != "ok" { returner _feil("lesefeil i arkivet") }
+        la post = tolk_hovud(tekst(les["data"]))
+        hvis post["status"] == "feil" { returner _feil(post["error"]) }
+        hvis post["status"] == "slutt" {
+            hvis tal == 0 { returner _feil("tomt arkiv") }
+            // Lenkjene kjem sist, så inga fil kan skrivast gjennom dei.
+            for l i lenker {
+                la r = native_fs.native_erstatt_symbolsk_lenke(katalog, tekst(l[0]), tekst(l[1]))
+                hvis r["status"] != "ok" { returner _feil("kan ikkje lage lenkje " + tekst(l[0])) }
+            }
+            returner {"status": "ok", "error": "", "filer": tekst_fra_heiltall(tal), "bytes": tekst_fra_heiltall(total)}
+        }
+        la namn = tekst(post["namn"])
+        la storleik = heltall_fra_tekst(tekst(post["storleik"]))
+        tal = tal + 1
+        total = total + storleik
+        hvis tal > MAKS_FILER() eller storleik > MAKS_FIL_BYTE() eller total > MAKS_TOTAL_BYTE() { returner _feil("arkivet er over grensene") }
+        la skilje = builtin.split(namn, "/")
+        hvis lengde(skilje) > 1 {
+            la mappe = builtin.slice(namn, 0, lengde(namn) - lengde(skilje[lengde(skilje) - 1]) - 1)
+            hvis ikkje finnes_nøkkel(laga, mappe) {
+                builtin.mkdir_p(katalog + "/" + mappe)
+                laga[mappe] = "1"
+            }
+        }
+        hvis builtin.fil_finnes(katalog + "/" + namn) { returner _feil("dobbel arkivpost " + namn) }
+        hvis post["type"] == "2" { legg_til(lenker, [namn, post["mål"]]) }
+        ellers {
+            la ut = katalog + "/" + namn
+            hvis ikkje _ny_fil(ut) { returner _feil("kan ikkje skrive " + namn) }
+            la att = storleik
+            la ok = sann
+            mens ok og att > 0 {
+                la ynskt = att
+                hvis ynskt > _BLOKK() { ynskt = _BLOKK() }
+                la r = native_fs.native_les(inn, ynskt)
+                la n = lengde(tekst(r["data"]))
+                ok = r["status"] == "ok" og n > 0 og n <= att og _skriv_alt(ut, r["data"])
+                att = att - n
+            }
+            la rest = storleik % 512
+            hvis ok og rest > 0 { ok = lengde(tekst(native_fs.native_les(inn, 512 - rest)["data"])) == 512 - rest }
+            hvis ikkje ok eller _storleik(ut) != storleik { returner _feil("avkorta innhald i " + namn) }
+            hvis er_køyrbar(namn) eller (heltall_fra_tekst(tekst(post["modus"])) & 64) != 0 {
+                hvis native_fs.native_sett_modus(katalog, namn, 493)["status"] != "ok" { returner _feil("kan ikkje gjere køyrbar " + namn) }
+            }
+        }
+    }
+    returner _feil("uventa slutt")
+}
+
+// Linux x86_64-stage0 i kjeldetreet endar med full heap (exit 199) når ei fil
+// over om lag 50 MB blir lesen som byteliste. Nyare køyretider klarar det, og kan
+// òg lese binært gjennom filhandtaket; det er kjennemerket her.
+funksjon _må_hashast_i_bitar(sti: tekst) -> boolsk {
+    hvis _storleik(sti) <= 41943040 { returner usann }
+    la h = _opne(sti, "read")
+    hvis h["status"] != "open" { returner usann }
+    la nyare = usann
+    prøv { nyare = native_fs.native_les_binær(h, 1)["status"] == "ok" } fang (e) { }
+    native_fs.native_lukk(h)
+    returner ikkje nyare
+}
+
+// SHA-256 av ei fil gjennom den native primitiven; tom tekst ved feil.
+funksjon sha256_fil(sti: tekst) -> tekst {
+    prøv {
+        // ARM64 les ei manglande fil som tom, og ho ville fått ein gyldig sjekksum.
+        hvis ikkje builtin.fil_finnes(sti) { returner "" }
+        hvis _må_hashast_i_bitar(sti) { returner store_filer.stor_fil_sha256(sti, _storleik(sti)) }
+        returner builtin.lower(tekst(builtin.sha256_bytes(builtin.fil_les_binær(sti))))
+    } fang (e) { returner "" }
+    returner ""
+}
+
+// «<hex>» eller «<hex>  <filnamn>»; tom tekst når innhaldet ikkje er ein SHA-256.
+funksjon tolk_sha256(innhald: tekst) -> tekst {
+    la t = builtin.lower(builtin.trim(innhald))
+    hvis builtin.contains(t, "\n") { returner "" }
+    la delar = builtin.split(t, " ")
+    la sum = tekst(delar[0])
+    hvis lengde(sum) != 64 { returner "" }
+    la i = 0
+    mens i < 64 {
+        hvis builtin.index_of("0123456789abcdef", builtin.slice(sum, i, i + 1)) < 0 { returner "" }
+        i = i + 1
+    }
+    returner sum
+}

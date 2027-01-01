@@ -1,0 +1,163 @@
+// Programinngang for eksplisitt macOS ARM64-poolbygg.
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk selfhost.native_execution.arm64_gc som gc
+bruk selfhost.native_execution.arm64_pool_transport som transport
+bruk selfhost.native_execution.arm64_shared_atomic som shared
+funksjon emit(a, w: heiltall) { legg_til(a["words"], w) }
+funksjon label(a, namn: tekst) { a["labels"][namn] = lengde(a["words"])*4 }
+funksjon jump(a, namn: tekst, form: tekst, reg: heiltall) {
+    legg_til(a["patches"], [lengde(a["words"]), namn, form, reg])
+    emit(a, 0)
+}
+funksjon mov(a, dst: heiltall, src: heiltall) { emit(a, 0xAA0003E0 | (src << 16) | dst) }
+funksjon imm(a, reg: heiltall, n: heiltall) {
+    emit(a, 0xD2800000 | ((n & 65535) << 5) | reg)
+    la hw = 1
+    mens hw < 4 {
+        la part = (n >> (hw*16)) & 65535
+        hvis part != 0 { emit(a,gc.e_movk(reg,part,hw)) }
+        hw = hw+1
+    }
+}
+funksjon add(a, dst: heiltall, src: heiltall, n: heiltall) { emit(a, 0x91000000 | (n << 10) | (src << 5) | dst) }
+funksjon load(a, dst: heiltall, base: heiltall, off: heiltall) { emit(a, 0xF9400000 | ((off/8) << 10) | (base << 5) | dst) }
+funksjon store(a, src: heiltall, base: heiltall, off: heiltall) { emit(a, 0xF9000000 | ((off/8) << 10) | (base << 5) | src) }
+funksjon call_os(a, slot: heiltall) { load(a, 16, 19, slot*8) emit(a, 0xD63F0200) }
+funksjon cmp(a, l: heiltall, r: heiltall) { emit(a, 0xEB00001F | (r << 16) | (l << 5)) }
+funksjon append_bytes(a, bytes) {
+    hvis lengde(bytes) % 4 != 0 { kast "pool entry: worker er ikkje instruksjonsjustert" }
+    // Straumlesing: listeindeksering i hosted tolkar kan vere O(n).
+    la word = 0
+    la shift = 0
+    for b i bytes {
+        word = word | (b << shift)
+        shift = shift+8
+        hvis shift == 32 { emit(a, word) word = 0 shift = 0 }
+    }
+}
+funksjon require(a, base: heiltall, offset: heiltall, expected: heiltall) {
+    load(a,9,base,offset) imm(a,10,expected) cmp(a,9,10) jump(a,"failed","ne",0)
+}
+funksjon program(first, second, coordinator, register_words) {
+    returner program_kind(first,second,coordinator,register_words,usann)
+}
+funksjon program_shared(first, second, coordinator, register_words) {
+    returner program_kind(first,second,coordinator,register_words,sann)
+}
+funksjon program_kind(first, second, coordinator, register_words, atomics: boolsk) {
+    hvis lengde(register_words) < 4 eller lengde(register_words) > 1034 { kast "pool entry: invalid registry" }
+    la a = {"words":[],"labels":{},"patches":[]}
+    emit(a,0xA9BA7BFD) emit(a,0x910003FD)
+    emit(a,0xA90153F3) emit(a,0xA9025BF5) emit(a,0xA90363F7) emit(a,0xA9046BF9)
+    la pc = 768+lengde(a["words"])*4
+    emit(a,0x10000013) la patch = lengde(a["words"])
+    imm(a,20,16384-pc) emit(a,0x8B140273)
+    imm(a,9,transport.MAGIC()) store(a,9,19,32)
+    imm(a,9,lengde(register_words)) store(a,9,19,120)
+    imm(a,9,4096) emit(a,gc.e_add(12,19,9))
+    la ri = 0
+    mens ri < lengde(register_words) { imm(a,9,register_words[ri]) store(a,9,12,ri*8) ri = ri+1 }
+    jump(a,"worker0","adr",9) store(a,9,19,40)
+    jump(a,"worker1","adr",9) store(a,9,19,48)
+    imm(a,0,0) imm(a,1,262272) imm(a,2,3) imm(a,3,4098) imm(a,4,-1) imm(a,5,0)
+    imm(a,16,197) emit(a,0xD4001001)
+    emit(a,0x54000043) jump(a,"failed","b",0)
+    mov(a,20,0) store(a,20,19,416)
+    hvis atomics {
+        imm(a,9,shared.OFFSET()) emit(a,gc.e_add(26,19,9))
+        imm(a,9,shared.MAGIC()) store(a,9,26,8)
+        load(a,9,19,16) store(a,9,26,16)
+    }
+    la w = 0
+    mens w < 2 {
+        add(a,21,19,160+w*64)
+        add(a,9,19,512+w*32) store(a,9,21,0)
+        hvis atomics { store(a,26,9,16) }
+        load(a,9,19,16) store(a,9,21,16)
+        imm(a,9,w*131136) emit(a,gc.e_add(9,20,9)) store(a,9,21,48)
+        w = w+1
+    }
+    add(a,21,19,320) add(a,9,19,600) store(a,9,21,0)
+    hvis atomics { store(a,26,9,16) }
+    imm(a,10,1) store(a,10,9,0)
+    load(a,9,19,16) store(a,9,21,16)
+    add(a,11,19,3072) store(a,11,21,48)
+    imm(a,9,0x4e435756) store(a,9,11,0)
+    imm(a,9,2) store(a,9,11,8)
+    imm(a,9,1) store(a,9,11,16) store(a,9,11,24) store(a,19,11,32)
+    mov(a,0,21) jump(a,"coordinator","bl",0)
+    // Cleanup må ha joina alle arbeidarar også når start kasta.
+    require(a,19,56,0) require(a,19,64,0) require(a,19,392,0)
+    hvis atomics {
+        imm(a,9,shared.OFFSET()) emit(a,gc.e_add(26,19,9)) require(a,26,0,0)
+        la i = 0 mens i < 32 { require(a,26,32+i*32+8,0) i = i+1 }
+    }
+    add(a,11,19,3072)
+    require(a,11,128,0x4e435756) require(a,11,136,2)
+    // Ta vare på resultatet før munmap; syscall kan endre scratch-register.
+    load(a,22,11,152) load(a,23,11,144) load(a,24,11,160) load(a,25,11,224)
+    load(a,0,19,416) imm(a,1,262272) imm(a,16,73) emit(a,0xD4001001)
+    emit(a,0x54000043) jump(a,"failed","b",0)
+    imm(a,10,2) cmp(a,22,10) jump(a,"entry-error","eq",0)
+    imm(a,10,1) cmp(a,22,10) jump(a,"failed","ne",0)
+    cmp(a,23,10) jump(a,"failed","ne",0)
+    imm(a,10,0) cmp(a,25,10) jump(a,"failed","ne",0)
+    mov(a,0,24)
+    emit(a,0xA94153F3) emit(a,0xA9425BF5) emit(a,0xA94363F7) emit(a,0xA9446BF9) emit(a,0xA8C67BFD) emit(a,0xD65F03C0)
+    label(a,"entry-error")
+    imm(a,10,1) cmp(a,25,10) jump(a,"failed","ne",0)
+    imm(a,10,0) cmp(a,23,10) jump(a,"failed","ne",0)
+    la fatal = [] gc.fatal(fatal,"Norscode pool entry failed\n",70,"macos") append_bytes(a,fatal)
+    label(a,"failed")
+    la transport_fatal = [] gc.fatal(transport_fatal,"Norscode pool transport failed\n",71,"macos") append_bytes(a,transport_fatal)
+    label(a,"worker0") append_bytes(a,first)
+    label(a,"worker1") append_bytes(a,second)
+    label(a,"coordinator") append_bytes(a,coordinator)
+    returner finalize_program(a,pc,patch)
+}
+funksjon finalize_program(a, pc: heiltall, data_patch: heiltall) -> liste_heiltall {
+    la words = a["words"]
+    la data_off = macho.data_offset(lengde(words)*4)
+    la data_delta = data_off - pc
+    hvis data_delta <= 65535 {
+        words[data_patch] = 0xD2800014 | (data_delta << 5)
+    } ellers {
+        // Store callback-bilete: ADR direkte til DATA, deretter mov x19,x20.
+        // Den vesle primitive kandidaten held fram med identiske byte.
+        la adr_delta = data_off-(pc+4)
+        hvis adr_delta > 1048575 {
+            // Store eigarbilete: __DATA er sidejustert. ADRP ved den opphavlege
+            // ADR-en når DATA også utanfor ±1 MiB; dei to neste orda blir NOP.
+            la pages = data_off/4096 - pc/4096
+            hvis pages > 1048575 { kast "pool entry: DATA er utanfor ADRP-rekkjevidde" }
+            words[data_patch-1] = 0x90000013 | ((pages & 3) << 29) | (((pages >> 2) & 524287) << 5)
+            words[data_patch] = 0xD503201F words[data_patch+1] = 0xD503201F
+        } ellers {
+            words[data_patch] = 0x10000014 | ((adr_delta & 3) << 29) | (((adr_delta >> 2) & 524287) << 5)
+            words[data_patch+1] = 0xAA1403F3
+        }
+    }
+    for p i a["patches"] {
+        la delta = a["labels"][p[1]] - p[0]*4
+        la form = p[2]
+        la w = 0
+        hvis form == "adr" { w = 0x10000000 | ((delta & 3) << 29) | (((delta >> 2) & 524287) << 5) | p[3] }
+        ellers hvis form == "b" { w = 0x14000000 | ((delta/4) & 67108863) }
+        ellers hvis form == "bl" { w = 0x94000000 | ((delta/4) & 67108863) }
+        ellers hvis form == "ne" { w = 0x54000001 | (((delta/4) & 524287) << 5) }
+        ellers hvis form == "eq" { w = 0x54000000 | (((delta/4) & 524287) << 5) }
+        ellers {
+            w = 0x34000000
+            hvis form == "cbz64" eller form == "cbnz64" { w = 0xB4000000 }
+            hvis form == "cbnz64" eller form == "cbnz32" { w = w | 0x01000000 }
+            w = w | (((delta/4) & 524287) << 5) | p[3]
+        }
+        words[p[0]] = w
+    }
+    la kode: liste_heiltall = []
+    for w i words {
+        la i = 0
+        mens i < 4 { legg_til(kode, (w >> (i*8)) & 255) i = i+1 }
+    }
+    returner kode
+}

@@ -1,0 +1,93 @@
+bruk selfhost.vm som vm
+bruk std.runtime_filesystem som fs
+
+funksjon program(value) {
+    returner {"format":"norscode-bytecode-v1","entry":"__main__.svar","functions":{
+        "__main__.svar":{"params":[],"code":[["PUSH_CONST",value],["RETURN"]]}
+    }}
+}
+funksjon skriv_modul(dir: tekst, p) -> tekst {
+    la path = dir+"/plugin.json"
+    la raw = builtin.json_stringify(p)
+    fil_skriv(path,raw)
+    la trust = {} trust[path] = builtin.sha256(raw)
+    fil_skriv(dir+"/trust.json",builtin.json_stringify(trust))
+    returner path
+}
+funksjon kontrakt(dir: tekst) {
+    la functions = {}
+    vm.vm_runtime_init(functions,sann)
+    la path = skriv_modul(dir,program(11))
+    vm.vm_module_load(functions,path,"demo","","",usann)
+    // Eit ferdig senka, men enno ikkje kompilert, typa kallmål er òg cache.
+    functions["__vm_jit_register__"]["demo.svar|int"] = {"handle":"","eligible":"sann","operations":["const:11","return"]}
+    // Inlining kan leggje den gamle modulverdien i ein annan modul sin cache.
+    functions["__vm_jit_register__"]["client.svar|int"] = {"handle":"","eligible":"sann","operations":["const:11","return"]}
+    vm.vm_module_load(functions,skriv_modul(dir,program(22)),"demo","","",sann)
+    assert_eq(lengde(nøkler(functions["__vm_jit_register__"])),0)
+    assert_eq(vm.køyr_funksjon("demo.svar",[],functions,0),22)
+    assert_eq(functions["__vm_modules__"]["demo.generation"],"2")
+    // Reelle JIT-handtak, inkludert ein inlina klient, skal frigjevast.
+    functions["client.svar"] = {"params":[],"code":[["CALL","demo.svar",0],["RETURN"]]}
+    la handles = []
+    for name i ["demo.svar","client.svar"] {
+        la lowered = vm.vm_jit_lower(functions,name,functions[name],0,"int")
+        assert_eq(lowered["eligible"],"sann")
+        la compiled = builtin.jit_operation({"abi":"norscode-jit-v1","operation":"compile","operations":lowered["operations"],"arity":lowered["arity"],"result_kind":lowered["result_kind"],"numeric_kind":"int"})
+        assert_eq(compiled["status"],"ferdig")
+        lowered["handle"] = compiled["handle"]
+        functions["__vm_jit_register__"][name+"|int"] = lowered
+        legg_til(handles,compiled["handle"])
+        la value = builtin.jit_operation({"abi":"norscode-jit-v1","operation":"run","handle":compiled["handle"],"arguments":[]})
+        assert_eq(heltall_fra_tekst(value["value"]),22)
+    }
+    vm.vm_module_load(functions,skriv_modul(dir,program(22)),"demo","","",sann)
+    assert_eq(lengde(nøkler(functions["__vm_jit_register__"])),0)
+    for handle i handles {
+        assert_eq(builtin.jit_operation({"abi":"norscode-jit-v1","operation":"run","handle":handle,"arguments":[]})["status"],"feil")
+    }
+    // Eit reelt avvist free-svar må ikkje slette handtaket eller endre modulen.
+    la good = builtin.jit_operation({"abi":"norscode-jit-v1","operation":"compile","operations":["const:44","return"],"arity":"0"})
+    assert_eq(good["status"],"ferdig")
+    functions["__vm_jit_register__"]["client.svar|int"] = {"handle":good["handle"]}
+    la pending = {"handle":"m2-intentionally-unknown-jit-handle"}
+    functions["__vm_jit_register__"]["demo.svar|int"] = pending
+    la generation = functions["__vm_def_gen__"]["n"]
+    la module_generation = functions["__vm_modules__"]["demo.generation"]
+    la feil = ""
+    prøv { vm.vm_module_load(functions,skriv_modul(dir,program(33)),"demo","","",sann) } fang(e) { feil = tekst(e) }
+    assert(builtin.contains(feil,"JIT-feil"))
+    assert_eq(functions["__vm_modules__"]["demo.generation"],module_generation)
+    assert_eq(functions["__vm_def_gen__"]["n"],generation)
+    assert_eq(functions["__vm_jit_register__"]["demo.svar|int"]["handle"],pending["handle"])
+    assert_eq(vm.køyr_funksjon("demo.svar",[],functions,0),22)
+    // Delvis cleanup er trygg uansett nøkkelrekkjefølgje: kvar fjerna cache
+    // har frigjort handle, kvar attverande cache har framleis eit levande handle.
+    la good_state = builtin.jit_operation({"abi":"norscode-jit-v1","operation":"run","handle":good["handle"],"arguments":[]})
+    hvis finnes_nøkkel(functions["__vm_jit_register__"],"client.svar|int") {
+        assert_eq(good_state["status"],"ferdig")
+    } ellers { assert_eq(good_state["status"],"feil") }
+    // Klienten fjernar den medvite ugyldige testoppføringa før retry.
+    fjern_nokkel(functions["__vm_jit_register__"],"demo.svar|int")
+    vm.vm_module_load(functions,skriv_modul(dir,program(33)),"demo","","",sann)
+    assert_eq(functions["__vm_modules__"]["demo.generation"],"4")
+    assert_eq(lengde(nøkler(functions["__vm_jit_register__"])),0)
+    assert_eq(builtin.jit_operation({"abi":"norscode-jit-v1","operation":"run","handle":good["handle"],"arguments":[]})["status"],"feil")
+    assert_eq(vm.køyr_funksjon("demo.svar",[],functions,0),33)
+}
+funksjon start() -> heiltall {
+    la temp = fs.native_tempområde("build/m2","loader-jit-reload-")
+    assert_eq(temp["status"],"created")
+    la dir = "build/m2/"+tekst(temp["relative"])
+    la trust = miljo_hent("NORSCODE_VM_TRUST_STORE")
+    la unsigned = miljo_hent("NORSCODE_VM_ALLOW_UNSIGNED_MODULES")
+    builtin.miljo_sett("NORSCODE_VM_TRUST_STORE",dir+"/trust.json")
+    builtin.miljo_sett("NORSCODE_VM_ALLOW_UNSIGNED_MODULES","0")
+    prøv { kontrakt(dir) }
+    endeleg {
+        builtin.miljo_sett("NORSCODE_VM_TRUST_STORE",trust)
+        builtin.miljo_sett("NORSCODE_VM_ALLOW_UNSIGNED_MODULES",unsigned)
+    }
+    skriv("M2 module JIT reload OK\n")
+    returner 0
+}

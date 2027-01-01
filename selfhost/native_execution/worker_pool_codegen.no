@@ -1,0 +1,114 @@
+// Opt-in-kodegenerator for vanlege program med eksplisitt AOT-poolregister.
+bruk selfhost.native_execution.macho_arm64_codegen som codegen
+bruk selfhost.native_execution.macho_arm64_imports som macho
+bruk selfhost.native_execution.worker_pool_program_binding som program_binding
+bruk selfhost.native_execution.worker_pool_abi_binding som abi_binding
+bruk selfhost.native_execution.worker_dispatch_binding som dispatch
+bruk selfhost.native_execution.worker_task_binding som task
+bruk selfhost.native_execution.arm64_pool_transport som transport
+bruk selfhost.native_execution.arm64_pool_main som main
+bruk selfhost.native_execution.arm64_worker_callback som worker
+bruk selfhost.native_execution.arm64_worker_mailbox som mailbox
+bruk selfhost.native_execution.arm64_worker_bytes som bytes
+bruk selfhost.native_execution.arm64_worker_task som int_wire
+bruk tools.process_runner som process
+bruk std.runtime_filesystem som fs
+bruk std.runtime.worker_pool_registry som registry
+bruk selfhost.native_execution.shared_atomic_binding som shared_binding
+bruk selfhost.native_execution.arm64_shared_atomic som shared
+bruk selfhost.native_execution.shared_atomic_abi_binding som atomic_abi
+bruk tools.pool_build_evidence som evidence
+funksjon callbacks_from(text: tekst) {
+    la callbacks = builtin.split(text,",")
+    hvis lengde(callbacks) < 1 eller lengde(callbacks) > 8 { kast "pool build: require 1..8 callback names" }
+    la seen = {}
+    for name i callbacks {
+        hvis name == "" eller builtin.trim(name) != name eller finnes_nøkkel(seen,name) { kast "pool build: empty, spaced or duplicate callback name" }
+        seen[name] = sann
+    }
+    returner callbacks
+}
+funksjon build(ncb, callbacks, output: tekst) {
+    hvis ikkje codegen.ncval_gc_flagg() { kast "pool build: NORSCODE_GC_ALLOC=1 required" }
+    // Range-emisjon går utanom den vanlege driverens rapport/nullstilling.
+    // Samle begge heapeigaranes kall før eit program kan godkjennast.
+    la report_before = miljo_hent("NC_BUILTIN_REPORT")
+    utsett { miljo_sett("NC_BUILTIN_REPORT",report_before) }
+    miljo_sett("NC_BUILTIN_REPORT","1")
+    codegen.ncval_rapport_nullstill()
+    la info = builtin.system_info()
+    hvis info["system"] != "Darwin" eller info["machine"] != "arm64" { kast "pool build: macOS ARM64 host required" }
+    la prepared = atomic_abi.bind(shared_binding.bind(program_binding.prepare(ncb,callbacks)))
+    la multi = lengde(callbacks) > 1
+    la worker_ncb = hvis multi da dispatch.bind(prepared,program_binding.template(prepared,"std.runtime.worker_pool_boundary"),callbacks) ellers task.bind(prepared,program_binding.template(prepared,"std.runtime.worker_pool_value_boundary"),callbacks[0])
+    skriv("[pool build] compile workers\n")
+    la compiled = shared.compile_worker(worker_ncb,hvis multi da dispatch.BOUNDARY() ellers task.BOUNDARY())
+    hvis compiled["ok"] != "sann" { kast tekst(compiled["error"]) }
+    compiled["byte_boundary"] = hvis multi da bytes.DISPATCH_ABI() ellers bytes.ABI()
+    la first = mailbox.program(hvis multi da worker.program_dispatch_bytes(828928688128,compiled) ellers worker.program_bytes(828928688128,compiled))
+    la second = mailbox.program(hvis multi da worker.program_dispatch_bytes(833223655424,compiled) ellers worker.program_bytes(833223655424,compiled))
+    skriv("[pool build] compile owner\n")
+    la owner_ncb = task.bind(prepared,program_binding.template(prepared,"std.runtime.worker_pool_task_boundary"),program_binding.ENTRY()+".invoke")
+    la bound_owner = atomic_abi.bind_owner(abi_binding.bind_builtin(owner_ncb)) bound_owner["shared_atomic_bound"] = sann
+    la owner = transport.compile_adapter(bound_owner,task.BOUNDARY())
+    owner["task_boundary"] = int_wire.BOUNDARY_ABI()
+    la coordinator = worker.program_task(837518622720,owner)
+    la unresolved = codegen.ncval_rapport_skriv()
+    hvis unresolved != 0 eller lengde(codegen.ncval_rapport_stubba) != 0 {
+        skriv("pool build: unresolved or stubbed builtins\n")
+        kast "pool build: unresolved or stubbed builtins"
+    }
+    la words = []
+    hvis multi { words = worker_ncb["worker_registry"] }
+    ellers { words = registry.words(callbacks) }
+    macho.skriv_program(output,main.program_shared(first,second,coordinator,words),["_pthread_create","_pthread_join","_pthread_self","_clock_gettime_nsec_np"])
+    skriv("[pool build] Mach-O written: "+output+"\n")
+}
+funksjon start() -> heiltall {
+    hvis miljo_hent("NC_TARGET") != "macos-arm64" { kast "pool build: only macos-arm64 supported" }
+    la input = miljo_hent("NC_POOL_SOURCE") la output = miljo_hent("NC_OUTPUT")
+    hvis input == "" eller output == "" { kast "pool build: NC_POOL_SOURCE/NC_OUTPUT required" }
+    la callbacks = callbacks_from(miljo_hent("NC_POOL_CALLBACKS"))
+    la root = miljo_hent("NORSCODE_ROOT") hvis root == "" { root = "." }
+    la stem = "norscode_pool_"+builtin.random_hex(16)
+    la paths = ["/tmp/"+stem+"_user.ncb.json","/tmp/"+stem+"_runtime.ncb.json"]
+    la retain = miljo_hent("NORSCODE_POOL_EVIDENCE") == "1"
+    hvis fil_finnes(output+".pool-evidence-request") {
+        hvis fil_les(output+".pool-evidence-request") != "norscode-pool-evidence-v1\n" { kast "pool evidence: invalid request" }
+        retain = sann
+    }
+    la proof = output+".pool-evidence"
+    la before = {}
+    hvis retain { before = evidence.begin(root,input,proof) }
+    prøv {
+        la sources = [input,root+"/selfhost/native_execution/worker_pool_runtime.no"]
+        la i = 0
+        mens i < 2 {
+            skriv("[pool build] compile "+sources[i]+"\n")
+            la r = process.køyr(root+"/bin/nc",["compile",sources[i],"-o",paths[i]],"",{"NORSCODE_NCB_BINARY":"0"},120000)
+            hvis ikkje process.ok(r) { process.skriv_resultat(r) kast "pool build: source compilation failed" }
+            hvis retain { evidence.capture(proof,hvis i == 0 da "user" ellers "runtime",paths[i],r) }
+            i = i+1
+        }
+        la user = codegen.les_ncb_fil(paths[0]) la runtime = codegen.les_ncb_fil(paths[1])
+        hvis runtime["module_initializers"] != null og lengde(runtime["module_initializers"]) != 0 { kast "pool build: runtime initializers not supported" }
+        la functions = {} for name i nøkler(user["functions"]) { functions[name] = user["functions"][name] }
+        for name i nøkler(runtime["functions"]) {
+            hvis ikkje builtin.starts_with(name,"__main__.") {
+                hvis finnes_nøkkel(functions,name) og builtin.json_stringify(functions[name]) != builtin.json_stringify(runtime["functions"][name]) { kast "pool build: conflicting runtime function" }
+                functions[name] = runtime["functions"][name]
+            }
+        }
+        build({"functions":functions,"entry":user["entry"],"module_initializers":user["module_initializers"]},callbacks,output)
+        hvis retain og ikkje evidence.finish(root,input,proof,before,"built") { kast "pool evidence: source drift or incomplete inputs" }
+    } fang (error) {
+        hvis retain {
+            prøv { evidence.finish(root,input,proof,before,"rejected") }
+            fang (proof_error) { fil_skriv(proof+"/evidence-error.txt",tekst(proof_error)) }
+        }
+        for path i paths { prøv { fs.native_slett("/tmp",builtin.slice(path,5,lengde(path))) } fang (ignored) {} }
+        kast error
+    }
+    for path i paths { fs.native_slett("/tmp",builtin.slice(path,5,lengde(path))) }
+    returner 0
+}

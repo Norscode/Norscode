@@ -7,13 +7,13 @@
 // vm-stien når NORSCODE_VM_NCB manglar, og Windows-exe-en sin vm-executor-payload har han
 // som streng). Seedane kan ikkje endrast før neste reseed.
 //
-// Steg per payload (same som den manuelle regen-oppskrifta):
+// Steg per payload (privat staging; ferdige filer blir atomisk erstatta):
 //   1. `compile <kjelde> <ut>` med den aktive runtimen, som JSON-NCB (NORSCODE_NCB_BINARY=0):
 //      C-æra-vertane (macOS/Windows-stage0) les berre JSON.
 //   2. tools/ncb_normalize_builtin_aliases_v802.no på <ut> (stabile builtin-aliasar).
 //   3. Kontroll: JSON-objekt med entry og functions, og kvar INDEX_SET står i paret
 //      [INDEX_SET],[POP]. Den frosne macOS-C-æra-verten krev stakkbalansen.
-//   4. <ut>.srchash: kjeldehash (første linje) + sha256 av <ut>.
+//   4. Kontroller kjeldehash på nytt; publiser payload, så .srchash, med rename.
 //
 // Kjeldehashen er sha256 over import-lukkinga av kjelda (alle `bruk`-modular, transitivt),
 // normaliseringsverktøyet og dette verktøyet. `bruk`-linjene blir lesne med same førebehandling
@@ -31,11 +31,12 @@
 // Forbrukarane (testløparen, pakke- og kandidatverktøy) brukar sikre_finst/sikre_alle: dei
 // genererer når <ut> manglar, er ugyldig eller er utdatert mot kjeldene (markøren finst, men
 // kjeldehashen stemmer ikkje). NORSCODE_PAYLOADS_TRUST=1 hoppar over kjeldehash-kontrollen og
-// sjekkar berre gyldigheit; set han BERRE i CI-jobbar som nett har lasta ned artefaktet frå
+// sjekkar framleis rolle og payload/markør-hash; set han BERRE i CI-jobbar som har artefaktet frå
 // jobben runtime-payloads i same køyring (C-æra-vertane på macOS/Windows: treg kjeldehashing, og
 // ei re-generering der ville gje ein ikkje-kanonisk payload).
 
 bruk std.filops som filops
+bruk std.runtime_filesystem som fs
 bruk std.sha256 som sha256
 bruk tools.process_runner som prosess
 
@@ -81,19 +82,24 @@ funksjon hash_fil(sti: tekst) -> tekst {
     returner hash_tekst(innhald)
 }
 
+// «vm-executor» inneheld heile VM-kjelda og er for gjeldande vertar. Frosne C-æra-vertar
+// (Windows-stage0) har ikkje LOAD_GLOBAL og kan ikkje tolke vm.no; dei får
+// «vm-executor-hosted», same kjelde der selfhost.vm.*-kalla går til vertens innbakte VM.
 funksjon alle_namn() -> liste_tekst {
-    returner ["vm", "vm-executor"]
+    returner ["vm", "vm-executor", "vm-executor-hosted"]
 }
 
 funksjon kjelde_rel(namn: tekst) -> tekst {
     hvis namn == "vm" { returner "selfhost/vm.no" }
     hvis namn == "vm-executor" { returner "selfhost/vm_executor.no" }
+    hvis namn == "vm-executor-hosted" { returner "selfhost/vm_executor.no" }
     returner ""
 }
 
 funksjon ut_rel(namn: tekst) -> tekst {
     hvis namn == "vm" { returner "bootstrap/precompiled/vm.ncb.json" }
     hvis namn == "vm-executor" { returner "selfhost/vm_executor.ncb.json" }
+    hvis namn == "vm-executor-hosted" { returner "selfhost/vm_executor_hosted.ncb.json" }
     returner ""
 }
 
@@ -274,11 +280,62 @@ funksjon payload_feil(data: tekst) -> tekst {
     returner ""
 }
 
+// Hosted-rolla er det motsette av kjelderolla: av selfhost.vm skal berre modulinitialisatoren
+// vere med. Ein einaste VM-funksjon frå kjelda ville skugge vertens innbakte VM.
+funksjon hosted_rolle_feil(data: tekst) -> tekst {
+    prøv {
+        la functions = builtin.json_parse_raw(data)["functions"]
+        la prefix = "selfhost.vm."
+        hvis ikkje finnes_nøkkel(functions, prefix + "__module_init__") { returner "manglar vertsstyrt VM-modul" }
+        for name i nøkler(functions) {
+            hvis builtin.starts_with(tekst(name), prefix) og tekst(name) != prefix + "__module_init__" {
+                returner "kjelde-VM-funksjon i hosted payload: " + tekst(name)
+            }
+        }
+    } fang (e) { returner "ugyldig VM-payloadstruktur" }
+    returner ""
+}
+
+// A source VM payload must contain implementations, not a hosted module stub.
+funksjon payload_rolle_feil(data: tekst, namn: tekst) -> tekst {
+    la base = payload_feil(data)
+    hvis base != "" { returner base }
+    hvis namn == "vm-executor-hosted" { returner hosted_rolle_feil(data) }
+    la prefix = ""
+    hvis namn == "vm" { prefix = "__main__." }
+    ellers hvis namn == "vm-executor" { prefix = "selfhost.vm." }
+    ellers { returner "ukjend payloadrolle" }
+    prøv {
+        la parsed = builtin.json_parse_raw(data)
+        la functions = parsed["functions"]
+        for name i ["køyr_ncb","køyr_funksjon","vm_runtime_init"] {
+            la full = prefix+name
+            hvis ikkje finnes_nøkkel(functions,full) { returner "manglar kjelde-VM-funksjon " + full }
+            la definition = functions[full]
+            hvis builtin.type(definition) != "ordbok" { returner "ugyldig kjelde-VM-funksjon " + full }
+            hvis ikkje finnes_nøkkel(definition,"code") { returner "manglar VM-kode " + full }
+            hvis builtin.type(definition["code"]) != "liste" eller lengde(definition["code"]) == 0 { returner "tom VM-kode " + full }
+        }
+    } fang (e) { returner "ugyldig VM-payloadstruktur" }
+    returner ""
+}
+
 funksjon les_eller_tom(sti: tekst) -> tekst {
     prøv {
         hvis builtin.fil_finnes(sti) { returner fil_les(sti) }
     } fang (e) { returner "" }
     returner ""
+}
+
+// Validate and hash the SAME captured text. Never hash by reopening a pathname
+// that another publisher may already have replaced with another generation.
+funksjon les_payload_snapshot(sti: tekst) -> ordbok {
+    prøv {
+        hvis ikkje builtin.fil_finnes(sti) { returner {"data":"","sha256":""} }
+        la data = builtin.fil_les(sti)
+        returner {"data":data,"sha256":hash_tekst(data)}
+    } fang (e) { returner {"data":"","sha256":""} }
+    returner {"data":"","sha256":""}
 }
 
 // Markøren: kjeldehash, sha256 av <ut> (hash_fil) og runtimen som genererte.
@@ -289,12 +346,13 @@ funksjon markør_tekst(kjelde: tekst, ut_sha: tekst, native: tekst) -> tekst {
 // Gyldig og oppdatert: <ut> finst og er gyldig, markøren sin kjeldehash er `kjelde`,
 // og markøren sin sha256 er hashen av <ut> slik fila ligg no.
 funksjon er_oppdatert(root: tekst, namn: tekst, kjelde: tekst) -> boolsk {
-    la data = les_eller_tom(ut_sti(root, namn))
-    hvis data == "" eller payload_feil(data) != "" { returner usann }
+    la snapshot = les_payload_snapshot(ut_sti(root,namn))
+    la data = snapshot["data"]
+    hvis data == "" eller payload_rolle_feil(data,namn) != "" { returner usann }
     la linjer = builtin.split(les_eller_tom(markør_sti(root, namn)), "\n")
     hvis lengde(linjer) < 2 { returner usann }
     hvis builtin.trim(linjer[0]) != kjelde { returner usann }
-    returner builtin.trim(linjer[1]) == "sha256=" + hash_fil(ut_sti(root, namn))
+    returner builtin.trim(linjer[1]) == "sha256=" + snapshot["sha256"]
 }
 
 // Eksplisitt barnemiljø. Alle kommandoval er sette (òg til tom verdi), så arva
@@ -312,9 +370,10 @@ funksjon barnemiljø(root: tekst) -> ordbok_tekst {
         "NORSCODE_HOST_NCB_FILE": "",
         "NORSCODE_NCB_FILE": "",
         "NORSCODE_VM_SOURCE": "0",
+        "NORSCODE_VM_HOSTED": "0",
         "NORSCODE_NCB_BINARY": "0",
         "NORSCODE_NCB_LEGACY_HOST": "",
-        "NORSCODE_USE_PRECOMPILED_SELFHOST": "",
+        "NORSCODE_USE_PRECOMPILED_SELFHOST": "0",
         "NORSCODE_VM_FAST": "1",
         "NORSCODE_ENABLE_EXEC_PROSESS": "1",
         "NORSCODE_VM_CAPABILITIES": "env.read,process.exec,disk.read,disk.write",
@@ -333,8 +392,37 @@ funksjon køyr_barn(native: tekst, argv: liste_tekst, root: tekst, miljø: ordbo
     returner sann
 }
 
-// Kompiler, normaliser og kontroller éin payload. Ved feil blir både <ut> og markøren
-// fjerna, så ein halvskriven payload aldri ser gyldig ut.
+// Publish complete files only. The two renames are not one transaction:
+// readers must reject a missing/mismatched marker, including trusted downloads.
+funksjon publiser_staging(root: tekst, namn: tekst, staged: tekst, marker: tekst, kjelde: tekst, native: tekst) -> boolsk {
+    la parent_check = filops.katalog(ut_sti(root,namn))+"/"
+    hvis kjelde_rel(namn) == "" eller lengde(kjelde) != 64 { returner usann }
+    hvis ikkje builtin.starts_with(staged,parent_check) eller ikkje builtin.starts_with(marker,parent_check) { returner usann }
+    hvis staged == ut_sti(root,namn) eller marker == markør_sti(root,namn) eller staged == marker { returner usann }
+    la snapshot = les_payload_snapshot(staged)
+    la data = snapshot["data"]
+    hvis payload_rolle_feil(data,namn) != "" { returner usann }
+    fil_skriv(marker,markør_tekst(kjelde,snapshot["sha256"],native))
+    hvis les_eller_tom(marker) != markør_tekst(kjelde,snapshot["sha256"],native) { returner usann }
+    la parent = filops.katalog(ut_sti(root,namn))
+    la source_rel = builtin.slice(staged,lengde(parent)+1,lengde(staged))
+    la marker_rel = builtin.slice(marker,lengde(parent)+1,lengde(marker))
+    la target = filops.filnamn(ut_sti(root,namn))
+    hvis fs.native_erstatt_fil_atomisk(parent,source_rel,target)["status"] != "replaced" { returner usann }
+    hvis fs.native_erstatt_fil_atomisk(parent,marker_rel,target+".srchash")["status"] != "replaced" { returner usann }
+    returner er_oppdatert(root,namn,kjelde)
+}
+
+funksjon kompileringsmiljø(root: tekst, namn: tekst) -> ordbok_tekst {
+    la m = barnemiljø(root)
+    hvis namn == "vm-executor-hosted" {
+        m["NORSCODE_VM_HOSTED"] = "1"
+        m["NORSCODE_USE_PRECOMPILED_SELFHOST"] = ""
+    }
+    returner m
+}
+
+// Kompiler og normaliser privat; feil før publisering bevarer gjeldande payload.
 funksjon generer(root: tekst, native: tekst, namn: tekst, kjelde: tekst) -> boolsk {
     la ut = ut_sti(root, namn)
     la markør = markør_sti(root, namn)
@@ -347,38 +435,48 @@ funksjon generer(root: tekst, native: tekst, namn: tekst, kjelde: tekst) -> bool
         skriv("[FEIL] kunne ikkje lage katalogen til " + ut + "\n")
         returner usann
     }
-    filops.slett_fil(markør)
-    filops.slett_fil(ut)
+    la parent = filops.katalog(ut)
+    la temp = fs.native_tempområde(parent,"payload-stage-")
+    hvis temp["status"] != "created" { returner usann }
+    la stage_dir = parent+"/"+temp["relative"]
+    la staged = stage_dir+"/payload.ncb.json"
+    la staged_marker = stage_dir+"/payload.srchash"
     la start_ms = builtin.tid_ms()
     skriv("[payload] " + namn + ": kompilerer " + kjelde_rel(namn) + " → " + ut_rel(namn) + "\n")
-    hvis ikkje køyr_barn(native, ["compile", kjelde_rel(namn), ut], root, barnemiljø(root), 2400000,
+    hvis ikkje køyr_barn(native, ["compile", kjelde_rel(namn), staged], root, kompileringsmiljø(root, namn), 2400000,
                         "compile " + kjelde_rel(namn)) {
-        filops.slett_fil(ut)
+        filops.slett_tre(stage_dir)
         returner usann
     }
-    la før = les_eller_tom(ut)
+    la før = les_eller_tom(staged)
     la is_før = tel_tekst(før, "[\"INDEX_SET\"],[\"POP\"]")
     la norm = barnemiljø(root)
-    norm["NORSCODE_NCB_NORMALIZE_IN"] = ut
-    norm["NORSCODE_NCB_NORMALIZE_OUT"] = ut
+    norm["NORSCODE_NCB_NORMALIZE_IN"] = staged
+    norm["NORSCODE_NCB_NORMALIZE_OUT"] = staged
     hvis ikkje køyr_barn(native, ["run", "tools/ncb_normalize_builtin_aliases_v802.no"], root, norm, 900000,
                         "normalisering av " + ut_rel(namn)) {
-        filops.slett_fil(ut)
+        filops.slett_tre(stage_dir)
         returner usann
     }
-    la data = les_eller_tom(ut)
-    la feil = payload_feil(data)
+    la data = les_eller_tom(staged)
+    la feil = payload_rolle_feil(data,namn)
     hvis feil == "" og tel_tekst(data, "[\"INDEX_SET\"],[\"POP\"]") != is_før {
         feil = "normaliseringa endra INDEX_SET/POP-talet (" + tekst_fra_heltall(is_før) + " → " +
             tekst_fra_heltall(tel_tekst(data, "[\"INDEX_SET\"],[\"POP\"]")) + ")"
     }
     hvis feil != "" {
         skriv("[FEIL] " + ut_rel(namn) + ": " + feil + "\n")
-        filops.slett_fil(ut)
+        filops.slett_tre(stage_dir)
         returner usann
     }
-    la ut_sha = hash_fil(ut)
-    fil_skriv(markør, markør_tekst(kjelde, ut_sha, native))
+    hvis kjeldehash(root,namn) != kjelde {
+        skriv("[FEIL] kjeldene endra seg under payload-bygg\n")
+        filops.slett_tre(stage_dir) returner usann
+    }
+    la ut_sha = hash_fil(staged)
+    la published = publiser_staging(root,namn,staged,staged_marker,kjelde,native)
+    filops.slett_tre(stage_dir)
+    hvis ikkje published { skriv("[FEIL] payload-publisering avvist\n") returner usann }
     skriv("[payload] " + namn + ": OK " + tekst_fra_heltall(lengde(data)) + " teikn, INDEX_SET/POP=" +
           tekst_fra_heltall(is_før) + ", sha256=" + ut_sha + ", " +
           tekst_fra_heltall(builtin.tid_ms() - start_ms) + " ms\n")
@@ -409,15 +507,20 @@ funksjon stol_på_nedlasta() -> boolsk {
 //   "generer" — manglar, er ugyldig, eller er utdatert mot kjeldene (markøren <ut>.srchash
 //               finst, men kjeldehashen eller sha256-en av <ut> stemmer ikkje);
 //   "feil"    — kjeldehashen kan ikkje reknast ut (uløyst import; sjå kjeldehash).
-// Utan markør blir berre gyldigheit sjekka (ein payload lagd utanfor verktøyet). Med `stol`
-// (NORSCODE_PAYLOADS_TRUST=1) blir kjeldehashen ikkje rekna ut i det heile.
+// Markør og samsvarande payload-hash er alltid påkravde. Med `stol` blir
+// kjeldelukkinga ikkje rekna ut; det gir ikkje unntak frå par-integriteten.
 funksjon sikre_vurdering(root: tekst, namn: tekst, stol: boolsk) -> liste_tekst {
-    la data = les_eller_tom(ut_sti(root, namn))
+    la snapshot = les_payload_snapshot(ut_sti(root,namn))
+    la data = snapshot["data"]
     hvis data == "" { returner ["generer", "manglar", ""] }
-    la gyldig = payload_feil(data)
+    la gyldig = payload_rolle_feil(data,namn)
     hvis gyldig != "" { returner ["generer", "er ugyldig (" + gyldig + ")", ""] }
-    hvis stol { returner ["ok", "NORSCODE_PAYLOADS_TRUST=1", ""] }
-    hvis ikkje builtin.fil_finnes(markør_sti(root, namn)) { returner ["ok", "ingen .srchash-markør", ""] }
+    la marker = builtin.split(les_eller_tom(markør_sti(root,namn)),"\n")
+    hvis lengde(marker) < 2 eller lengde(builtin.trim(marker[0])) != 64 {
+        returner ["generer","manglar gyldig .srchash-markør",""]
+    }
+    hvis builtin.trim(marker[1]) != "sha256="+snapshot["sha256"] { returner ["generer","payload/markør samsvarer ikkje",""] }
+    hvis stol { returner ["ok", "NORSCODE_PAYLOADS_TRUST=1 (payload-hash kontrollert)", ""] }
     la kjelde = kjeldehash(root, namn)
     hvis kjelde == "" { returner ["feil", "uløyst import i kjeldelukkinga", ""] }
     hvis er_oppdatert(root, namn, kjelde) { returner ["ok", "oppdatert", kjelde] }
@@ -478,7 +581,7 @@ funksjon start() -> heiltall {
     la i: heiltall = 0
     mens i < lengde(namn) {
         hvis kjelde_rel(namn[i]) == "" {
-            skriv("[FEIL] ukjend payload: " + namn[i] + " (kjende: vm, vm-executor)\n")
+            skriv("[FEIL] ukjend payload: " + namn[i] + " (kjende: vm, vm-executor, vm-executor-hosted)\n")
             feil = feil + 1
         } ellers hvis berre_sjekk {
             la kjelde = kjeldehash(root, namn[i])
