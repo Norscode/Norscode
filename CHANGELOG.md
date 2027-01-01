@@ -16,6 +16,10 @@ Alle merkbare endringar i Norscode blir dokumenterte i denne fila.
 ### Prosjektmalar, sesjonar og ARM64
 
 - **Retta:** prosjekt frå `nc startproject` stoppa ved oppstart, fordi malane kalla funksjonar som ikkje finst. `tests/test_startproject_prosjekttestar.no` køyrer no testane i eit nytt prosjekt.
+- **Retta:** spørjesett i `std.orm` (`query_set`, `filter`, `join`, `all`, `first`, `aggregate` …) gav ingen rader med NorsDB, og `filter`, `join` og `group_by` vart ikkje med i SQL-en. `orm.spør` les no radene strukturert, og `orm.finn`/`orm.alle` verkar også for tabellar som er oppretta med rå SQL. `tests/test_stack_orm_query.no` i nye prosjekt er med i `tests/test_startproject_prosjekttestar.no`.
+- Lagt til `db.query_ordbok` (og `query_ordbok_bundet`): éi ordbok per rad med kolonnenamn, for dei same spørjingane som `query_rader`. Verdiar kan innehalde `|` og linjeskift. `db.query_text` gjev no heile første verdi, også når han inneheld slike teikn.
+- NorsDB: `SAVEPOINT`, `ROLLBACK TO` og `RELEASE` verkar (før vart dei stille ignorerte). `CREATE [UNIQUE] INDEX` hugsar indeksnamnet, `DROP INDEX` finst, og `sqlite_master`, `PRAGMA index_list`, `PRAGMA index_info` og `PRAGMA table_info` kan spørjast. `SELECT t.kol FROM t` gav tom verdi utan JOIN; det er retta.
+- **Endra:** `SELECT *` over ein JOIN gjev kolonnane frå alle tabellane (før berre FROM-tabellen, med verdiar frå feil tabell ved like kolonnenamn). `CREATE INDEX` med eit namn som finst frå før gjev feil utan `IF NOT EXISTS`.
 - **Retta (tryggleik):** `std.mw.sjekk_rate` slapp alltid gjennom, også for innloggingsforsøk. No tel han forsøk per nøkkel i prosessen.
 - **Retta:** `std.sesjon.hent` las aldri lagra data med NorsDB, så meldingar mellom sider og CSRF-token i sesjonen forsvann.
 - **Retta (tryggleik):** `tekst[i]` utanfor teksten las framandt minne i ARM64-program. No gjev det tom tekst, som på x86-64.

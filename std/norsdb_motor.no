@@ -1261,6 +1261,9 @@ funksjon db_har_indeks(db, tabell: tekst, kolonne: tekst) -> boolsk {
 
 funksjon db_slett_indeks(db, tabell: tekst, kolonne: tekst) {
     la t = db["tabellar"][tabell]
+    hvis finnes_nøkkel(db, "_undo") og ikke _er_temp(t) og finnes_nøkkel(t["indeksar"], kolonne) {
+        _angre_legg(db, {"op": "indeks", "tab": tabell, "kol": kolonne, "har": sann, "ix": t["indeksar"][kolonne]})
+    }
     hvis finnes_nøkkel(t["indeksar"], kolonne) {
         fjern_nokkel(t["indeksar"], kolonne)
         la nye = []
@@ -1742,6 +1745,7 @@ funksjon db_tx_slutt(db) {
     }
     fjern_nokkel(db, "_tx_wal")
     fjern_nokkel(db, "_undo")
+    hvis finnes_nøkkel(db, "_sp") { fjern_nokkel(db, "_sp") }
 }
 
 funksjon _angre_legg(db, post) {
@@ -1786,16 +1790,10 @@ funksjon _ugyldig_cache(t) {
     }
 }
 
-// Rull attende alle endringar sidan db_tx_start. Ingen av desse postane er
-// skrivne til WAL, så rollback treng ikkje checkpoint eller anna filskriving.
-funksjon db_tx_angre(db) {
-    db_sjekk_skrivbar(db)
-    hvis ikke finnes_nøkkel(db, "_undo") { returner 0 }
-    la u = db["_undo"]
-    fjern_nokkel(db, "_undo")
-    fjern_nokkel(db, "_tx_wal")
+// Spel angre-loggen `u` baklengs ned til (og med) posisjon `ned_til`.
+funksjon _angre_ned_til(db, u, ned_til: heltall) {
     la i = lengde(u) - 1
-    mens i >= 0 {
+    mens i >= ned_til {
         la e = u[i]
         la op = e["op"]
         hvis op == "ny" {
@@ -1851,6 +1849,71 @@ funksjon db_tx_angre(db) {
         i = i - 1
     }
     returner 0
+}
+
+// Rull attende alle endringar sidan db_tx_start. Ingen av desse postane er
+// skrivne til WAL, så rollback treng ikkje checkpoint eller anna filskriving.
+funksjon db_tx_angre(db) {
+    db_sjekk_skrivbar(db)
+    hvis ikke finnes_nøkkel(db, "_undo") { returner 0 }
+    la u = db["_undo"]
+    fjern_nokkel(db, "_undo")
+    fjern_nokkel(db, "_tx_wal")
+    hvis finnes_nøkkel(db, "_sp") { fjern_nokkel(db, "_sp") }
+    _angre_ned_til(db, u, 0)
+    returner 0
+}
+
+// ── Savepoints ───────────────────────────────────────────────────────
+// SAVEPOINT merkjer kor langt angre-loggen og dei ventande WAL-postane er komne.
+// ROLLBACK TO spelar angre-loggen attende til merket og kastar WAL-postane etter
+// det (merket står att, som i SQLite); RELEASE fjernar merket og alle nyare. Utan
+// aktiv transaksjon opnar SAVEPOINT ein, og RELEASE av det merket fullfører han.
+funksjon db_savepoint(db, namn: tekst) {
+    db_sjekk_skrivbar(db)
+    la auto = usann
+    hvis ikke db_tx_aktiv(db) {
+        db_tx_start(db)
+        auto = sann
+    }
+    hvis ikke finnes_nøkkel(db, "_sp") { db["_sp"] = [] }
+    legg_til(db["_sp"], {"namn": namn, "undo": lengde(db["_undo"]), "wal": lengde(db["_tx_wal"]), "auto": auto})
+    returner 0
+}
+
+// Nyaste savepoint med dette namnet, eller -1.
+funksjon _sp_finn(db, namn: tekst) -> heltall {
+    hvis ikke finnes_nøkkel(db, "_sp") { returner 0 - 1 }
+    la i = lengde(db["_sp"]) - 1
+    mens i >= 0 {
+        hvis db["_sp"][i]["namn"] == namn { returner i }
+        i = i - 1
+    }
+    returner 0 - 1
+}
+
+// ROLLBACK TO: usann om savepointet ikkje finst (ingenting blir endra).
+funksjon db_savepoint_rull(db, namn: tekst) -> boolsk {
+    db_sjekk_skrivbar(db)
+    la i = _sp_finn(db, namn)
+    hvis i < 0 { returner usann }
+    la sp = db["_sp"][i]
+    _angre_ned_til(db, db["_undo"], sp["undo"])
+    db["_undo"] = builtin.slice(db["_undo"], 0, sp["undo"])
+    db["_tx_wal"] = builtin.slice(db["_tx_wal"], 0, sp["wal"])
+    db["_sp"] = builtin.slice(db["_sp"], 0, i + 1)
+    returner sann
+}
+
+// RELEASE: usann om savepointet ikkje finst.
+funksjon db_savepoint_frigi(db, namn: tekst) -> boolsk {
+    db_sjekk_skrivbar(db)
+    la i = _sp_finn(db, namn)
+    hvis i < 0 { returner usann }
+    la auto = db["_sp"][i]["auto"]
+    db["_sp"] = builtin.slice(db["_sp"], 0, i)
+    hvis auto { db_tx_slutt(db) }
+    returner sann
 }
 
 // ── Serialiser / replay ──────────────────────────────────────────────

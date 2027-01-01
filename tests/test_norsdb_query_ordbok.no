@@ -1,0 +1,261 @@
+// Strukturerte rader frå NorsDB (db.query_ordbok): éi ordbok per rad med kolonnenamn.
+// std.orm byggjer på dette. Dekkjer dei same vegane som query_rader — `*`, alias, JOIN,
+// GROUP BY, aggregat, DISTINCT, set-operasjonar, CTE, vindusfunksjonar og RETURNING —
+// og verdiar med "|" og linjeskift, som tekstforma ikkje kan skilje frå skiljeteikn.
+// Saman med dette: savepoints, namngjevne indeksar, sqlite_master og PRAGMA-oppslag.
+
+bruk std.db som db
+
+funksjon _rydd(sti: tekst) {
+    hvis builtin.fil_finnes(sti + ".cp") { builtin.fil_slett(sti + ".cp") }
+    hvis builtin.fil_finnes(sti + ".cp2") { builtin.fil_slett(sti + ".cp2") }
+    hvis builtin.fil_finnes(sti + ".wal") { builtin.fil_slett(sti + ".wal") }
+}
+
+funksjon _data() {
+    la c = db.open(":memory:")
+    db.execute(c, "CREATE TABLE p (id INTEGER PRIMARY KEY AUTOINCREMENT, namn TEXT, pris INTEGER, kat TEXT)")
+    db.execute(c, "INSERT INTO p (namn, pris, kat) VALUES ('a|b', 10, 'A')")
+    db.execute(c, "INSERT INTO p (namn, pris, kat) VALUES ('linje1\nlinje2', 20, 'B')")
+    db.execute(c, "INSERT INTO p (namn, pris, kat) VALUES ('gamma', 30, 'A')")
+    db.execute(c, "CREATE TABLE k (id INTEGER PRIMARY KEY AUTOINCREMENT, kat TEXT, tittel TEXT)")
+    db.execute(c, "INSERT INTO k (kat, tittel) VALUES ('A', 'Kategori A')")
+    returner c
+}
+
+funksjon test_stjerne_og_alias() {
+    la c = _data()
+    la r = db.query_ordbok(c, "SELECT * FROM p ORDER BY pris DESC LIMIT 2;")
+    assert_eq(lengde(r), 2)
+    assert_eq(builtin.join(nøkler(r[0]), ","), "id,namn,pris,kat")
+    assert_eq(r[0]["namn"], "gamma")
+    assert_eq(r[1]["namn"], "linje1\nlinje2")
+    assert_eq(r[1]["pris"], "20")
+
+    r = db.query_ordbok(c, "SELECT p.namn AS n, pris * 2 AS dobbel, pris + 1, p.kat FROM p WHERE kat = 'A'")
+    assert_eq(lengde(r), 2)
+    assert_eq(builtin.join(nøkler(r[0]), ","), "n,dobbel,pris+1,kat")
+    assert_eq(r[0]["n"], "a|b")
+    assert_eq(r[0]["dobbel"], "20")
+    assert_eq(r[0]["pris+1"], "11")
+    assert_eq(r[1]["kat"], "A")
+
+    assert_eq(lengde(db.query_ordbok(c, "SELECT * FROM p WHERE pris > 100")), 0)
+    // query_text gjev heile første verdi, også med skiljeteikn i.
+    assert_eq(db.query_text(c, "SELECT namn FROM p WHERE id = 1"), "a|b")
+    assert_eq(db.query_text(c, "SELECT namn FROM p WHERE id = 2"), "linje1\nlinje2")
+    // Tekstforma er uendra.
+    assert_eq(db.query_rader(c, "SELECT id, kat FROM p"), "1|A\n2|B\n3|A")
+    la bundne = db.query_ordbok_bundet(c, "SELECT id FROM p WHERE namn = ?", ["a|b"])
+    assert_eq(lengde(bundne), 1)
+    assert_eq(bundne[0]["id"], "1")
+    db.close(c)
+}
+
+funksjon test_join() {
+    la c = _data()
+    la r = db.query_ordbok(c, "SELECT p.namn, x.tittel AS kt FROM p INNER JOIN k AS x ON p.kat = x.kat")
+    assert_eq(lengde(r), 2)
+    assert_eq(r[0]["namn"], "a|b")
+    assert_eq(r[0]["kt"], "Kategori A")
+    // `*` over JOIN: kolonnane frå alle tabellane; ved namnekollisjon vinn FROM-tabellen.
+    r = db.query_ordbok(c, "SELECT * FROM p LEFT JOIN k AS x ON p.kat = x.kat ORDER BY p.id")
+    assert_eq(lengde(r), 3)
+    assert_eq(builtin.join(nøkler(r[0]), ","), "id,namn,pris,kat,tittel")
+    assert_eq(r[0]["id"], "1")
+    assert_eq(r[0]["tittel"], "Kategori A")
+    assert_eq(r[1]["id"], "2")
+    assert_eq(r[1]["tittel"], "")
+    db.close(c)
+}
+
+funksjon test_gruppe_og_aggregat() {
+    la c = _data()
+    la r = db.query_ordbok(c, "SELECT kat, SUM(pris) AS total, COUNT(*) FROM p GROUP BY kat")
+    assert_eq(lengde(r), 2)
+    assert_eq(r[0]["kat"], "A")
+    assert_eq(r[0]["total"], "40")
+    assert_eq(r[0]["COUNT(*)"], "2")
+    assert_eq(r[1]["total"], "20")
+    r = db.query_ordbok(c, "SELECT COUNT(id) AS tal, MAX(pris) FROM p")
+    assert_eq(lengde(r), 1)
+    assert_eq(r[0]["tal"], "3")
+    assert_eq(r[0]["MAX(pris)"], "30")
+    db.close(c)
+}
+
+funksjon test_distinct_setop_cte_vindu() {
+    la c = _data()
+    la r = db.query_ordbok(c, "SELECT DISTINCT kat FROM p")
+    assert_eq(lengde(r), 2)
+    assert_eq(r[1]["kat"], "B")
+    // Radene blir haldne frå kvarandre sjølv om verdiane inneheld "|" og linjeskift.
+    r = db.query_ordbok(c, "SELECT namn FROM p UNION SELECT tittel FROM k ORDER BY namn")
+    assert_eq(lengde(r), 4)
+    assert_eq(r[0]["namn"], "Kategori A")
+    assert_eq(r[3]["namn"], "linje1\nlinje2")
+    r = db.query_ordbok(c, "SELECT namn FROM p EXCEPT SELECT namn FROM p WHERE kat = 'A'")
+    assert_eq(lengde(r), 1)
+    assert_eq(r[0]["namn"], "linje1\nlinje2")
+    r = db.query_ordbok(c, "WITH dyr AS (SELECT namn, pris FROM p WHERE pris > 10) SELECT namn, pris FROM dyr")
+    assert_eq(lengde(r), 2)
+    assert_eq(r[0]["namn"], "linje1\nlinje2")
+    assert_eq(r[1]["pris"], "30")
+    r = db.query_ordbok(c, "SELECT namn, ROW_NUMBER() OVER (ORDER BY pris DESC) AS rn FROM p ORDER BY pris")
+    assert_eq(lengde(r), 3)
+    assert_eq(r[0]["namn"], "a|b")
+    assert_eq(r[0]["rn"], "3")
+    assert_eq(r[2]["rn"], "1")
+    db.close(c)
+}
+
+funksjon test_returning() {
+    la c = _data()
+    la r = db.query_ordbok(c, "INSERT INTO k (kat, tittel) VALUES ('B', 'x|y') RETURNING id, tittel")
+    assert_eq(lengde(r), 1)
+    assert_eq(r[0]["id"], "2")
+    assert_eq(r[0]["tittel"], "x|y")
+    r = db.query_ordbok(c, "UPDATE k SET tittel = 'ny' WHERE id = 2 RETURNING *")
+    assert_eq(builtin.join(nøkler(r[0]), ","), "id,kat,tittel")
+    assert_eq(r[0]["tittel"], "ny")
+    db.close(c)
+}
+
+funksjon test_savepoints() {
+    la c = _data()
+    assert(db.begin(c))
+    assert_eq(db.execute(c, "SAVEPOINT ytre;"), 0)
+    db.execute(c, "INSERT INTO p (namn, pris, kat) VALUES ('x', 1, 'X')")
+    assert_eq(db.execute(c, "SAVEPOINT indre"), 0)
+    db.execute(c, "DELETE FROM p WHERE kat = 'A'")
+    db.execute(c, "UPDATE p SET pris = 99 WHERE kat = 'B'")
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 2)
+    // Attende til indre: slettinga og oppdateringa er borte, 'x' står.
+    assert_eq(db.execute(c, "ROLLBACK TO SAVEPOINT indre"), 0)
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 4)
+    assert_eq(db.query_text(c, "SELECT pris FROM p WHERE kat = 'B'"), "20")
+    // Savepointet står etter ROLLBACK TO og kan brukast på nytt.
+    db.execute(c, "DELETE FROM p")
+    assert_eq(db.execute(c, "ROLLBACK TO indre"), 0)
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 4)
+    // Attende til ytre fjernar 'x' og det nyare savepointet.
+    assert_eq(db.execute(c, "ROLLBACK TO ytre"), 0)
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 3)
+    assert_eq(db.execute(c, "ROLLBACK TO indre"), -1)
+    db.execute(c, "INSERT INTO p (namn, pris, kat) VALUES ('y', 2, 'Y')")
+    assert_eq(db.execute(c, "RELEASE SAVEPOINT ytre"), 0)
+    assert_eq(db.execute(c, "RELEASE ytre"), -1)
+    assert(db.commit(c))
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 4)
+
+    // Heile transaksjonen kan framleis rullast attende etter eit savepoint.
+    assert(db.begin(c))
+    db.execute(c, "SAVEPOINT s")
+    db.execute(c, "DELETE FROM p")
+    db.execute(c, "RELEASE s")
+    assert(db.rollback(c))
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 4)
+
+    // Utan BEGIN opnar SAVEPOINT ein transaksjon som RELEASE fullfører.
+    assert_eq(db.execute(c, "SAVEPOINT aleine"), 0)
+    db.execute(c, "DELETE FROM p WHERE kat = 'Y'")
+    db.execute(c, "DELETE FROM p WHERE kat = 'A'")
+    assert_eq(db.execute(c, "ROLLBACK TO aleine"), 0)
+    db.execute(c, "DELETE FROM p WHERE kat = 'Y'")
+    assert_eq(db.execute(c, "RELEASE aleine"), 0)
+    assert(db.begin(c))
+    assert(db.rollback(c))
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM p"), 3)
+    db.close(c)
+}
+
+// Berre det som står etter RELEASE/commit skal liggje i fila.
+funksjon test_savepoint_på_disk() {
+    la sti = "/tmp/norsdb_query_ordbok_test.db"
+    _rydd(sti)
+    la h = db.open(sti)
+    db.execute(h, "CREATE TABLE konto (id INTEGER PRIMARY KEY AUTOINCREMENT, namn TEXT)")
+    db.execute(h, "INSERT INTO konto (namn) VALUES ('start')")
+    assert(db.begin(h))
+    db.execute(h, "SAVEPOINT a")
+    db.execute(h, "INSERT INTO konto (namn) VALUES ('rulles_tilbake')")
+    db.execute(h, "CREATE INDEX ix_bort ON konto (namn)")
+    db.execute(h, "ROLLBACK TO SAVEPOINT a")
+    db.execute(h, "INSERT INTO konto (namn) VALUES ('ny')")
+    db.execute(h, "CREATE INDEX ix_namn ON konto (namn)")
+    db.execute(h, "RELEASE SAVEPOINT a")
+    assert(db.commit(h))
+    db.close(h)
+
+    la h2 = db.open(sti)
+    assert_eq(db.query_rader(h2, "SELECT namn FROM konto ORDER BY id"), "start\nny")
+    la ix = db.query_ordbok(h2, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")
+    assert_eq(lengde(ix), 1)
+    assert_eq(ix[0]["name"], "ix_namn")
+    assert_eq(ix[0]["tbl_name"], "konto")
+    db.close(h2)
+    _rydd(sti)
+}
+
+funksjon test_indeksar_og_skjema() {
+    la c = _data()
+    assert_eq(db.execute(c, "CREATE INDEX IF NOT EXISTS ix_p_namn ON p (namn);"), 0)
+    assert_eq(db.execute(c, "CREATE INDEX IF NOT EXISTS ix_p_namn ON p (namn);"), 0)
+    assert_eq(db.execute(c, "CREATE INDEX ix_p_namn ON p (namn)"), -1)
+    assert_eq(db.execute(c, "CREATE UNIQUE INDEX ux_k_kat ON k (kat)"), 0)
+
+    la r = db.query_ordbok(c, "SELECT name FROM sqlite_master WHERE type='index' AND name='ix_p_namn';")
+    assert_eq(lengde(r), 1)
+    assert_eq(r[0]["name"], "ix_p_namn")
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"), 2)
+    assert_eq(db.query_text(c, "SELECT sql FROM sqlite_master WHERE name = 'ux_k_kat'"), "CREATE UNIQUE INDEX ux_k_kat ON k (kat)")
+
+    r = db.query_ordbok(c, "PRAGMA index_list(p);")
+    assert_eq(lengde(r), 1)
+    assert_eq(r[0]["name"], "ix_p_namn")
+    assert_eq(r[0]["unique"], "0")
+    r = db.query_ordbok(c, "PRAGMA index_list(k)")
+    assert_eq(r[0]["unique"], "1")
+    r = db.query_ordbok(c, "PRAGMA index_info(ux_k_kat)")
+    assert_eq(lengde(r), 1)
+    assert_eq(r[0]["name"], "kat")
+    assert_eq(r[0]["cid"], "1")
+    r = db.query_ordbok(c, "PRAGMA table_info(p)")
+    assert_eq(lengde(r), 4)
+    assert_eq(r[0]["name"], "id")
+    assert_eq(r[0]["pk"], "1")
+    assert_eq(r[2]["type"], "INTEGER")
+
+    // Unik indeks blir handheva, og forsvinn med DROP INDEX.
+    assert_eq(db.execute(c, "INSERT INTO k (kat, tittel) VALUES ('A', 'dublett')"), -1)
+    assert_eq(db.execute(c, "DROP INDEX ux_k_kat"), 0)
+    assert_eq(db.execute(c, "INSERT INTO k (kat, tittel) VALUES ('A', 'dublett')"), 1)
+    // Kan ikkje lagast så lenge det finst dublettar.
+    assert_eq(db.execute(c, "CREATE UNIQUE INDEX ux_k_kat ON k (kat)"), -1)
+    assert_eq(lengde(db.query_ordbok(c, "PRAGMA index_list(k)")), 0)
+
+    assert_eq(db.execute(c, "DROP INDEX IF EXISTS ix_p_namn;"), 0)
+    assert_eq(db.execute(c, "DROP INDEX IF EXISTS ix_p_namn;"), 0)
+    assert_eq(db.execute(c, "DROP INDEX ix_p_namn"), -1)
+    assert_eq(lengde(db.query_ordbok(c, "PRAGMA index_list(p)")), 0)
+    // Spørjingar verkar som før utan indeksen.
+    assert_eq(db.query_text(c, "SELECT id FROM p WHERE namn = 'gamma'"), "3")
+
+    db.execute(c, "CREATE INDEX ix_p_pris ON p (pris)")
+    db.execute(c, "DROP TABLE p")
+    assert_eq(db.query_int(c, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'"), 0)
+    db.close(c)
+}
+
+funksjon start() -> heltall {
+    test_stjerne_og_alias()
+    test_join()
+    test_gruppe_og_aggregat()
+    test_distinct_setop_cte_vindu()
+    test_returning()
+    test_savepoints()
+    test_savepoint_på_disk()
+    test_indeksar_og_skjema()
+    skriv("test_norsdb_query_ordbok OK\n")
+    returner 0
+}

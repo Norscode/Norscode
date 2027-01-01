@@ -1828,7 +1828,16 @@ funksjon _enkod_db_meta(db) -> tekst {
             i = i + 1
         }
     }
-    returner _ns_liste(["d1", _ns_liste(vw), _ns_liste(tr), _ns_liste(sq)])
+    // Namngjevne indeksar (felt 5; eldre lesarar ser berre dei fire første). Utan
+    // indeksar er formatet uendra.
+    la ixl = []
+    hvis finnes_nøkkel(db, "_indexes") {
+        la ik = nøkler(db["_indexes"])
+        la i = 0
+        mens i < lengde(ik) { legg_til(ixl, ik[i]); legg_til(ixl, _ns_liste(db["_indexes"][ik[i]])); i = i + 1 }
+    }
+    hvis lengde(ixl) == 0 { returner _ns_liste(["d1", _ns_liste(vw), _ns_liste(tr), _ns_liste(sq)]) }
+    returner _ns_liste(["d1", _ns_liste(vw), _ns_liste(tr), _ns_liste(sq), _ns_liste(ixl)])
 }
 
 // Dekod db-metadata (view/trigger/sekvens) frå motoren om ho er endra sidan sist.
@@ -1839,9 +1848,26 @@ funksjon _sikre_db_meta(db) {
     db["_meta_v_lasta"] = v
     la meta = ""
     hvis finnes_nøkkel(db, "meta") { meta = db["meta"] }
-    hvis meta == "" { returner 0 }
+    hvis meta == "" {
+        // Tom metadata (ny database, eller rulla attende til før første view/
+        // trigger/sekvens/indeks): ingen avleidde oppføringar skal henge att.
+        hvis v > 0 {
+            db["_views"] = {}
+            db["_triggers"] = []
+            db["_sequences"] = {}
+            db["_indexes"] = {}
+        }
+        returner 0
+    }
     la f = _ns_opne(meta)
     hvis lengde(f) < 4 eller f[0] != "d1" { returner 0 }
+    la indeksar = {}
+    hvis lengde(f) >= 5 {
+        la il = _ns_opne(f[4])
+        la ii = 0
+        mens ii + 1 < lengde(il) { indeksar[il[ii]] = _ns_opne(il[ii + 1]); ii = ii + 2 }
+    }
+    db["_indexes"] = indeksar
     la views = {}
     la vw = _ns_opne(f[1])
     la i = 0
@@ -2527,6 +2553,50 @@ funksjon _sikre_views(db) {
     _sikre_db_meta(db)
     hvis ikke finnes_nøkkel(db, "_views") { db["_views"] = {} }
 }
+// Namngjevne indeksar: namn → [tabell, kolonnar (komma-skilt), unik "0"/"1",
+// eig "0"/"1" (om indeksen sjølv la inn UNIQUE-gruppa i tabellen)].
+funksjon _sikre_indexes(db) {
+    _sikre_db_meta(db)
+    hvis ikke finnes_nøkkel(db, "_indexes") { db["_indexes"] = {} }
+}
+// Fjern alle registrerte indeksar på ein tabell (DROP TABLE).
+funksjon _indexes_fjern_tabell(db, tab: tekst) {
+    _sikre_indexes(db)
+    la ik = nøkler(db["_indexes"])
+    la endra = usann
+    la i = 0
+    mens i < lengde(ik) {
+        hvis db["_indexes"][ik[i]][0] == tab {
+            fjern_nokkel(db["_indexes"], ik[i])
+            endra = sann
+        }
+        i = i + 1
+    }
+    hvis endra { _lagre_db_meta(db) }
+}
+// Hald registeret i takt med ALTER TABLE: tabell-/kolonnenamn bytt, eller kolonne
+// fjerna (`ny_kol` == "" → indeksar som brukar kolonnen forsvinn).
+funksjon _indexes_omdøyp(db, tab: tekst, ny_tab: tekst, kol: tekst, ny_kol: tekst) {
+    _sikre_indexes(db)
+    la ik = nøkler(db["_indexes"])
+    la endra = usann
+    la i = 0
+    mens i < lengde(ik) {
+        la e = db["_indexes"][ik[i]]
+        hvis e[0] == tab {
+            hvis ny_tab != tab { e[0] = ny_tab; endra = sann }
+            hvis kol != "" {
+                la kl = builtin.split(e[1], ",")
+                hvis _inneheld(kl, kol) {
+                    endra = sann
+                    hvis ny_kol == "" { fjern_nokkel(db["_indexes"], ik[i]) } ellers { e[1] = builtin.join(_byt_i_liste(kl, kol, ny_kol), ",") }
+                }
+            }
+        }
+        i = i + 1
+    }
+    hvis endra { _lagre_db_meta(db) }
+}
 funksjon _sikre_triggers(db) {
     _sikre_db_meta(db)
     hvis ikke finnes_nøkkel(db, "_triggers") { db["_triggers"] = [] }
@@ -2683,15 +2753,28 @@ funksjon _split_topp_komma(toks) -> liste {
     returner items
 }
 
-// Projiser dei fanga radene mot RETURNING-kolonnane ("|"-skilt, "\n" mellom rader).
-funksjon _projiser_returning(db, tab: tekst, rader, retcols) -> tekst {
+// Projiser dei fanga radene mot RETURNING-kolonnane → tabell {"kol", "rader"}.
+funksjon _projiser_returning(db, tab: tekst, rader, retcols) -> ordbok {
     la items = _split_topp_komma(retcols)
-    la linjer = []
+    la felt = _sel_felt(items)
+    la kol = []
+    la ii = 0
+    mens ii < lengde(items) {
+        hvis lengde(items[ii]) == 1 og items[ii][0] == "*" {
+            la t = db["tabellar"][tab]
+            la k = 0
+            mens k < lengde(t["kolonner"]) { legg_til(kol, t["kolonner"][k]["navn"]); k = k + 1 }
+        } ellers {
+            legg_til(kol, _res_namn(items[ii], ii, felt))
+        }
+        ii = ii + 1
+    }
+    la ut = []
     la ri = 0
     mens ri < lengde(rader) {
         la rad = rader[ri]
-        la felt = []
-        la ii = 0
+        la verdiar = []
+        ii = 0
         mens ii < lengde(items) {
             la it = items[ii]
             hvis lengde(it) == 1 og it[0] == "*" {
@@ -2701,19 +2784,19 @@ funksjon _projiser_returning(db, tab: tekst, rader, retcols) -> tekst {
                     la cn = t["kolonner"][k]["navn"]
                     la v = ""
                     hvis finnes_nøkkel(rad, cn) { v = rad[cn] }
-                    legg_til(felt, _strip_null(v))
+                    legg_til(verdiar, _strip_null(v))
                     k = k + 1
                 }
             } ellers {
                 la e = _ex_or(it, 0, rad, _kt_ny(db, {}))
-                legg_til(felt, _strip_null(e["v"]))
+                legg_til(verdiar, _strip_null(e["v"]))
             }
             ii = ii + 1
         }
-        legg_til(linjer, builtin.join(felt, "|"))
+        legg_til(ut, verdiar)
         ri = ri + 1
     }
-    returner builtin.join(linjer, "\n")
+    returner {"kol": kol, "rader": ut}
 }
 
 funksjon _har_returning_dml(toks) -> boolsk {
@@ -2724,9 +2807,9 @@ funksjon _har_returning_dml(toks) -> boolsk {
 }
 
 // Køyr DML med RETURNING og projiser resultatet.
-funksjon _returning_ut(db, toks) -> tekst {
+funksjon _returning_tabell(db, toks) -> ordbok {
     _exec_t(db, toks)
-    hvis ikke finnes_nøkkel(db, "_ret_rows") { returner "" }
+    hvis ikke finnes_nøkkel(db, "_ret_rows") { returner {"kol": [], "rader": []} }
     returner _projiser_returning(db, db["_ret_tab"], db["_ret_rows"], db["_ret_cols"])
 }
 
@@ -2772,21 +2855,147 @@ funksjon _exec_t(db, toks) -> heltall {
         }
     }
 
-    hvis kmd == "CREATE" og lengde(toks) >= 5 og _opp(toks[1]) == "INDEX" {
+    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] namn ON tabell (kol [, kol …]).
+    // Motoren held ein ordna indeks på første kolonne; namnet (og heile kolonnelista)
+    // blir registrert så DROP INDEX, sqlite_master og PRAGMA index_list finn han att.
+    hvis kmd == "CREATE" og lengde(toks) >= 5 og (_opp(toks[1]) == "INDEX" eller (_opp(toks[1]) == "UNIQUE" og _opp(toks[2]) == "INDEX")) {
+        la unik = _opp(toks[1]) == "UNIQUE"
         la j = 2
+        hvis unik { j = 3 }
         // Hopp over «IF NOT EXISTS» før indeksnamnet (elles vart itab="NOT" →
         // db_opprett_indeks på ikkje-eksisterande tabell → null-B-tre-rekursjon).
-        hvis j + 2 < lengde(toks) og _opp(toks[j]) == "IF" og _opp(toks[j + 1]) == "NOT" og _opp(toks[j + 2]) == "EXISTS" { j = j + 3 }
+        la om_manglar = usann
+        hvis j + 2 < lengde(toks) og _opp(toks[j]) == "IF" og _opp(toks[j + 1]) == "NOT" og _opp(toks[j + 2]) == "EXISTS" {
+            j = j + 3
+            om_manglar = sann
+        }
+        la inavn = ""
+        hvis j < lengde(toks) og _opp(toks[j]) != "ON" { inavn = toks[j] }
         // Hopp over indeksnamnet fram til ON.
         mens j < lengde(toks) og _opp(toks[j]) != "ON" { j = j + 1 }
         hvis j < lengde(toks) og _opp(toks[j]) == "ON" { j = j + 1 }
         la itab = ""
         hvis j < lengde(toks) { itab = toks[j]; j = j + 1 }
-        hvis j < lengde(toks) og toks[j] == "(" { j = j + 1 }
-        la ikol = ""
-        hvis j < lengde(toks) og toks[j] != ")" { ikol = toks[j] }
-        hvis itab != "" og ikol != "" {
-            motor.db_opprett_indeks(db, itab, ikol)
+        la ikols = []
+        hvis j < lengde(toks) og toks[j] == "(" {
+            la rå = _les_kol_liste(toks, j)["cols"]
+            la ri = 0
+            mens ri < lengde(rå) {
+                la ru = _opp(rå[ri])
+                hvis ru != "ASC" og ru != "DESC" { legg_til(ikols, rå[ri]) }
+                ri = ri + 1
+            }
+        }
+        hvis itab == "" eller lengde(ikols) == 0 { returner 0 }
+        hvis ikke finnes_nøkkel(db["tabellar"], itab) {
+            db["_siste_feil"] = "no such table: " + itab
+            returner 0 - 1
+        }
+        _sikre_indexes(db)
+        hvis inavn != "" og finnes_nøkkel(db["_indexes"], inavn) {
+            hvis om_manglar { returner 0 }
+            db["_siste_feil"] = "index " + inavn + " already exists"
+            returner 0 - 1
+        }
+        la eig = "0"
+        hvis unik {
+            la c = _tab_c(db["tabellar"][itab])
+            la kolcsv = builtin.join(ikols, ",")
+            la har_grp = usann
+            la ui = 0
+            mens ui < lengde(c["unique"]) {
+                hvis builtin.join(c["unique"][ui], ",") == kolcsv { har_grp = sann }
+                ui = ui + 1
+            }
+            hvis ikke har_grp {
+                hvis _har_duplikat(db, itab, ikols) {
+                    db["_siste_feil"] = "UNIQUE constraint failed: " + itab + "." + kolcsv
+                    returner 0 - 1
+                }
+                legg_til(c["unique"], ikols)
+                _lagre_c(db, itab)
+                eig = "1"
+            }
+        }
+        hvis ikke motor.db_har_indeks(db, itab, ikols[0]) eller inavn == "" {
+            motor.db_opprett_indeks(db, itab, ikols[0])
+        }
+        hvis inavn != "" {
+            la uflagg = "0"
+            hvis unik { uflagg = "1" }
+            db["_indexes"][inavn] = [itab, builtin.join(ikols, ","), uflagg, eig]
+            _lagre_db_meta(db)
+        }
+        returner 0
+    }
+
+    // DROP INDEX [IF EXISTS] namn
+    hvis kmd == "DROP" og lengde(toks) >= 3 og _opp(toks[1]) == "INDEX" {
+        la j = 2
+        la om_finst = usann
+        hvis j + 1 < lengde(toks) og _opp(toks[j]) == "IF" og _opp(toks[j + 1]) == "EXISTS" {
+            j = j + 2
+            om_finst = sann
+        }
+        la inavn = ""
+        hvis j < lengde(toks) { inavn = toks[j] }
+        _sikre_indexes(db)
+        hvis ikke finnes_nøkkel(db["_indexes"], inavn) {
+            hvis om_finst { returner 0 }
+            db["_siste_feil"] = "no such index: " + inavn
+            returner 0 - 1
+        }
+        la e = db["_indexes"][inavn]
+        fjern_nokkel(db["_indexes"], inavn)
+        la kl = builtin.split(e[1], ",")
+        hvis finnes_nøkkel(db["tabellar"], e[0]) {
+            hvis e[3] == "1" {
+                la c = _tab_c(db["tabellar"][e[0]])
+                la att = []
+                la ui = 0
+                mens ui < lengde(c["unique"]) {
+                    hvis builtin.join(c["unique"][ui], ",") != e[1] { legg_til(att, c["unique"][ui]) }
+                    ui = ui + 1
+                }
+                c["unique"] = att
+                _lagre_c(db, e[0])
+            }
+            // Motor-indeksen står att om ein annan namngjeven indeks deler første kolonne.
+            la delt = usann
+            la ik = nøkler(db["_indexes"])
+            la oi = 0
+            mens oi < lengde(ik) {
+                la e2 = db["_indexes"][ik[oi]]
+                hvis e2[0] == e[0] og builtin.split(e2[1], ",")[0] == kl[0] { delt = sann }
+                oi = oi + 1
+            }
+            hvis ikke delt { motor.db_slett_indeks(db, e[0], kl[0]) }
+        }
+        _lagre_db_meta(db)
+        returner 0
+    }
+
+    // Savepoints: SAVEPOINT namn / RELEASE [SAVEPOINT] namn / ROLLBACK TO [SAVEPOINT] namn.
+    // Namn er ikkje skilje mellom store og små bokstavar (som i SQLite).
+    hvis kmd == "SAVEPOINT" og lengde(toks) >= 2 og toks[1] != ";" {
+        motor.db_savepoint(db, _opp(toks[1]))
+        returner 0
+    }
+    hvis kmd == "RELEASE" og lengde(toks) >= 2 {
+        la j = 1
+        hvis _opp(toks[j]) == "SAVEPOINT" og j + 1 < lengde(toks) { j = j + 1 }
+        hvis ikke motor.db_savepoint_frigi(db, _opp(toks[j])) {
+            db["_siste_feil"] = "no such savepoint: " + toks[j]
+            returner 0 - 1
+        }
+        returner 0
+    }
+    hvis kmd == "ROLLBACK" og lengde(toks) >= 3 og _opp(toks[1]) == "TO" {
+        la j = 2
+        hvis _opp(toks[j]) == "SAVEPOINT" og j + 1 < lengde(toks) { j = j + 1 }
+        hvis ikke motor.db_savepoint_rull(db, _opp(toks[j])) {
+            db["_siste_feil"] = "no such savepoint: " + toks[j]
+            returner 0 - 1
         }
         returner 0
     }
@@ -3006,6 +3215,7 @@ funksjon _exec_t(db, toks) -> heltall {
             la navn = toks[idx]
             hvis finnes_nøkkel(db["tabellar"], navn) {
                 motor.db_slett_tabell(db, navn)
+                _indexes_fjern_tabell(db, navn)
             }
         }
         returner 0
@@ -3143,6 +3353,7 @@ funksjon _exec_t(db, toks) -> heltall {
                 j = j + 1
                 la nynavn = toks[j]
                 motor.db_rename_tabell(db, tnavn, nynavn)
+                _indexes_omdøyp(db, tnavn, nynavn, "", "")
                 returner 0
             }
             hvis j < lengde(toks) og _opp(toks[j]) == "COLUMN" { j = j + 1 }
@@ -3152,6 +3363,7 @@ funksjon _exec_t(db, toks) -> heltall {
             la nynavn = ""
             hvis j < lengde(toks) { nynavn = toks[j] }
             _rename_kolonne(db, tnavn, gammal, nynavn)
+            _indexes_omdøyp(db, tnavn, tnavn, gammal, nynavn)
             returner 0
         }
         hvis aksjon == "DROP" {
@@ -3160,6 +3372,7 @@ funksjon _exec_t(db, toks) -> heltall {
             la kn = ""
             hvis j < lengde(toks) { kn = toks[j] }
             _drop_kolonne(db, tnavn, kn)
+            _indexes_omdøyp(db, tnavn, tnavn, kn, "")
             returner 0
         }
         returner 0 - 1
@@ -5064,11 +5277,11 @@ funksjon _rydd_cte(db, temp) {
 // query_int: COUNT/SUM/AVG/MIN/MAX over WHERE-filtrerte rader (skalar; ignorer GROUP/ORDER/LIMIT).
 funksjon query_int(db, sql: tekst) -> heltall {
     la toks0 = _tok_c(db, sql)
-    la temp = []
+    la temp = _sys_materialiser(db, toks0)
     hvis _er_with(toks0) {
         la cte = _materialiser_cte(db, toks0)
         toks0 = cte["main"]
-        temp = cte["temp"]
+        _legg_alle(temp, cte["temp"])
     }
     la p = _parse_select(toks0)
     la rader = _filtrer(db, p)
@@ -5088,9 +5301,431 @@ funksjon query_int(db, sql: tekst) -> heltall {
     returner svar
 }
 
-// GROUP BY-eksekusjon → "|"/"\n"-delimitert (som query_rader). Grupper sortert på
-// gruppenøkkel (SQLite default) om inga ORDER BY.
-funksjon _group_rader(db, p) -> tekst {
+// Har tabellen to rader som er like på alle `kols`? Rader med NULL/"" i ein av
+// kolonnane tel ikkje (same regel som UNIQUE elles i motoren).
+funksjon _har_duplikat(db, tab: tekst, kols) -> boolsk {
+    la rader = motor.db_alle(db, tab)
+    la sett = {}
+    la r = 0
+    mens r < lengde(rader) {
+        la verdiar = []
+        la tom = usann
+        la k = 0
+        mens k < lengde(kols) {
+            la v = ""
+            hvis finnes_nøkkel(rader[r], kols[k]) { v = rader[r][kols[k]] }
+            hvis v == "" eller _ern(v) { tom = sann }
+            legg_til(verdiar, v)
+            k = k + 1
+        }
+        hvis ikke tom {
+            la nk = _rad_nøkkel(verdiar)
+            hvis finnes_nøkkel(sett, nk) { returner sann }
+            sett[nk] = "1"
+        }
+        r = r + 1
+    }
+    returner usann
+}
+
+// ── Skjemaoppslag: sqlite_master og PRAGMA ───────────────────────────
+funksjon _er_sysnamn(t: tekst) -> boolsk {
+    la n = lengde(t)
+    hvis n != 13 og n != 18 { returner usann }
+    la u = _opp(t)
+    returner u == "SQLITE_MASTER" eller u == "SQLITE_SCHEMA" eller u == "SQLITE_TEMP_MASTER"
+}
+
+// Attskapt CREATE TABLE-tekst frå skjemaet (kolonnar + deklarerte typar).
+funksjon _tabell_sql(db, navn: tekst) -> tekst {
+    la t = db["tabellar"][navn]
+    la c = _tab_c(t)
+    la deler = []
+    la k = 0
+    mens k < lengde(t["kolonner"]) {
+        la kn = t["kolonner"][k]["navn"]
+        la d = kn
+        hvis finnes_nøkkel(c["typar"], kn) og c["typar"][kn] != "" { d = d + " " + c["typar"][kn] }
+        hvis lengde(c["pk"]) == 1 og c["pk"][0] == kn { d = d + " PRIMARY KEY" }
+        hvis _inneheld(c["notnull"], kn) { d = d + " NOT NULL" }
+        legg_til(deler, d)
+        k = k + 1
+    }
+    returner "CREATE TABLE " + navn + " (" + builtin.join(deler, ", ") + ")"
+}
+
+// Radene i sqlite_master: tabellar, namngjevne indeksar, view og triggerar.
+funksjon _sys_rader(db) -> liste {
+    la ut = []
+    la tn = nøkler(db["tabellar"])
+    la i = 0
+    mens i < lengde(tn) {
+        la t = db["tabellar"][tn[i]]
+        hvis ikke (finnes_nøkkel(t, "temp") og t["temp"]) {
+            legg_til(ut, {"type": "table", "name": tn[i], "tbl_name": tn[i], "rootpage": "0", "sql": _tabell_sql(db, tn[i])})
+        }
+        i = i + 1
+    }
+    _sikre_indexes(db)
+    la ik = nøkler(db["_indexes"])
+    i = 0
+    mens i < lengde(ik) {
+        la e = db["_indexes"][ik[i]]
+        la lag = "CREATE INDEX "
+        hvis e[2] == "1" { lag = "CREATE UNIQUE INDEX " }
+        legg_til(ut, {"type": "index", "name": ik[i], "tbl_name": e[0], "rootpage": "0",
+                      "sql": lag + ik[i] + " ON " + e[0] + " (" + builtin.join(builtin.split(e[1], ","), ", ") + ")"})
+        i = i + 1
+    }
+    _sikre_views(db)
+    la vk = nøkler(db["_views"])
+    i = 0
+    mens i < lengde(vk) {
+        legg_til(ut, {"type": "view", "name": vk[i], "tbl_name": vk[i], "rootpage": "0",
+                      "sql": "CREATE VIEW " + vk[i] + " AS " + builtin.join(db["_views"][vk[i]], " ")})
+        i = i + 1
+    }
+    _sikre_triggers(db)
+    i = 0
+    mens i < lengde(db["_triggers"]) {
+        la tr = db["_triggers"][i]
+        legg_til(ut, {"type": "trigger", "name": tr["navn"], "tbl_name": tr["tab"], "rootpage": "0",
+                      "sql": "CREATE TRIGGER " + tr["navn"] + " " + tr["when"] + " " + tr["event"] + " ON " + tr["tab"]})
+        i = i + 1
+    }
+    returner ut
+}
+
+// Nemner spørjinga sqlite_master (eller sqlite_schema), blir han materialisert som
+// mellombels tabell under namnet slik det er skrive. Returnerer namna til _rydd_cte.
+funksjon _sys_materialiser(db, toks) -> liste {
+    la temp = []
+    la i = 0
+    mens i < lengde(toks) {
+        hvis _er_sysnamn(toks[i]) og ikke _inneheld(temp, toks[i]) {
+            la rader = []
+            hvis lengde(temp) == 0 { rader = _sys_rader(db) } ellers { rader = motor.db_alle(db, temp[0]) }
+            _sett_cte_tabell(db, toks[i], ["type", "name", "tbl_name", "rootpage", "sql"], rader)
+            legg_til(temp, toks[i])
+        }
+        i = i + 1
+    }
+    returner temp
+}
+
+// PRAGMA som spørjing: index_list(tabell), index_info(indeks), table_info(tabell).
+// Andre PRAGMA-ar har ingen rader.
+funksjon _pragma_tabell(db, toks) -> ordbok {
+    la namn = ""
+    hvis lengde(toks) >= 2 { namn = builtin.lower(toks[1]) }
+    la arg = ""
+    hvis lengde(toks) >= 4 og (toks[2] == "(" eller toks[2] == "=") { arg = _unquote(toks[3]) }
+    la al = lengde(arg)
+    hvis al >= 2 og builtin.slice(arg, 0, 1) == "\"" { arg = builtin.slice(arg, 1, al - 1) }
+    hvis namn == "index_list" {
+        la rader = []
+        _sikre_indexes(db)
+        la ik = nøkler(db["_indexes"])
+        la i = 0
+        mens i < lengde(ik) {
+            la e = db["_indexes"][ik[i]]
+            hvis e[0] == arg { legg_til(rader, [tekst_fra_heltall(lengde(rader)), ik[i], e[2], "c", "0"]) }
+            i = i + 1
+        }
+        returner _tabell(["seq", "name", "unique", "origin", "partial"], rader)
+    }
+    hvis namn == "index_info" {
+        la rader = []
+        _sikre_indexes(db)
+        hvis finnes_nøkkel(db["_indexes"], arg) {
+            la e = db["_indexes"][arg]
+            la kl = builtin.split(e[1], ",")
+            la i = 0
+            mens i < lengde(kl) {
+                la cid = 0 - 1
+                hvis finnes_nøkkel(db["tabellar"], e[0]) {
+                    la tk = db["tabellar"][e[0]]["kolonner"]
+                    la k = 0
+                    mens k < lengde(tk) {
+                        hvis tk[k]["navn"] == kl[i] { cid = k }
+                        k = k + 1
+                    }
+                }
+                legg_til(rader, [tekst_fra_heltall(i), tekst_fra_heltall(cid), kl[i]])
+                i = i + 1
+            }
+        }
+        returner _tabell(["seqno", "cid", "name"], rader)
+    }
+    hvis namn == "table_info" {
+        la rader = []
+        hvis finnes_nøkkel(db["tabellar"], arg) {
+            la t = db["tabellar"][arg]
+            la c = _tab_c(t)
+            la k = 0
+            mens k < lengde(t["kolonner"]) {
+                la kn = t["kolonner"][k]["navn"]
+                la ktype = ""
+                hvis finnes_nøkkel(c["typar"], kn) { ktype = c["typar"][kn] }
+                la nn = "0"
+                hvis _inneheld(c["notnull"], kn) { nn = "1" }
+                la dflt = ""
+                hvis finnes_nøkkel(c["default"], kn) { dflt = _uttrykk_tekst(c["default"][kn]) }
+                la pk = "0"
+                la pi = 0
+                mens pi < lengde(c["pk"]) {
+                    hvis c["pk"][pi] == kn { pk = tekst_fra_heltall(pi + 1) }
+                    pi = pi + 1
+                }
+                legg_til(rader, [tekst_fra_heltall(k), kn, ktype, nn, dflt, pk])
+                k = k + 1
+            }
+        }
+        returner _tabell(["cid", "name", "type", "notnull", "dflt_value", "pk"], rader)
+    }
+    returner _tabell([], [])
+}
+
+// ── Strukturert resultat ─────────────────────────────────────────────
+// Alle SELECT-vegane byggjer éin «tabell»: {"kol": [kolonnenamn], "rader": [[verdi, …]]}.
+// query_rader limer han saman med "|"/"\n"; query_ordbok gjev éi ordbok per rad.
+// Verdiane blir aldri splitta att frå tekst, så "|" og linjeskift i data er trygge.
+funksjon _tabell(kol, rader) -> ordbok {
+    returner {"kol": kol, "rader": rader}
+}
+
+// Verdien av ein kolonnereferanse i ei rad. Ein kvalifisert referanse ("t.kol") i ei
+// spørjing utan JOIN finst berre under det ukvalifiserte namnet i rada.
+funksjon _kol_verdi(rad, ref: tekst) -> tekst {
+    hvis finnes_nøkkel(rad, ref) { returner rad[ref] }
+    la punkt = builtin.index_of(ref, ".")
+    hvis punkt >= 0 {
+        la kn = builtin.slice(ref, punkt + 1, lengde(ref))
+        hvis finnes_nøkkel(rad, kn) { returner rad[kn] }
+    }
+    returner ""
+}
+
+// Uttrykkstekst som kolonnenamn: tokens limte saman, med mellomrom berre mellom to ord.
+funksjon _uttrykk_tekst(item) -> tekst {
+    la ut = ""
+    la førre_ord = usann
+    la i = 0
+    mens i < lengde(item) {
+        la c0 = builtin.slice(item[i], 0, 1)
+        la er_ord = _er_ident(c0) eller c0 == "'"
+        hvis er_ord og førre_ord { ut = ut + " " }
+        ut = ut + item[i]
+        førre_ord = er_ord
+        i = i + 1
+    }
+    returner ut
+}
+
+// Namn på ei resultatkolonne (SQLite-likt): avsluttande `AS alias`, elles kolonnenamnet
+// utan tabellprefiks, elles uttrykksteksten (t.d. "COUNT(*)").
+funksjon _res_namn(item, idx: heltall, felt) -> tekst {
+    la n = lengde(item)
+    hvis n >= 3 og _opp(item[n - 2]) == "AS" {
+        la a = item[n - 1]
+        la al = lengde(a)
+        hvis al >= 2 og (builtin.slice(a, 0, 1) == "\"" eller builtin.slice(a, 0, 1) == "'") { returner builtin.slice(a, 1, al - 1) }
+        returner a
+    }
+    hvis felt["kind"][idx] == "col" { returner _kolnavn(felt["a"][idx]) }
+    returner _uttrykk_tekst(item)
+}
+
+// Kolonnane `*` står for. {"namn": [utnamn], "nokkel": [nøkkel i rada]}.
+// Éin tabell: skjemarekkjefølgja. JOIN: alle tabellane i FROM-rekkjefølgje, lesne via
+// den kvalifiserte nøkkelen ("alias.kol") så like kolonnenamn ikkje skuggar kvarandre.
+// Utan skjema (FROM-subquery, view): nøklane i rada.
+funksjon _stjerne_kol(db, p, rad) -> ordbok {
+    la namn = []
+    la nokkel = []
+    la tab = p["tabell"]
+    hvis lengde(p["from_sub"]) == 0 og finnes_nøkkel(db["tabellar"], tab) og ikke _er_view(db, tab) {
+        la joins = p["joins"]
+        la alle_finst = sann
+        la j = 0
+        mens j < lengde(joins) {
+            hvis ikke finnes_nøkkel(db["tabellar"], joins[j]["tabell"]) { alle_finst = usann }
+            j = j + 1
+        }
+        hvis lengde(joins) == 0 eller ikke alle_finst {
+            la kol = db["tabellar"][tab]["kolonner"]
+            la k = 0
+            mens k < lengde(kol) { legg_til(namn, kol[k]["navn"]); legg_til(nokkel, kol[k]["navn"]); k = k + 1 }
+            returner {"namn": namn, "nokkel": nokkel, "fast": sann}
+        }
+        la a1 = tab
+        hvis p["alias"] != "" { a1 = p["alias"] }
+        la kol = db["tabellar"][tab]["kolonner"]
+        la k = 0
+        mens k < lengde(kol) { legg_til(namn, kol[k]["navn"]); legg_til(nokkel, a1 + "." + kol[k]["navn"]); k = k + 1 }
+        j = 0
+        mens j < lengde(joins) {
+            la a2 = joins[j]["tabell"]
+            hvis joins[j]["alias"] != "" { a2 = joins[j]["alias"] }
+            la jk = db["tabellar"][joins[j]["tabell"]]["kolonner"]
+            k = 0
+            mens k < lengde(jk) { legg_til(namn, jk[k]["navn"]); legg_til(nokkel, a2 + "." + jk[k]["navn"]); k = k + 1 }
+            j = j + 1
+        }
+        returner {"namn": namn, "nokkel": nokkel, "fast": sann}
+    }
+    la kn = nøkler(rad)
+    la k = 0
+    mens k < lengde(kn) { legg_til(namn, kn[k]); legg_til(nokkel, kn[k]); k = k + 1 }
+    returner {"namn": namn, "nokkel": nokkel, "fast": usann}
+}
+
+// Kolonnenamn for ei select-liste. `rad0` = første resultatrad ({} om ingen), for `*`
+// utan skjema.
+funksjon _res_kolonner(db, p, felt, rad0, stjerne_frå_rad: boolsk) -> liste {
+    la items = p["sel_items"]
+    la kol = []
+    la k = 0
+    mens k < lengde(felt["kind"]) {
+        hvis felt["kind"][k] == "star" {
+            la sn = []
+            hvis stjerne_frå_rad { sn = nøkler(rad0) } ellers { sn = _stjerne_kol(db, p, rad0)["namn"] }
+            _legg_alle(kol, sn)
+        } ellers {
+            legg_til(kol, _res_namn(items[k], k, felt))
+        }
+        k = k + 1
+    }
+    returner kol
+}
+
+// Eintydig nøkkel for ei resultatrad (lengdeprefiks per verdi), til DISTINCT og
+// set-operasjonar. Kolliderer ikkje sjølv om verdiane inneheld "|" eller linjeskift.
+funksjon _rad_nøkkel(rad) -> tekst {
+    la deler = []
+    la i = 0
+    mens i < lengde(rad) {
+        la v = tekst(rad[i])
+        legg_til(deler, tekst_fra_heltall(lengde(v)) + ":" + v)
+        i = i + 1
+    }
+    returner builtin.join(deler, "")
+}
+
+funksjon _dedup_rader(rader) -> liste {
+    la sett = {}
+    la ut = []
+    la i = 0
+    mens i < lengde(rader) {
+        la nk = _rad_nøkkel(rader[i])
+        hvis ikke finnes_nøkkel(sett, nk) {
+            sett[nk] = "1"
+            legg_til(ut, rader[i])
+        }
+        i = i + 1
+    }
+    returner ut
+}
+
+funksjon _rad_mindre(a, b) -> boolsk {
+    la fa = ""
+    hvis lengde(a) > 0 { fa = tekst(a[0]) }
+    la fb = ""
+    hvis lengde(b) > 0 { fb = tekst(b[0]) }
+    hvis _er_tal(fa) og _er_tal(fb) { returner _cmp(fa, "<", fb) }
+    returner fa < fb
+}
+
+// Selection-sort på første kolonne (tal-bevisst), stigande/synkande.
+funksjon _sorter_resultat(rader, asc: boolsk) -> liste {
+    la ut = []
+    la n = 0
+    mens n < lengde(rader) { legg_til(ut, rader[n]); n = n + 1 }
+    la i = 0
+    mens i < lengde(ut) {
+        la best = i
+        la j = i + 1
+        mens j < lengde(ut) {
+            la swap = usann
+            hvis asc { swap = _rad_mindre(ut[j], ut[best]) } ellers { swap = _rad_mindre(ut[best], ut[j]) }
+            hvis swap { best = j }
+            j = j + 1
+        }
+        la tmp = ut[i]
+        ut[i] = ut[best]
+        ut[best] = tmp
+        i = i + 1
+    }
+    returner ut
+}
+
+funksjon _komb_setop_rader(op: tekst, vl, hl) -> liste {
+    hvis op == "UNION ALL" {
+        la ut = []
+        _legg_alle(ut, vl)
+        _legg_alle(ut, hl)
+        returner ut
+    }
+    hvis op == "INTERSECT" eller op == "EXCEPT" {
+        la hs = {}
+        la i = 0
+        mens i < lengde(hl) { hs[_rad_nøkkel(hl[i])] = "1"; i = i + 1 }
+        la ut = []
+        i = 0
+        mens i < lengde(vl) {
+            la inn = finnes_nøkkel(hs, _rad_nøkkel(vl[i]))
+            hvis (op == "INTERSECT" og inn) eller (op == "EXCEPT" og ikke inn) { legg_til(ut, vl[i]) }
+            i = i + 1
+        }
+        returner _dedup_rader(ut)
+    }
+    // UNION
+    la ut = []
+    _legg_alle(ut, vl)
+    _legg_alle(ut, hl)
+    returner _dedup_rader(ut)
+}
+
+// Tabell → "|"/"\n"-tekst (query_rader-formatet).
+funksjon _tabell_tekst(res) -> tekst {
+    la rader = res["rader"]
+    la linjer = []
+    la i = 0
+    mens i < lengde(rader) {
+        legg_til(linjer, builtin.join(rader[i], "|"))
+        i = i + 1
+    }
+    returner builtin.join(linjer, "\n")
+}
+
+// Tabell → éi ordbok per rad (kolonnenamn → verdi som tekst, NULL → ""). Har to
+// kolonnar same namn (t.d. `*` over ein JOIN), vinn den første — FROM-tabellen.
+funksjon _tabell_ordbok(res) -> liste {
+    la kol = res["kol"]
+    la rader = res["rader"]
+    la nullv = _NULLV()
+    la ut = []
+    la i = 0
+    mens i < lengde(rader) {
+        la rad = rader[i]
+        la o = {}
+        la k = 0
+        mens k < lengde(rad) og k < lengde(kol) {
+            hvis ikke finnes_nøkkel(o, kol[k]) {
+                la v = tekst(rad[k])
+                hvis builtin.index_of(v, nullv) >= 0 { v = _strip_null(v) }
+                o[kol[k]] = v
+            }
+            k = k + 1
+        }
+        legg_til(ut, o)
+        i = i + 1
+    }
+    returner ut
+}
+
+// GROUP BY-eksekusjon. Grupper sortert på gruppenøkkel (SQLite default) om inga ORDER BY.
+funksjon _group_tabell(db, p) -> ordbok {
     la rader = _filtrer(db, p)
     la group_cols = p["group_by"]
     la felt = _sel_felt(p["sel_items"])
@@ -5131,8 +5766,7 @@ funksjon _group_rader(db, p) -> tekst {
                     rr["f" + tekst_fra_heltall(fi)] = _ex_or(felt["expr"][fi], 0, grp[0], _kt_ny(db, {}))["v"]
                 } ellers {
                     la cn = felt["a"][fi]
-                    la v = ""
-                    hvis finnes_nøkkel(grp[0], cn) { v = grp[0][cn] }
+                    la v = _kol_verdi(grp[0], cn)
                     rr["f" + tekst_fra_heltall(fi)] = v
                     rr[cn] = v
                 }
@@ -5148,7 +5782,7 @@ funksjon _group_rader(db, p) -> tekst {
     resultrader = _sorter(resultrader, sort_col, p["order_asc"])
     resultrader = _snitt(resultrader, p["offset"], p["limit"])
 
-    la linjer = []
+    la ut = []
     la rj = 0
     mens rj < lengde(resultrader) {
         la ut_felt = []
@@ -5157,10 +5791,10 @@ funksjon _group_rader(db, p) -> tekst {
             legg_til(ut_felt, resultrader[rj]["f" + tekst_fra_heltall(fi)])
             fi = fi + 1
         }
-        legg_til(linjer, builtin.join(ut_felt, "|"))
+        legg_til(ut, ut_felt)
         rj = rj + 1
     }
-    returner builtin.join(linjer, "\n")
+    returner _tabell(_res_kolonner(db, p, felt, {}, usann), ut)
 }
 
 funksjon _har_agg(felt) -> boolsk {
@@ -5172,19 +5806,39 @@ funksjon _har_agg(felt) -> boolsk {
     returner usann
 }
 
+// Felles inngang for query_rader/query_ordbok: DML med RETURNING, PRAGMA-oppslag,
+// elles SELECT (med sqlite_master materialisert om spørjinga nemner han).
+funksjon _query_topp(db, toks) -> ordbok {
+    hvis lengde(toks) == 0 { returner _tabell([], []) }
+    // DML med RETURNING → køyr og projiser dei påverka radene.
+    hvis _har_returning_dml(toks) { returner _returning_tabell(db, toks) }
+    hvis _opp(toks[0]) == "PRAGMA" { returner _pragma_tabell(db, toks) }
+    la sys = _sys_materialiser(db, toks)
+    la res = _query_tabell_t(db, toks)
+    _rydd_cte(db, sys)
+    returner res
+}
+
 // query_rader: SELECT ... [WHERE] [GROUP BY] [HAVING] [ORDER BY] [LIMIT/OFFSET].
 funksjon query_rader(db, sql: tekst) -> tekst {
-    la toks = _tok_c(db, sql)
-    // DML med RETURNING → køyr og projiser dei påverka radene.
-    hvis _har_returning_dml(toks) { returner _returning_ut(db, toks) }
-    returner _strip_null(_query_rader_t(db, toks))
+    returner _strip_null(_tabell_tekst(_query_topp(db, _tok_c(db, sql))))
+}
+
+// query_ordbok: same spørjingar som query_rader, men éi ordbok per rad med
+// kolonnenamn → verdi. Toler "|" og linjeskift i verdiane.
+funksjon query_ordbok(db, sql: tekst) -> liste {
+    returner _tabell_ordbok(_query_topp(db, _tok_c(db, sql)))
 }
 
 funksjon _query_rader_t(db, toks) -> tekst {
+    returner _tabell_tekst(_query_tabell_t(db, toks))
+}
+
+funksjon _query_tabell_t(db, toks) -> ordbok {
     // CTE: materialiser WITH-ledda som temp-tabellar, køyr hovudspørjinga, rydd opp.
     hvis _er_with(toks) {
         la cte = _materialiser_cte(db, toks)
-        la res = _query_rader_t(db, cte["main"])
+        la res = _query_tabell_t(db, cte["main"])
         _rydd_cte(db, cte["temp"])
         returner res
     }
@@ -5192,16 +5846,18 @@ funksjon _query_rader_t(db, toks) -> tekst {
     hvis _finn_setop(toks)["har"] {
         la ordinfo = _setop_order(toks)
         la sp = _finn_setop(ordinfo["kropp"])
-        la vl = _splittlinjer(_query_rader_t(db, sp["venstre"]))
-        la hl = _splittlinjer(_query_rader_t(db, sp["hoyre"]))
-        la komb = _komb_setop(sp["op"], vl, hl)
-        hvis ordinfo["order_har"] { komb = _sorter_linjer(komb, ordinfo["asc"]) } ellers hvis sp["op"] != "UNION ALL" { komb = _sorter_linjer(komb, sann) }
+        la vt = _query_tabell_t(db, sp["venstre"])
+        la ht = _query_tabell_t(db, sp["hoyre"])
+        la komb = _komb_setop_rader(sp["op"], vt["rader"], ht["rader"])
+        hvis ordinfo["order_har"] { komb = _sorter_resultat(komb, ordinfo["asc"]) } ellers hvis sp["op"] != "UNION ALL" { komb = _sorter_resultat(komb, sann) }
         hvis ordinfo["limit"] >= 0 eller ordinfo["offset"] > 0 { komb = _snitt_linjer(komb, ordinfo["offset"], ordinfo["limit"]) }
-        returner builtin.join(komb, "\n")
+        la skol = vt["kol"]
+        hvis lengde(skol) == 0 { skol = ht["kol"] }
+        returner _tabell(skol, komb)
     }
     la p = _parse_select(toks)
     hvis lengde(p["group_by"]) > 0 {
-        returner _group_rader(db, p)
+        returner _group_tabell(db, p)
     }
     // Skalar-aggregat utan GROUP BY (éin eller fleire) → éi rad med aggregata.
     la felt0 = _sel_felt(p["sel_items"])
@@ -5218,12 +5874,12 @@ funksjon _query_rader_t(db, toks) -> tekst {
                 legg_til(ut_felt, ev)
             } ellers {
                 la v = ""
-                hvis lengde(agg_rader) > 0 og finnes_nøkkel(agg_rader[0], felt0["a"][fi]) { v = agg_rader[0][felt0["a"][fi]] }
+                hvis lengde(agg_rader) > 0 { v = _kol_verdi(agg_rader[0], felt0["a"][fi]) }
                 legg_til(ut_felt, v)
             }
             fi = fi + 1
         }
-        returner builtin.join(ut_felt, "|")
+        returner _tabell(_res_kolonner(db, p, felt0, {}, usann), [ut_felt])
     }
     // Vindusfunksjonar: rekn vindus-kolonnar over (filtrerte) rader, sorter så på ytre ORDER BY.
     hvis _har_vindu(felt0) {
@@ -5240,7 +5896,7 @@ funksjon _query_rader_t(db, toks) -> tekst {
         la wz = 0
         mens wz < lengde(wrader) { legg_til(widx, wz); wz = wz + 1 }
         hvis p["order_col"] != "" { widx = _stabil_sort_idx(wrader, widx, p["order_col"], p["order_asc"]) }
-        la wlinjer = []
+        la wut = []
         la wr = 0
         mens wr < lengde(widx) {
             la ii = widx[wr]
@@ -5257,37 +5913,35 @@ funksjon _query_rader_t(db, toks) -> tekst {
                     mens kk < lengde(kn) { legg_til(wfelt, wrader[ii][kn[kk]]); kk = kk + 1 }
                 } ellers {
                     la v = ""
-                    hvis finnes_nøkkel(wrader[ii], felt0["a"][wc]) { v = wrader[ii][felt0["a"][wc]] }
+                    v = _kol_verdi(wrader[ii], felt0["a"][wc])
                     legg_til(wfelt, v)
                 }
                 wc = wc + 1
             }
-            legg_til(wlinjer, builtin.join(wfelt, "|"))
+            legg_til(wut, wfelt)
             wr = wr + 1
         }
-        wlinjer = _snitt_linjer(wlinjer, p["offset"], p["limit"])
-        returner builtin.join(wlinjer, "\n")
+        la wrad0 = {}
+        hvis lengde(wrader) > 0 { wrad0 = wrader[0] }
+        returner _tabell(_res_kolonner(db, p, felt0, wrad0, sann), _snitt_linjer(wut, p["offset"], p["limit"]))
     }
     la rader = _ordna_rader(db, p)
-    // Tabell-metadata for star-ekspansjon (kan mangle ved FROM-subquery → bruk rada sine nøklar).
-    la har_t = finnes_nøkkel(db["tabellar"], p["tabell"])
-    la t = {}
-    hvis har_t { t = db["tabellar"][p["tabell"]] }
+    la rad0 = {}
+    hvis lengde(rader) > 0 { rad0 = rader[0] }
+    // `*`: skjemakolonnane (éin gong), eller nøklane i kvar rad når skjema manglar
+    // (FROM-subquery, view).
+    la stjerne = {"namn": [], "nokkel": [], "fast": sann}
+    hvis _inneheld(felt0["kind"], "star") { stjerne = _stjerne_kol(db, p, rad0) }
 
-    la linjer = []
+    la ut = []
     la i = 0
     mens i < lengde(rader) {
         la feltvals = []
         la k = 0
         mens k < lengde(felt0["kind"]) {
             hvis felt0["kind"][k] == "star" {
-                la kolnavn = []
-                hvis har_t {
-                    la kk = 0
-                    mens kk < lengde(t["kolonner"]) { legg_til(kolnavn, t["kolonner"][kk]["navn"]); kk = kk + 1 }
-                } ellers {
-                    kolnavn = nøkler(rader[i])
-                }
+                la kolnavn = stjerne["nokkel"]
+                hvis ikke stjerne["fast"] { kolnavn = nøkler(rader[i]) }
                 la kk = 0
                 mens kk < lengde(kolnavn) {
                     la sv = ""
@@ -5299,30 +5953,26 @@ funksjon _query_rader_t(db, toks) -> tekst {
                 legg_til(feltvals, _ex_or(felt0["expr"][k], 0, rader[i], _kt_ny(db, {}))["v"])
             } ellers {
                 la v = ""
-                hvis finnes_nøkkel(rader[i], felt0["a"][k]) { v = rader[i][felt0["a"][k]] }
+                v = _kol_verdi(rader[i], felt0["a"][k])
                 legg_til(feltvals, v)
             }
             k = k + 1
         }
-        legg_til(linjer, builtin.join(feltvals, "|"))
+        legg_til(ut, feltvals)
         i = i + 1
     }
-    hvis finnes_nøkkel(p, "distinct") og p["distinct"] { linjer = _dedup_linjer(linjer) }
-    linjer = _snitt_linjer(linjer, p["offset"], p["limit"])
-    returner builtin.join(linjer, "\n")
+    hvis finnes_nøkkel(p, "distinct") og p["distinct"] { ut = _dedup_rader(ut) }
+    returner _tabell(_res_kolonner(db, p, felt0, rad0, usann), _snitt_linjer(ut, p["offset"], p["limit"]))
 }
 
 // query_text: første verdi (som JSON-std.db). Skalar-aggregat → talet som tekst.
 funksjon query_text(db, sql: tekst) -> tekst {
-    // Alt (inkl. skalar-aggregat) via query_rader, som brukar _agg_txt (REAL-bevisst).
-    la r = query_rader(db, sql)
-    hvis r == "" { returner "" }
-    la linje0 = r
-    la nl = builtin.index_of(r, "\n")
-    hvis nl >= 0 { linje0 = builtin.slice(r, 0, nl) }
-    la bar = builtin.index_of(linje0, "|")
-    hvis bar >= 0 { returner builtin.slice(linje0, 0, bar) }
-    returner linje0
+    // Alt (inkl. skalar-aggregat) via same veg som query_rader, som brukar _agg_txt
+    // (REAL-bevisst). Første verdi blir henta strukturert, så ein verdi med "|" eller
+    // linjeskift kjem heil attende.
+    la rader = _query_topp(db, _tok_c(db, sql))["rader"]
+    hvis lengde(rader) == 0 eller lengde(rader[0]) == 0 { returner "" }
+    returner _strip_null(tekst(rader[0][0]))
 }
 
 // ── EXPLAIN (7l) — rapporter vald tilgangs-plan (scan vs indeks-søk) ──
