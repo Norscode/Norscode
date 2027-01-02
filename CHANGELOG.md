@@ -18,6 +18,10 @@ Alle merkbare endringar i Norscode blir dokumenterte i denne fila.
 ### Prosjektmalar, sesjonar og ARM64
 
 - **Retta:** prosjekt frå `nc startproject` stoppa ved oppstart, fordi malane kalla funksjonar som ikkje finst. `tests/test_startproject_prosjekttestar.no` køyrer no testane i eit nytt prosjekt.
+- **Retta:** spørjesett i `std.orm` (`query_set`, `filter`, `join`, `all`, `first`, `aggregate` …) gav ingen rader med NorsDB, og `filter`, `join` og `group_by` vart ikkje med i SQL-en. `orm.spør` les no radene strukturert, og `orm.finn`/`orm.alle` verkar også for tabellar som er oppretta med rå SQL. `tests/test_stack_orm_query.no` i nye prosjekt er med i `tests/test_startproject_prosjekttestar.no`.
+- Lagt til `db.query_ordbok` (og `query_ordbok_bundet`): éi ordbok per rad med kolonnenamn, for dei same spørjingane som `query_rader`. Verdiar kan innehalde `|` og linjeskift. `db.query_text` gjev no heile første verdi, også når han inneheld slike teikn.
+- NorsDB: `SAVEPOINT`, `ROLLBACK TO` og `RELEASE` verkar (før vart dei stille ignorerte). `CREATE [UNIQUE] INDEX` hugsar indeksnamnet, `DROP INDEX` finst, og `sqlite_master`, `PRAGMA index_list`, `PRAGMA index_info` og `PRAGMA table_info` kan spørjast. `SELECT t.kol FROM t` gav tom verdi utan JOIN; det er retta.
+- **Endra:** `SELECT *` over ein JOIN gjev kolonnane frå alle tabellane (før berre FROM-tabellen, med verdiar frå feil tabell ved like kolonnenamn). `CREATE INDEX` med eit namn som finst frå før gjev feil utan `IF NOT EXISTS`.
 - **Retta (tryggleik):** `std.mw.sjekk_rate` slapp alltid gjennom, også for innloggingsforsøk. No tel han forsøk per nøkkel i prosessen.
 - **Endra (tryggleik):** adressebasert ratengrense brukar adressa på tilkoplinga (`ctx["__peer_ip__"]` frå `nc serve`, `std.mw.klient_ip`). `X-Real-IP` og `X-Forwarded-For` gjeld berre med `NORSCODE_BETRUDD_PROXY=1`, som `std.deploy` set når appen berre lyttar lokalt. Klientar med ukjend adresse deler ikkje lenger ei grense.
 - **Retta:** innlogging og registrering i nye prosjekt svara 500 eller 403, og skjemaet blei vist som HTML-kode. Innloggingssperra tel no berre mislykka forsøk, per adresse og konto.
