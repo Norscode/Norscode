@@ -111,9 +111,33 @@ funksjon rate_cfg_strict(maks_per_minutt: heltall, nøkkel_type: tekst) -> ordbo
     returner c
 }
 
-// Teljarar per nøkkel i denne prosessen: [start_ms, tal]. Fleire prosessar deler dei
-// ikkje; bruk std.cache.rate_check med filcache når grensa skal gjelde på tvers.
+// Teljarar per nøkkel i denne prosessen: [start_ms, tal, maks]. Fleire prosessar deler
+// dei ikkje; bruk std.cache.rate_check med filcache når grensa skal gjelde på tvers.
 la _rate_teljarar: ordbok<tekst, verdi> = {}
+
+// Avgrensa minne: kast utgåtte teljarar, og deretter dei eldste. Nøklar som alt er
+// sperra, går sist, så ein flaum av nye adresser ikkje opnar ei sperre. Kvar rydding
+// frigjer minst ein tidel av plassen, så kostnaden per kall held seg låg.
+funksjon _rate_rydd(no: heiltall, varigheit: heiltall) -> heiltall {
+    la aktive: liste_tekst = []
+    for k i nøkler(_rate_teljarar) {
+        hvis no - _rate_teljarar[k][0] < varigheit { legg_til(aktive, k) }
+    }
+    la for_mange = lengde(aktive) - 9000
+    la attende: ordbok<tekst, verdi> = {}
+    la sperra: liste_tekst = []
+    for k i aktive {
+        la t = _rate_teljarar[k]
+        hvis t[1] > t[2] { legg_til(sperra, k) }
+        ellers hvis for_mange > 0 { for_mange = for_mange - 1 }
+        ellers { attende[k] = t }
+    }
+    for k i sperra {
+        hvis for_mange > 0 { for_mange = for_mange - 1 } ellers { attende[k] = _rate_teljarar[k] }
+    }
+    _rate_teljarar = attende
+    returner lengde(attende)
+}
 
 funksjon _rate_lokal(nøkkel: tekst, maks: heltall, vindauge_sek: heltall) -> boolsk {
     la no = builtin.tid_ms()
@@ -124,18 +148,30 @@ funksjon _rate_lokal(nøkkel: tekst, maks: heltall, vindauge_sek: heltall) -> bo
             t[1] = t[1] + 1
             returner t[1] <= maks
         }
-    } ellers hvis lengde(_rate_teljarar) >= 10000 {
-        // Avgrensa minne: kast utgåtte teljarar, og byrj på nytt om alle er aktive.
-        la alle = nøkler(_rate_teljarar)
-        la attende: ordbok<tekst, verdi> = {}
-        for k i alle {
-            hvis no - _rate_teljarar[k][0] < varigheit { attende[k] = _rate_teljarar[k] }
-        }
-        hvis lengde(attende) >= 10000 { attende = {} }
-        _rate_teljarar = attende
-    }
-    _rate_teljarar[nøkkel] = [no, 1]
+    } ellers hvis lengde(_rate_teljarar) >= 10000 { _rate_rydd(no, varigheit) }
+    _rate_teljarar[nøkkel] = [no, 1, maks]
     returner maks >= 1
+}
+
+funksjon _rate_teljar_namn(cfg: ordbok_tekst, nøkkel: tekst) -> tekst {
+    hvis har_nokkel(cfg, "nøkkel_type") { returner tekst(cfg["nøkkel_type"]) + "|" + nøkkel }
+    returner "|" + nøkkel
+}
+
+// Har nøkkelen brukt opp grensa? Tel ikkje. Til bruk når berre mislykka forsøk skal
+// telje: spør her først, og kall sjekk_rate når forsøket har mislykkast.
+funksjon rate_brukt_opp(cfg: ordbok_tekst, nøkkel: tekst) -> boolsk {
+    la namn = _rate_teljar_namn(cfg, nøkkel)
+    hvis ikkje har_nokkel(_rate_teljarar, namn) { returner usann }
+    la t = _rate_teljarar[namn]
+    hvis builtin.tid_ms() - t[0] >= heltall_fra_tekst(tekst(cfg["vindauge_sek"])) * 1000 { returner usann }
+    returner t[1] >= heltall_fra_tekst(tekst(cfg["maks"]))
+}
+
+funksjon rate_nullstill(cfg: ordbok_tekst, nøkkel: tekst) -> heiltall {
+    la namn = _rate_teljar_namn(cfg, nøkkel)
+    hvis har_nokkel(_rate_teljarar, namn) { _rate_teljarar[namn] = [0, 0, 0] }
+    returner 0
 }
 
 // Sjekk rate limit — returnerer sann viss OK, usann viss over grensa.
@@ -144,9 +180,7 @@ funksjon sjekk_rate(cfg: ordbok_tekst, nøkkel: tekst) -> boolsk {
     prøv {
         la maks = heltall_fra_tekst(tekst(cfg["maks"]))
         la vindauge = heltall_fra_tekst(tekst(cfg["vindauge_sek"]))
-        la merke = ""
-        hvis har_nokkel(cfg, "nøkkel_type") { merke = tekst(cfg["nøkkel_type"]) }
-        returner _rate_lokal(merke + "|" + nøkkel, maks, vindauge)
+        returner _rate_lokal(_rate_teljar_namn(cfg, nøkkel), maks, vindauge)
     } fang (e) { }
     // Teljinga feila (t.d. ugyldig oppsett): streng modus stengjer, elles slepp vi gjennom.
     hvis har_nokkel(cfg, "strict") og cfg["strict"] == "sann" {
@@ -155,23 +189,43 @@ funksjon sjekk_rate(cfg: ordbok_tekst, nøkkel: tekst) -> boolsk {
     returner sann
 }
 
-funksjon rate_nøkkel(ctx: ordbok_tekst, nøkkel_type: tekst) -> tekst {
-    hvis nøkkel_type == "ip" {
-        la ip = web.request_header(ctx, "x-forwarded-for")
-        hvis ip == "" { ip = web.request_header(ctx, "x-real-ip") }
-        hvis ip == "" { ip = "ukjend" }
-        returner "ip:" + ip
+// Står appen bak ein omvend proxy vi stolar på? Berre då gjeld X-Real-IP og
+// X-Forwarded-For; elles kan klienten skrive kva som helst i dei.
+funksjon betrudd_proxy() -> boolsk {
+    la v = ""
+    prøv { v = tekst_til_liten(miljo_hent("NORSCODE_BETRUDD_PROXY")) } fang (e) { }
+    returner v == "1" eller v == "sann" eller v == "true"
+}
+
+// Adressa til klienten, eller "" når ho er ukjend. Serveren legg motparten på
+// tilkoplinga i __peer_ip__. Bak ein betrudd proxy gjeld X-Real-IP, og elles det siste
+// leddet i X-Forwarded-For: det la proxyen til, medan ledda før kan vere dikta opp.
+funksjon klient_ip(ctx: ordbok_tekst) -> tekst {
+    hvis betrudd_proxy() {
+        la ip = builtin.trim(web.request_header(ctx, "x-real-ip"))
+        hvis ip != "" { returner ip }
+        la ledd = builtin.split(web.request_header(ctx, "x-forwarded-for"), ",")
+        returner builtin.trim(tekst(ledd[lengde(ledd) - 1]))
     }
-    hvis nøkkel_type == "brukar" {
-        hvis har_nokkel(ctx, "__auth_id__") { returner "brukar:" + ctx["__auth_id__"] }
-        returner "anonym:ip"
+    hvis har_nokkel(ctx, "__peer_ip__") { returner tekst(ctx["__peer_ip__"]) }
+    returner ""
+}
+
+// Gjev "" når klienten ikkje kan skiljast frå andre. Ei grense på ein sams nøkkel ville
+// late éin klient stengje ute alle.
+funksjon rate_nøkkel(ctx: ordbok_tekst, nøkkel_type: tekst) -> tekst {
+    hvis nøkkel_type == "brukar" og har_nokkel(ctx, "__auth_id__") { returner "brukar:" + ctx["__auth_id__"] }
+    hvis nøkkel_type == "ip" eller nøkkel_type == "brukar" {
+        la ip = klient_ip(ctx)
+        hvis ip == "" { returner "" }
+        returner "ip:" + ip
     }
     returner "global"
 }
 
 funksjon rate_limit_middleware(ctx: ordbok_tekst, cfg: ordbok_tekst) -> ordbok_tekst {
     la nøkkel = rate_nøkkel(ctx, cfg["nøkkel_type"])
-    hvis ikkje sjekk_rate(cfg, nøkkel) {
+    hvis nøkkel != "" og ikkje sjekk_rate(cfg, nøkkel) {
         ctx["__rate_limited__"] = "sann"
         ctx["__rate_nøkkel__"]  = nøkkel
     }

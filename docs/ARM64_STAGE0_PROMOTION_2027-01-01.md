@@ -16,6 +16,20 @@ Linux- og macOS-stage0 for ARM64 er bytte ut etter godkjenning frå eigaren i PR
 - Dei to byte-paritetsjobbane feila på same køyring, sidan stage0 då var ulik kandidatane. Dei må
   vere grøne på promoteringscommiten før PR-en kan flettast.
 
+## Andre byte same dag
+
+Kjeldekoda blei retta etter den fyrste promoteringa (JSON, indeksering, nettenar, `nc update`), så
+stage0 er bytt éin gong til etter same godkjenning.
+
+| Mål | Byte | Ny SHA-256 | Førre SHA-256 (rollback) |
+| --- | ---: | --- | --- |
+| Linux ARM64 | 32 434 372 | `86250337e6021a13a9f0958e1794914fd383d0ca72fef8a1d19f51c803d35ca1` | `8ed183c1d394452a08b54b08e72a179ed287f970c6ecf3dcc4d82528bff27277` |
+| macOS ARM64 | 32 879 641 | `eda560fd5d0a9d952b3f0674214441f0bd7779432b62b98e1e4124355283f822` | `aecaefe5eedbde7caa68ad9fb7e5818a0a099b9325a71d4c11bae60d1e909245` |
+
+- [ARM64-køyring 53197260815](https://github.com/Norscode/Norscode/actions/runs/53197260815) på
+  `3babd5a3` bygde same kandidatar som det lokale bygget.
+- Alle seks seed-testskår bestod på ekte Linux ARM64 og macOS ARM64 i den køyringa.
+
 ## Framgangsmåte
 
 Bytet er gjort med `tools/runtime_promotion_core.no`, køyrd på den førre ARM64-stage0 (qemu).
