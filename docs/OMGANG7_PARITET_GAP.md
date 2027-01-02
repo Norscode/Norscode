@@ -52,12 +52,16 @@ og codegen-endringane må vere rebygde. Dette dokumentet SCOPER kva loopen skal 
     metadata, alle `__main__.*`, og tekstkonstantar som er lik eit funksjonsnamn) —
     full tabell sprengjer det faste 448 KiB-datasegmentet på x86-64;
   - `ncb_call_fn` på ARM64 løyser eksakt namn (deretter `web.`/`helpdesk.` →
-    `__main__.`), har ingen aritetsvakt, og når berre funksjonar som er nåbare frå
+    `__main__.`), har ingen aritetsvakt, kastar for closure-kall med meir enn 7 argument
+    (namnekall med 8 verkar), og når berre funksjonar som er nåbare frå
     entry, metadata-namna eller `__main__.*` (ein bibliotekfunksjon som berre er nemnd
     som tekstkonstant er pruna → «Ukjent selfhost-funksjon»).
 - **`heltall`/`heltall_fra_tekst` på x86-64** kastar no «Ugyldig heiltall: …» for
-  ugyldig tekst som VM og ARM64 (før: 0), og `heltall(<heiltal>)` segfaultar ikkje
-  lenger. Regresjon: `tests/fixtures/aot_heiltall_paritet.no` i same test.
+  ugyldig tekst som VM og ARM64 (før: 0), `heltall_fra_tekst(<bool>)` kastar som i VM-en
+  (medan `heltall(<bool>)` gjev 0/1), og `heltall(<heiltal>)` segfaultar ikkje
+  lenger. Regresjon: `tests/fixtures/aot_heiltall_paritet.no` og `aot_heiltall_bool.no`
+  (berre x86-64) i same test. **Att på ARM64 (eldre avvik):** `heltall_fra_tekst(<bool>)`
+  og `heltall(null)` gjev 0/1/0 i staden for å kaste, og liste/ordbok gjev eit søppeltal.
 - **Ukjende kall på ARM64** er ikkje lenger byggjefeil når programmet har
   unntaksstøtte: dei blir `NATIV-GAP:<namn>` ved køyring (med åtvaring under bygg),
   slik x86-64 alt gjorde for modulkall. `tekst_inneholder`/`tekst_slutter_med` er
