@@ -33,6 +33,40 @@ og codegen-endringane må vere rebygde. Dette dokumentet SCOPER kva loopen skal 
   - **5 enkoding-bugs funne+fiksa** som strukturell codegen ikkje kunne sjå (sjå
     commit-historikk + [[omgang-native-codegen]]-minnet).
 
+- **NCB-metadata og rutehandsamarar i AOT** (`selfhost/native_execution/ncb_meta.no`).
+  Før: `ncb_route_handlers()` / `ncb_metadata(...)` gav null i native, so ein app med
+  `web.route("GET /")` svara 200 i VM og 404 som `bygg-native`-binær. No senkar begge
+  generatorane (`native_codegen_v2.no`, `macho_arm64_codegen.no`) metadata-builtins til
+  syntetiske bytekode-funksjonar (`__ncb_meta__.*`) før kodegenerering:
+  `ncb_route_handlers`, `ncb_metadata`, `vm_function_info`, `ncb_next_request_id`, og på
+  ARM64 òg `ncb_call_fn` (namn → funksjon gjennom vert-tabellen; x86-64 hadde
+  `ncb_kall`-atomet frå før). Program som ikkje kallar desse er byte-for-byte urørte.
+  Regresjon: `tests/test_aot_web_ruter.no` (VM == linux-x86_64 == linux-arm64 for
+  `tests/fixtures/aot_web_ruter.no`) og `tests/test_ncb_meta_senking.no`. Eit
+  `startproject --with-auth --with-admin`-prosjekt skriv 200 på begge mål (ARM64
+  køyrt under qemu-user, ikkje på ekte maskinvare).
+  Kjende avvik frå VM-en:
+  - verdiane blir bygde på nytt for kvart kall (VM-en deler éi liste) — mutasjon av
+    resultatet overlever ikkje til neste kall;
+  - `vm_function_info` kjenner berre funksjonar som kan nåast dynamisk (namngjevne i
+    metadata, alle `__main__.*`, og tekstkonstantar som er lik eit funksjonsnamn) —
+    full tabell sprengjer det faste 448 KiB-datasegmentet på x86-64;
+  - `ncb_call_fn` på ARM64 løyser eksakt namn (deretter `web.`/`helpdesk.` →
+    `__main__.`), har ingen aritetsvakt, kastar for closure-kall med meir enn 7 argument
+    (namnekall med 8 verkar), og når berre funksjonar som er nåbare frå
+    entry, metadata-namna eller `__main__.*` (ein bibliotekfunksjon som berre er nemnd
+    som tekstkonstant er pruna → «Ukjent selfhost-funksjon»).
+- **`heltall`/`heltall_fra_tekst` på x86-64** kastar no «Ugyldig heiltall: …» for
+  ugyldig tekst som VM og ARM64 (før: 0), `heltall_fra_tekst(<bool>)` kastar som i VM-en
+  (medan `heltall(<bool>)` gjev 0/1), og `heltall(<heiltal>)` segfaultar ikkje
+  lenger. Regresjon: `tests/fixtures/aot_heiltall_paritet.no` og `aot_heiltall_bool.no`
+  (berre x86-64) i same test. **Att på ARM64 (eldre avvik):** `heltall_fra_tekst(<bool>)`
+  og `heltall(null)` gjev 0/1/0 i staden for å kaste, og liste/ordbok gjev eit søppeltal.
+- **Ukjende kall på ARM64** er ikkje lenger byggjefeil når programmet har
+  unntaksstøtte: dei blir `NATIV-GAP:<namn>` ved køyring (med åtvaring under bygg),
+  slik x86-64 alt gjorde for modulkall. `tekst_inneholder`/`tekst_slutter_med` er
+  alias til `contains`/`ends_with`.
+
 ## Attståande native-hol (det Omgang 7-loopen tettar)
 
 ### 1. defer/finally-opcodar (ARM64) — `FINALLY_PUSH/RUN/END`, `LOAD_PENDING`, `CLEAR_PENDING` *(GJORT)*
@@ -64,7 +98,8 @@ Omgang 1–6 er gjort på ARM64 (`macho_arm64_codegen.no`, delt macOS+Linux-ELF)
 x86-64 manglar: null-trygg INDEX_SET (delvis), BUILD_LAMBDA, CALL_VALUE, DUP,
 struct-konstruktor + kall_metode, M10 rest/default/utvid, TRY_*/LOAD_EXCEPTION,
 typa THROW-dispatch. B2-seed-målet er ARM64-Linux, så x86 er lågare prioritet, men
-kravd for full differensial-paritet på x86-verten.
+kravd for full differensial-paritet på x86-verten. (CALL_VALUE og `ncb_kall` finst i
+dagens `native_codegen_v2.no`; lista over er ikkje reverifisert punkt for punkt.)
 
 ### 3. Gap-stubba builtins (~28) — runtime-ABI-flata
 
@@ -77,9 +112,14 @@ Familiar:
   `socket_settimeout`.
 - **Krypto:** `acme_sign`, `acme_verify` (+ sha256/pbkdf2/argon2id i eldre notat).
 - **Compute:** `jit_operation`, `tensor_operation`, `atomic_operation`, `wasm_selftest`.
-- **Kompilator:** `kompiler_fil`, `ncb_call_fn`, `ncb_route_handlers`.
+- **Kompilator:** `kompiler_fil`. (`ncb_call_fn`, `ncb_route_handlers`, `ncb_metadata`
+  og `vm_function_info` er løyste — sjå «Ferdig».)
 - **Typar:** `desimaltall` (flyttal — NY runtime-type, eige løft).
-- **web.\*** (heile familien).
+- **web.\***: ruting gjennom `std/web.no` verkar no native. Att står builtins som
+  std.web-appar kan nå og som framleis er stubba på ARM64: `mkdir`, `now_iso`,
+  `timestamp`, `constant_time_compare`, `base64_decode`, `rate_check`, `tekst_saman`,
+  og `native_fs_*` (krev `std.native_gap`, som `nc_main` berre bundlar for
+  socket-/fd-kall; `std/filops.no` `fil_storleik` fell difor tilbake til å lese fila).
 
 Desse er OS-integrasjon (syscalls) eller compute-tunge — kvar er eit eige løft, ikkje
 opcode-arbeid. Dei fleste er alt kartlagde i B2-native-minnet.

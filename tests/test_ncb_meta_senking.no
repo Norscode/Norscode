@@ -1,0 +1,108 @@
+// selfhost/native_execution/ncb_meta.no: senkinga av NCB-metadata til bytekode som dei
+// native kodegeneratorane køyrer før kompilering (sjå tests/test_aot_web_ruter.no for
+// ende-til-ende-køyringa).
+
+bruk selfhost.native_execution.ncb_meta som ncbm
+
+funksjon fn(kode: liste, params: liste_tekst) -> ordbok {
+    returner {"name": "f", "module": "__main__", "params": params, "is_async": usann, "code": kode}
+}
+
+funksjon ncb_med(kode: liste) -> ordbok {
+    returner {
+        "entry": "__main__.start",
+        "route_handlers": [{"function": "__main__.route_index", "spec": "GET /", "guards": ["vakt"], "deps": ["brukar"]}],
+        "guard_providers": {"vakt": "__main__.vakt"},
+        "dependency_providers": {"brukar": "__main__.gjeldande_brukar"},
+        "functions": {
+            "__main__.start": fn(kode, []),
+            "__main__.route_index": fn([["BUILD_MAP", 0], ["RETURN"]], ["ctx", "brukar"]),
+            "__main__.vakt": fn([["PUSH_CONST", true], ["RETURN"]], ["ctx"]),
+            "__main__.gjeldande_brukar": fn([["PUSH_CONST", "kari"], ["RETURN"]], ["ctx"]),
+            "std.anna.ubrukt": fn([["PUSH_CONST", 0], ["RETURN"]], [])
+        }
+    }
+}
+
+funksjon har_op(kode: liste, op: tekst) -> boolsk {
+    for ins i kode { hvis tekst(ins[0]) == op { returner sann } }
+    returner usann
+}
+
+funksjon har(l: liste, verdi: tekst) -> boolsk {
+    for v i l { hvis tekst(v) == verdi { returner sann } }
+    returner usann
+}
+
+funksjon start() -> heiltall {
+    // 1) Program utan metadata-builtins blir ikkje rørt (byte-identisk AOT-utdata).
+    la urørt = ncb_med([["PUSH_CONST", 0], ["RETURN"]])
+    assert_eq(lengde(ncbm.senk(urørt, usann)), 0)
+    assert_eq(lengde(ncbm.senk(urørt, sann)), 0)
+    assert_eq(lengde(builtin.nøkler(urørt["functions"])), 5)
+
+    // 2) x86: metadata-kalla går til syntetiske funksjonar; ncb_call_fn er urørt (eige atom).
+    la kode: liste = [
+        ["CALL", "builtin.ncb_route_handlers", 0], ["POP"],
+        ["PUSH_CONST", "guard_providers"], ["CALL", "builtin.ncb_metadata", 1], ["POP"],
+        ["PUSH_CONST", "__main__.route_index"], ["CALL", "builtin.vm_function_info", 1], ["POP"],
+        ["CALL", "builtin.ncb_next_request_id", 0], ["POP"],
+        ["PUSH_CONST", "__main__.vakt"], ["BUILD_MAP", 0], ["CALL", "builtin.ncb_call_fn", 2], ["POP"],
+        ["PUSH_CONST", 0], ["RETURN"]
+    ]
+    la x86 = ncb_med(kode)
+    assert_eq(lengde(ncbm.senk(x86, usann)), 0)
+    la f = x86["functions"]
+    la start_kode = f["__main__.start"]["code"]
+    assert_eq(tekst(start_kode[0][1]), ncbm.FN_RUTER())
+    assert_eq(tekst(start_kode[3][1]), ncbm.FN_METADATA())
+    assert_eq(tekst(start_kode[6][1]), ncbm.FN_INFO())
+    assert_eq(tekst(start_kode[8][1]), ncbm.FN_REQID())
+    assert_eq(tekst(start_kode[12][1]), "builtin.ncb_call_fn")
+    assert(finnes_nøkkel(f, ncbm.FN_RUTER()))
+    assert(finnes_nøkkel(f, ncbm.FN_METADATA()))
+    assert(finnes_nøkkel(f, ncbm.FN_INFO()))
+    assert(finnes_nøkkel(f, ncbm.FN_REQID()))
+    assert(ikkje finnes_nøkkel(f, ncbm.FN_KALL(1)))
+    // Kvar syntetisk funksjon har det kodegeneratorane les: params og code som endar i RETURN.
+    la ruter = f[ncbm.FN_RUTER()]
+    assert_eq(lengde(ruter["params"]), 0)
+    assert_eq(tekst(ruter["code"][lengde(ruter["code"]) - 1][0]), "RETURN")
+    assert_eq(lengde(f[ncbm.FN_METADATA()]["params"]), 1)
+    // function_info kjenner dei dynamisk nåbare funksjonane, ikkje resten av bunten.
+    la tabell = ""
+    for ins i f[ncbm.FN_INFO()]["code"] {
+        hvis tekst(ins[0]) == "PUSH_CONST" og builtin.type(ins[1]) == "tekst" og lengde(tekst(ins[1])) > lengde(tabell) { tabell = tekst(ins[1]) }
+    }
+    assert(builtin.index_of(tabell, "\n__main__.route_index\t2\t__main__\tusann\t2\t0\t0\t[\"ctx\",\"brukar\"]\n") >= 0)
+    assert(builtin.index_of(tabell, "\n__main__.vakt\t1\t") >= 0)
+    assert(builtin.index_of(tabell, "std.anna.ubrukt") < 0)
+    // Andre gong er det ingenting att å senke.
+    la tal = lengde(builtin.nøkler(f))
+    assert_eq(lengde(ncbm.senk(x86, usann)), 0)
+    assert_eq(lengde(builtin.nøkler(f)), tal)
+
+    // 3) arm64: ncb_call_fn går til dispatcheren, og funksjonar som berre blir nådde via
+    //    namn blir røter (handlar, guard, provider, alle __main__.*), ikkje urelatert std-kode.
+    la arm = ncb_med(kode)
+    la roter = ncbm.senk(arm, sann)
+    la fa = arm["functions"]
+    assert_eq(tekst(fa["__main__.start"]["code"][12][1]), ncbm.FN_KALL(1))
+    la kall = fa[ncbm.FN_KALL(1)]
+    assert_eq(lengde(kall["params"]), 2)
+    assert(har_op(kall["code"], "CALL_VALUE"))
+    assert(har_op(kall["code"], "THROW"))
+    assert(har(roter, "__main__.route_index"))
+    assert(har(roter, "__main__.vakt"))
+    assert(har(roter, "__main__.gjeldande_brukar"))
+    assert(ikkje har(roter, "std.anna.ubrukt"))
+
+    // 4) Ein bundla funksjon med same korte namn vinn over builtinen (ingen omskriving).
+    la skugga = ncb_med([["CALL", "ncb_route_handlers", 0], ["RETURN"]])
+    skugga["functions"]["ncb_route_handlers"] = fn([["BUILD_LIST", 0], ["RETURN"]], [])
+    ncbm.senk(skugga, usann)
+    assert_eq(tekst(skugga["functions"]["__main__.start"]["code"][0][1]), "ncb_route_handlers")
+
+    skriv("test_ncb_meta_senking OK\n")
+    returner 0
+}
